@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExecutorReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "files_touched", "acceptance_claimed", "blockers"],
+  "properties": {
+    "summary": { "type": "string" },
+    "files_touched": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "acceptance_claimed": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "blockers": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

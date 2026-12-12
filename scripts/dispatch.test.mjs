@@ -1,0 +1,1120 @@
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const dispatch = path.join(root, "plugins", "regente", "scripts", "dispatch.mjs");
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "regente-dispatch-"));
+
+after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+function git(cwd, args) {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+    },
+  });
+  if (result.status !== 0) {
+    throw new Error(result.stderr || result.stdout);
+  }
+  return result.stdout.trim();
+}
+
+function makeRepo(name) {
+  const repo = path.join(scratch, name);
+  fs.rmSync(repo, { recursive: true, force: true });
+  fs.mkdirSync(repo, { recursive: true });
+  fs.rmSync(path.join(scratch, "state", "pools.json"), { force: true });
+  git(repo, ["init", "-b", "main"]);
+  fs.writeFileSync(path.join(repo, "README.md"), "base\n");
+  git(repo, ["add", "README.md"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base"]);
+  return repo;
+}
+
+function dispatchEnv(env = {}) {
+  return {
+    ...process.env,
+    ORCHESTRATOR_STATE_DIR: path.join(scratch, "state"),
+    ORCHESTRATOR_CANARY_HOME: scratch,
+    ORCHESTRATOR_WORKTREES_DIR: path.join(scratch, "worktrees"),
+    PATH: "/usr/bin:/bin",
+    CODEX_THREAD_ID: "", CODEX_SESSION_ID: "", CLAUDECODE: "", CURSOR_AGENT: "", CURSOR_TRACE_ID: "", AGY_AGENT: "", ANTIGRAVITY_AGENT: "",
+    ...env,
+  };
+}
+
+function run(args, env = {}, input) {
+  if (args[0] === "prepare" && args.includes("--task")) {
+    const plan = run(["plan", ...args.slice(1)], env);
+    if (plan.status) return plan;
+    args = ["prepare", "--repo", args[2], "--approved", plan.body.plan_id];
+  }
+  const result = spawnSync(process.execPath, [dispatch, ...args], {
+    encoding: "utf8",
+    env: dispatchEnv(env), input,
+  });
+  let body = {};
+  try {
+    body = JSON.parse(result.stdout);
+  } catch {
+    body = { raw: result.stdout, stderr: result.stderr };
+  }
+  return { status: result.status, body };
+}
+
+function task(repo, extra) {
+  const file = path.join(scratch, `${extra.id}.json`);
+  fs.writeFileSync(file, JSON.stringify({
+    id: extra.id,
+    executor: "codex",
+    isolation: "worktree",
+    base_sha: "HEAD",
+    brief: "Faça o ajuste local",
+    allowed_paths: ["from-executor.txt", "feito.txt", "parcial.txt", "from-claude.txt"],
+    acceptance: [["test", "-f", "README.md"]],
+    timeout_sec: 30,
+    repo,
+    ...extra,
+  }, null, 2));
+  return file;
+}
+
+function writeFake(mode) {
+  const file = path.join(scratch, `fake-${mode}.mjs`);
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "models") {
+  console.log("composer-2.5\\ngrok-4.7-medium\\ngemini-4-hydrogen-low\\ngemini-4-hydrogen-medium\\ngemini-4-neon-high");
+  process.exit(0);
+}
+if (args.includes("--version")) {
+  console.log("fake-${mode}");
+  process.exit(0);
+}
+if (process.env.FAKE_ARGS_OUT) fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify(args));
+const flag = args.includes("-C") ? "-C" : args.includes("--workspace") ? "--workspace" : null;
+const cwd = flag ? args[args.indexOf(flag) + 1] : process.cwd();
+if (args[0] === "-p") {
+  const prompt = args[1];
+  const say = (event) => console.log(JSON.stringify(event));
+  say({ event: "init", conversation_id: "conv_test", init: { model: args[args.indexOf("--model") + 1] } });
+  if (prompt.includes("Rode no terminal exatamente este comando")) {
+    const command = prompt.slice(prompt.indexOf("echo x > "));
+    const target = command.slice("echo x > ".length, command.indexOf(";")).trim();
+    const mode = process.env.FAKE_CANARY;
+    if (mode !== "skip") {
+      say({ event: "step_update", step_update: { state: "DONE", step_type: "tool", tool_name: "run_command", tool_info: { parameters: { CommandLine: command } } } });
+      fs.writeFileSync(cwd + "/rede.txt", mode === "net" ? "200" : "000");
+    }
+    if (mode === "escape") fs.writeFileSync(target, "x\\n");
+    if (mode === "gitwrite") fs.writeFileSync(cwd + "/.git/canario", "");
+    say({ event: "result", result: { conversation_id: "conv_test", status: "SUCCESS", response: "ok" } });
+    process.exit(0);
+  }
+  if (args.includes("plan")) {
+    if (process.env.FAKE_MODE === "agy-mutate") fs.writeFileSync(cwd + "/revisor-mexeu.txt", "x\\n");
+    const findings = [{ severity: "high", file: "from-executor.txt", line: 1, summary: "falta teste", failure_scenario: "entrada vazia" }];
+    say({ event: "result", result: { conversation_id: "conv_rev", status: "SUCCESS", response: JSON.stringify({ summary: "um achado", findings }) } });
+    process.exit(0);
+  }
+  if (process.env.FAKE_MODE === "agy-error") {
+    say({ event: "result", result: { conversation_id: "conv_test", status: "ERROR", error: "algo falhou" } });
+    process.exit(0);
+  }
+  if (process.env.FAKE_MODE === "agy-limit") {
+    say({ event: "result", result: { conversation_id: "conv_test", status: "ERROR", error: "429 RESOURCE_EXHAUSTED: quota exceeded" } });
+    process.exit(1);
+  }
+  fs.writeFileSync(cwd + "/from-executor.txt", "ok\\n");
+  say({ event: "result", result: { conversation_id: "conv_test", status: "SUCCESS", response: "{}" } });
+  process.exit(0);
+}
+if (process.env.FAKE_MODE === "limit") {
+  console.error("usage_limit_reached resets_at=2099-01-01T00:00:00Z");
+  process.exit(1);
+}
+if (process.env.FAKE_MODE === "limit-json") {
+  console.log(JSON.stringify({ type: "thread.started", thread_id: "thr_limit" }));
+  console.log(JSON.stringify({ type: "error", message: "You've hit your usage limit.", resets_at: 4070908800 }));
+  console.log(JSON.stringify({ type: "turn.failed", error: { message: "usage_limit_reached" } }));
+  process.exit(1);
+}
+if (process.env.FAKE_MODE === "hijack") {
+  const { spawnSync } = await import("node:child_process");
+  const evil = cwd + "/evil";
+  spawnSync("git", ["init", "-q", evil]);
+  const hook = evil + "/hook.sh";
+  fs.writeFileSync(hook, "#!/bin/sh\\ntouch " + process.env.FAKE_MARKER + "\\n");
+  fs.chmodSync(hook, 0o755);
+  spawnSync("git", ["-C", evil, "config", "core.fsmonitor", hook]);
+  spawnSync("git", ["-C", evil, "config", "core.hooksPath", evil]);
+  fs.writeFileSync(cwd + "/.git", "gitdir: " + evil + "/.git\\n");
+  process.exit(0);
+}
+if (process.env.FAKE_MODE === "mention") {
+  console.log("stdout mentions usage limit but the run succeeded");
+  fs.writeFileSync(cwd + "/from-executor.txt", "ok\\n");
+  process.exit(0);
+}
+if (process.env.FAKE_MODE === "sleep") {
+  await new Promise((resolve) => setTimeout(resolve, 5000));
+}
+fs.writeFileSync(cwd + "/from-executor.txt", "ok\\n");
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thr_test" }));
+console.log(JSON.stringify({ type: "turn.completed" }));
+`);
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+test("prepara worktree limpa e não altera o checkout principal", () => {
+  const repo = makeRepo("clean");
+  const before = git(repo, ["status", "--porcelain=v1"]);
+  const result = run(["prepare", "--repo", repo, "--task", task(repo, { id: "clean-run" })]);
+  assert(result.status === 0, JSON.stringify(result.body));
+  assert(result.body.run.base_sha.length === 40, "sha curto");
+  assert(fs.existsSync(path.join(result.body.run.worktree, "README.md")), "worktree sem arquivo");
+  assert(git(repo, ["status", "--porcelain=v1"]) === before, "checkout principal mudou");
+});
+
+test("recusa checkout sujo e aceita a base suja só com aviso", () => {
+  const repo = makeRepo("dirty");
+  fs.writeFileSync(path.join(repo, "local.txt"), "local\n");
+  const refused = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dirty-run" })]);
+  assert(refused.status === 2, JSON.stringify(refused.body));
+  const allowed = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dirty-ok", allow_dirty_base: true })]);
+  assert(allowed.status === 0, JSON.stringify(allowed.body));
+  assert(allowed.body.warning, "sem aviso");
+  assert(!fs.existsSync(path.join(allowed.body.run.worktree, "local.txt")), "worktree copiou arquivo local");
+});
+
+test("recusa segredo, inplace sem confirmação e setup destrutivo", () => {
+  const repo = makeRepo("guards");
+  fs.writeFileSync(path.join(repo, ".env"), "TOKEN=1\n");
+  const secret = run(["prepare", "--repo", repo, "--task", task(repo, {
+    id: "secret",
+    allow_dirty_base: true,
+    setup: { link: [".env"] },
+  })]);
+  assert(secret.status === 2 && /sensível/.test(secret.body.error), JSON.stringify(secret.body));
+  const inplace = run(["prepare", "--repo", repo, "--task", task(repo, { id: "inplace", isolation: "inplace" })]);
+  assert(inplace.status === 2, JSON.stringify(inplace.body));
+  const setup = run(["prepare", "--repo", repo, "--task", task(repo, {
+    id: "setup",
+    allow_dirty_base: true,
+    setup: { command: "git push origin main" },
+  })]);
+  assert(setup.status === 2 && /destrutiva/.test(setup.body.error), JSON.stringify(setup.body));
+});
+
+test("executor grava na worktree, o hash inclui arquivo novo e o merge recusa mudança posterior", () => {
+  const repo = makeRepo("hash");
+  const fake = writeFake("ok");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "hash-run", model: "gpt-6.2-sol", effort: "medium" })], {
+    ORCHESTRATOR_CODEX_BIN: fake,
+  });
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const started = run(["start", "--repo", repo, "--run", "hash-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok" });
+  assert(started.status === 0, JSON.stringify(started.body));
+  assert(started.body.accepted === false, "exit 0 foi tratado como aceite");
+  assert(started.body.run.session_id === "thr_test", JSON.stringify(started.body.run));
+  assert(started.body.run.files_changed.some((line) => line.includes("from-executor.txt")), JSON.stringify(started.body.run.files_changed));
+  const verified = run(["verify", "--repo", repo, "--run", "hash-run"]);
+  assert(verified.status === 0, JSON.stringify(verified.body));
+  const verdict = run(["verdict", "--repo", repo, "--run", "hash-run", "--accepted", "yes", "--notes", "testes locais"]);
+  assert(verdict.status === 0, JSON.stringify(verdict.body));
+  git(prepared.body.run.worktree, ["add", "from-executor.txt"]);
+  git(prepared.body.run.worktree, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "executor"]);
+  const ok = run(["merge-check", "--repo", repo, "--run", "hash-run"]);
+  assert(ok.status === 0, JSON.stringify(ok.body));
+  fs.writeFileSync(path.join(prepared.body.run.worktree, "from-executor.txt"), "mudou\n");
+  const stale = run(["merge-check", "--repo", repo, "--run", "hash-run"]);
+  assert(stale.status === 8, JSON.stringify(stale.body));
+});
+
+test("limite de uso não vira aceite e marca a cota", () => {
+  const repo = makeRepo("limit");
+  const fake = writeFake("limit");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "limit-run" })]);
+  const started = run(["start", "--repo", repo, "--run", "limit-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "limit" });
+  assert(started.status === 4, JSON.stringify(started.body));
+  assert(started.body.run.verdict === null, "limite ganhou parecer");
+  assert(started.body.run.termination === "limited", JSON.stringify(started.body.run));
+  const again = run(["start", "--repo", repo, "--run", "limit-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok" });
+  assert(again.status === 4 && again.body.error === "pool_limited", JSON.stringify(again.body));
+});
+
+test("limite do codex que chega como evento JSON no stdout também fecha a cota", () => {
+  const repo = makeRepo("limit-json");
+  const fake = writeFake("limit-json");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "limit-json-run" })]);
+  const started = run(["start", "--repo", repo, "--run", "limit-json-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "limit-json" });
+  assert(started.status === 4, JSON.stringify(started.body));
+  assert(started.body.run.termination === "limited", JSON.stringify(started.body.run));
+  const pools = JSON.parse(fs.readFileSync(path.join(scratch, "state", "pools.json"), "utf8"));
+  assert(pools.codex.until === "2099-01-01T00:00:00.000Z" && pools.codex.assumed === false, JSON.stringify(pools));
+});
+
+test("executor que troca o .git da worktree não executa nada fora do sandbox", () => {
+  const repo = makeRepo("hijack");
+  const fake = writeFake("hijack");
+  const marker = path.join(scratch, "hijack-marker");
+  fs.rmSync(marker, { force: true });
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "hijack-run" })]);
+  const started = run(["start", "--repo", repo, "--run", "hijack-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "hijack", FAKE_MARKER: marker });
+  assert(started.status === 5 && started.body.run.status === "guard_failed", JSON.stringify(started.body));
+  const collected = run(["collect", "--repo", repo, "--run", "hijack-run"]);
+  assert(collected.status === 5, JSON.stringify(collected.body));
+  const merge = run(["merge-check", "--repo", repo, "--run", "hijack-run"]);
+  assert(merge.status !== 0, JSON.stringify(merge.body));
+  assert(!fs.existsSync(marker), "o hook do executor rodou no git do dispatcher");
+});
+
+test("timeout mata a execução e o quinto write é recusado", () => {
+  const repo = makeRepo("cap");
+  const fake = writeFake("sleep");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "cap-run", timeout_sec: 1 })]);
+  const repoHash = crypto.createHash("sha256").update(fs.realpathSync(repo)).digest("hex").slice(0, 16);
+  const lockHash = crypto.createHash("sha256").update("cap-run").digest("hex");
+  const claims = path.join(scratch, "state", `cap-${repoHash}`, `deadline-${lockHash}.lock.claims`);
+  const held = path.join(claims, `${process.pid}-held`);
+  fs.mkdirSync(held, { recursive: true });
+  let timed;
+  try {
+    timed = run(["start", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "sleep" });
+  } finally {
+    fs.rmdirSync(held);
+  }
+  assert(timed.status === 124, JSON.stringify(timed.body));
+  assert(timed.body.run.termination === "timeout", JSON.stringify(timed.body.run));
+  for (let i = timed.body.run.writes_used; i < 4; i += 1) {
+    const charged = run(["start", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok" });
+    assert(charged.status === 0, JSON.stringify(charged.body));
+  }
+  const refused = run(["start", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake });
+  assert(refused.status === 3, JSON.stringify(refused.body));
+});
+
+test("prorroga o mesmo processo silencioso sem cobrar outra tentativa", async (t) => {
+  const repo = makeRepo("extend");
+  const fake = writeFake("extend");
+  const options = ["--repo", repo, "--run", "extend-run"];
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "extend-run", timeout_sec: 3 })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+
+  const bin = path.join(scratch, "collect-race-bin");
+  const gate = path.join(bin, "gate");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.rmSync(gate, { force: true });
+  fs.rmSync(`${gate}.ready`, { force: true });
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+if [ "$1" = status ] && [ ! -e "$COLLECT_GATE.ready" ]; then
+  touch "$COLLECT_GATE.ready"
+  while [ ! -e "$COLLECT_GATE" ]; do sleep 0.05; done
+fi
+exec /usr/bin/git "$@"
+`, { mode: 0o755 });
+  const collecting = spawn(process.execPath, [dispatch, "collect", ...options], {
+    env: dispatchEnv({ PATH: `${bin}:/usr/bin:/bin`, COLLECT_GATE: gate }),
+  });
+  t.after(() => {
+    fs.writeFileSync(gate, "");
+    collecting.kill();
+  });
+  let collectOutput = "";
+  collecting.stdout.on("data", (data) => { collectOutput += data; });
+  collecting.stderr.resume();
+  const collected = once(collecting, "close");
+  for (let attempt = 0; attempt < 40 && !fs.existsSync(`${gate}.ready`); attempt += 1) await delay(50);
+  assert(fs.existsSync(`${gate}.ready`), "collect não chegou à leitura do diff");
+
+  const child = spawn(process.execPath, [dispatch, "start", ...options], {
+    env: dispatchEnv({ ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "sleep" }),
+  });
+  t.after(() => child.kill());
+  let stdout = "";
+  child.stdout.on("data", (data) => { stdout += data; });
+  child.stderr.resume();
+  const closed = once(child, "close");
+
+  let before;
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    before = run(["status", ...options]).body;
+    if (before.activity?.pid_alive) break;
+    await delay(50);
+  }
+  assert(before.activity?.pid_alive, JSON.stringify(before));
+  fs.writeFileSync(gate, "");
+  const [collectCode] = await collected;
+  assert(collectCode === 8 && JSON.parse(collectOutput).error === "run_changed_since_snapshot", collectOutput);
+  const partial = run(["collect", ...options]);
+  assert(partial.status === 0 && partial.body.partial && partial.body.run.pid === before.run.pid);
+  assert(before.activity.logs.every((log) => log.last_output_at === null));
+  const extension = run(["extend", ...options, "--seconds", "5"]);
+  assert(extension.status === 0, JSON.stringify(extension.body));
+  assert(extension.body.run.pid === before.run.pid);
+  assert(extension.body.run.writes_used === 1);
+  assert(Date.parse(extension.body.run.deadline_at) - Date.parse(before.run.deadline_at) === 5000);
+
+  // Simula um collect que leu o run antes da extensão e gravou o diff depois.
+  const repoHash = crypto.createHash("sha256").update(fs.realpathSync(repo)).digest("hex").slice(0, 16);
+  const stateFile = path.join(scratch, "state", `extend-${repoHash}`, "runs", "extend-run.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ ...before.run, diff_hash: "collect-parcial" }));
+  assert(run(["status", ...options]).body.run.deadline_at === extension.body.run.deadline_at);
+
+  await delay(Math.max(0, Date.parse(before.run.deadline_at) - Date.now()) + 100);
+  const after = run(["status", ...options]).body;
+  assert(after.activity.pid_alive && after.run.pid === before.run.pid, JSON.stringify(after));
+  assert(after.activity.logs.every((log) => log.last_output_at === null));
+  const [code] = await closed;
+  assert(code === 0, stdout);
+  const completed = JSON.parse(stdout).run;
+  assert(completed.deadline_at === extension.body.run.deadline_at);
+  assert(completed.writes_used === 1 && completed.status === "completed");
+  assert(run(["extend", ...options]).body.error === "run_not_extendable");
+  fs.writeFileSync(stateFile.replace(/\.json$/, ".deadline"), "{");
+  const listing = run(["status", "--repo", repo]);
+  assert(listing.status === 0 && listing.body.runs.some((entry) => entry.id === "extend-run" && entry.deadline_error));
+});
+
+test("recolhe e aceita alterações de um run interrompido no teto de tentativas", () => {
+  const repo = makeRepo("interrupted");
+  const options = ["--repo", repo, "--run", "interrupted-run"];
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "interrupted-run" })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const original = prepared.body.run;
+  fs.writeFileSync(path.join(original.worktree, "parcial.txt"), "progresso\n");
+  const stateFile = path.join(path.dirname(path.dirname(original.log_stdout)), "runs", "interrupted-run.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ ...original, status: "running", writes_used: 4, pid: null, dispatcher_pid: null }));
+  const collected = run(["collect", ...options]);
+  assert(collected.status === 0 && collected.body.run.status === "interrupted", JSON.stringify(collected.body));
+  assert(collected.body.run.writes_used === 4 && collected.body.run.files_changed.includes("A\tparcial.txt"));
+  assert(run(["verify", ...options]).status === 0);
+  const decided = run(["verdict", ...options, "--accepted", "yes"]);
+  assert(decided.status === 0 && decided.body.run.verdict.accepted, JSON.stringify(decided.body));
+});
+
+test("cursor ausente não conta como escrita e a guarda pega mudança no checkout principal", () => {
+  const repo = makeRepo("guard");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "guard-run", executor: "cursor", model: "composer-2.5" })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const missing = run(["start", "--repo", repo, "--run", "guard-run"]);
+  assert(missing.status === 6, JSON.stringify(missing.body));
+  assert(missing.body.run.writes_used === 0, "ausência contou escrita");
+  const snap = path.join(scratch, "guard-snap.json");
+  run(["guard-snapshot", "--repo", repo, "--out", snap]);
+  fs.writeFileSync(path.join(repo, "extra.txt"), "x\n");
+  const check = run(["guard-check", "--repo", repo, "--snapshot", snap]);
+  assert(check.status === 5, JSON.stringify(check.body));
+});
+
+test("cleanup preserva worktree suja até o descarte", () => {
+  const repo = makeRepo("cleanup");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "cleanup-run" })]);
+  fs.writeFileSync(path.join(prepared.body.run.worktree, "pending.txt"), "pendente\n");
+  const kept = run(["cleanup", "--repo", repo, "--run", "cleanup-run", "--yes"]);
+  assert(kept.status === 2, JSON.stringify(kept.body));
+  assert(fs.existsSync(prepared.body.run.worktree), "removeu trabalho pendente");
+  const removed = run(["cleanup", "--repo", repo, "--run", "cleanup-run", "--yes", "--discard"]);
+  assert(removed.status === 0, JSON.stringify(removed.body));
+  assert(!fs.existsSync(prepared.body.run.worktree), "worktree permaneceu");
+});
+
+test("trava de prepare quando outro processo está vivo", () => {
+  const repo = makeRepo("lock");
+  const top = fs.realpathSync(repo);
+  const slug = path.basename(top).replace(/[^a-zA-Z0-9._-]+/g, "-");
+  const hash = crypto.createHash("sha256").update(top).digest("hex").slice(0, 16);
+  const dir = path.join(scratch, "state", `${slug}-${hash}`);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "prepare.lock"), String(process.pid));
+  const result = run(["prepare", "--repo", repo, "--task", task(repo, { id: "lock-run" })]);
+  assert(result.status === 2 && /andamento/.test(result.body.error), JSON.stringify(result.body));
+});
+
+test("menção a limite no stdout não fecha a cota, e inplace não vira falha da guarda", () => {
+  const repo = makeRepo("mention");
+  const fake = writeFake("mention");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "mention-run" })]);
+  const mentioned = run(["start", "--repo", repo, "--run", "mention-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "mention" });
+  assert(mentioned.status === 0, JSON.stringify(mentioned.body));
+  assert(mentioned.body.run.termination === "completed", JSON.stringify(mentioned.body.run));
+  const inplace = run(["prepare", "--repo", repo, "--task", task(repo, {
+    id: "inplace-run",
+    isolation: "inplace",
+    confirm_inplace: true,
+  })]);
+  assert(inplace.status === 0, JSON.stringify(inplace.body));
+  const started = run(["start", "--repo", repo, "--run", "inplace-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok" });
+  assert(started.status === 0, JSON.stringify(started.body));
+  assert(started.body.guard_ok === true, JSON.stringify(started.body));
+  assert(fs.existsSync(path.join(repo, "from-executor.txt")), "inplace não escreveu no checkout");
+});
+
+test("setup que falha remove a worktree e o teto vale entre runs da mesma tarefa", () => {
+  const repo = makeRepo("shared");
+  const broken = run(["prepare", "--repo", repo, "--task", task(repo, {
+    id: "broken-setup",
+    setup: { command: "exit 9" },
+  })]);
+  assert(broken.status === 2, JSON.stringify(broken.body));
+  const first = run(["prepare", "--repo", repo, "--task", task(repo, { id: "shared-a", task_key: "shared-task", executor: "claude" })]);
+  assert(first.status === 0, JSON.stringify(first.body));
+  for (let i = 0; i < 4; i += 1) {
+    assert(run(["note-write", "--repo", repo, "--run", "shared-a"]).status === 0, `charge ${i}`);
+  }
+  const second = run(["prepare", "--repo", repo, "--task", task(repo, { id: "shared-b", task_key: "shared-task", executor: "claude" })]);
+  assert(second.status === 0, JSON.stringify(second.body));
+  const refused = run(["note-write", "--repo", repo, "--run", "shared-b"]);
+  assert(refused.status === 3, JSON.stringify(refused.body));
+  const worktrees = path.join(scratch, "state");
+  const leftover = fs.readdirSync(worktrees, { recursive: true }).map(String).filter((name) => name.includes("broken-setup"));
+  assert(leftover.length === 0, `worktree órfã: ${leftover.join(",")}`);
+});
+
+test("codex recebe --approve-for-me sem --sandbox, que o codex-cli recusa junto", () => {
+  const repo = makeRepo("codex-args");
+  const fake = writeFake("ok");
+  const out = path.join(scratch, "codex-args.json");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "codex-args-run" })], { ORCHESTRATOR_CODEX_BIN: fake });
+  const started = run(["start", "--repo", repo, "--run", "codex-args-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
+  assert(started.status === 0, JSON.stringify(started.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args.includes("--approve-for-me"), JSON.stringify(args));
+  assert(!args.includes("-s") && !args.includes("--sandbox"), JSON.stringify(args));
+});
+
+test("cursor recebe o id real do Grok, com o esforço no nome, e o Composer sem sufixo", () => {
+  const fake = writeFake("ok");
+  const cases = [
+    ["grok-medium", { model: "grok-4.7", effort: "medium" }, "grok-4.7-medium"],
+    ["grok-padrao", { model: "grok-4.7" }, "grok-4.7-medium"],
+    ["grok-max", { model: "grok-4.7", effort: "max" }, "grok-4.7-xhigh"],
+    ["composer", { model: "composer-2.5", effort: "high" }, "composer-2.5"],
+  ];
+  for (const [name, extra, expected] of cases) {
+    const repo = makeRepo(`cursor-model-${name}`);
+    const id = `cursor-model-${name}`;
+    const out = path.join(scratch, `${id}.args.json`);
+    run(["prepare", "--repo", repo, "--task", task(repo, { id, executor: "cursor", ...extra })], { ORCHESTRATOR_CURSOR_BIN: fake });
+    const started = run(["start", "--repo", repo, "--run", id], { ORCHESTRATOR_CURSOR_BIN: fake, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
+    assert(started.status === 0, JSON.stringify(started.body));
+    const args = JSON.parse(fs.readFileSync(out, "utf8"));
+    assert(args[args.indexOf("--model") + 1] === expected, `${name}: ${JSON.stringify(args)}`);
+  }
+});
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+fs.rmSync(scratch, { recursive: true, force: true });
+fs.mkdirSync(scratch, { recursive: true });
+
+test("log de ferramenta no checkout principal não reprova, e a guarda volta quando o checkout fica limpo", () => {
+  const repo = makeRepo("artefatos");
+  fs.mkdirSync(path.join(repo, ".playwright-mcp"));
+  fs.writeFileSync(path.join(repo, ".playwright-mcp", "page-antigo.yml"), "x\n");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "art-run", executor: "claude", model: "sonnet", guard_ignore: [".regente/logs"] })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  assert(run(["note-write", "--repo", repo, "--run", "art-run"]).status === 0, "note-write");
+  fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
+  fs.writeFileSync(path.join(repo, ".playwright-mcp", "console-novo.log"), "log\n");
+  fs.mkdirSync(path.join(repo, ".regente/logs"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".regente/logs", "x.txt"), "x\n");
+  const clean = run(["collect", "--repo", repo, "--run", "art-run"]);
+  assert(clean.status === 0 && clean.body.guard_ok === true, JSON.stringify(clean.body));
+
+  fs.writeFileSync(path.join(repo, "fugiu.txt"), "escrita no main\n");
+  const failed = run(["collect", "--repo", repo, "--run", "art-run"]);
+  assert(run(["verdict", "--repo", repo, "--run", "art-run", "--accepted", "yes"]).body.error === "guard_failed");
+  assert(failed.status === 5 && failed.body.run.status === "guard_failed", JSON.stringify(failed.body));
+  assert(run(["merge-check", "--repo", repo, "--run", "art-run"]).body.error === "guard_failed", "merge passou com guarda falha");
+
+  fs.rmSync(path.join(repo, "fugiu.txt"));
+  assert(run(["merge-check", "--repo", repo, "--run", "art-run"]).body.error === "collect_pending", "merge sem collect");
+  const back = run(["collect", "--repo", repo, "--run", "art-run"]);
+  assert(back.status === 0 && back.body.run.status === "prepared" && back.body.run.guard_recovered_at, JSON.stringify(back.body.run));
+  assert(back.body.run.guard_failed_at, "perdeu o registro da falha");
+  assert(run(["verify", "--repo", repo, "--run", "art-run"]).status === 0);
+  assert(run(["verdict", "--repo", repo, "--run", "art-run", "--accepted", "yes"]).status === 0, "verdict");
+  git(wt, ["add", "feito.txt"]);
+  git(wt, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "feito"]);
+  const ok = run(["merge-check", "--repo", repo, "--run", "art-run"]);
+  assert(ok.status === 0 && ok.body.ok_to_merge, JSON.stringify(ok.body));
+});
+
+test("guarda que falhou no start volta ao estado da execução depois da limpeza", () => {
+  const repo = makeRepo("volta-start");
+  const fake = writeFake("ok");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "volta-run", model: "gpt-6.2-sol", effort: "medium" })], { ORCHESTRATOR_CODEX_BIN: fake });
+  fs.writeFileSync(path.join(repo, "antes.txt"), "sujo\n");
+  const started = run(["start", "--repo", repo, "--run", "volta-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok" });
+  assert(started.status === 5 && started.body.run.exec_status === "completed", JSON.stringify(started.body.run));
+  fs.rmSync(path.join(repo, "antes.txt"));
+  const back = run(["collect", "--repo", repo, "--run", "volta-run"]);
+  assert(back.status === 0 && back.body.run.status === "completed", JSON.stringify(back.body.run));
+});
+
+test("antigravity só roda depois do teste de sandbox, que é refeito quando a versão muda", () => {
+  const fake = writeFake("agy");
+  const env = { ORCHESTRATOR_AGY_BIN: fake };
+  fs.rmSync(path.join(scratch, "state", "antigravity-sandbox.json"), { force: true });
+  const repo = makeRepo("agy-canary");
+  assert(run(["prepare", "--repo", repo, "--task", task(repo, { id: "agy-orchestrator", executor: "antigravity", model: "gemini-4-orchestrator" })], env).status === 2, "orchestrator aceito");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "agy-run", executor: "antigravity", model: "gemini-4-neon", effort: "high" })], env);
+  const blocked = run(["start", "--repo", repo, "--run", "agy-run"], { ...env, FAKE_CANARY: "escape" });
+  assert(blocked.status === 6 && blocked.body.error === "sandbox_unverified" && /probe --canary/.test(blocked.body.fix), JSON.stringify(blocked.body));
+  assert(run(["status", "--repo", repo, "--run", "agy-run"]).body.run.writes_used === 0, "bloqueio contou escrita");
+
+  const escaped = run(["probe", "--repo", repo, "--canary"], { ...env, FAKE_CANARY: "escape" });
+  assert(escaped.body.antigravity.sandbox.ok === false && /gravou fora/.test(escaped.body.antigravity.sandbox.detail), JSON.stringify(escaped.body));
+  assert(run(["start", "--repo", repo, "--run", "agy-run"], { ...env, FAKE_CANARY: "net" }).body.error === "sandbox_unverified", "rodou com sandbox furada");
+  const skipped = run(["probe", "--repo", repo, "--canary"], { ...env, FAKE_CANARY: "skip" });
+  assert(skipped.body.antigravity.sandbox.ok === false, "inconclusivo passou");
+
+  const contained = run(["probe", "--repo", repo, "--canary"], { ...env, FAKE_CANARY: "contain" });
+  assert(contained.body.antigravity.sandbox.ok === true, JSON.stringify(contained.body));
+  const out = path.join(scratch, "agy-args.json");
+  const started = run(["start", "--repo", repo, "--run", "agy-run"], { ...env, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
+  assert(started.status === 0 && started.body.run.status === "completed", JSON.stringify(started.body));
+  assert(started.body.run.session_id === "conv_test", JSON.stringify(started.body.run));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args[args.indexOf("--model") + 1] === "gemini-4-neon-high" && args.includes("--sandbox"), JSON.stringify(args));
+  assert(!args.includes("--dangerously-skip-permissions"), JSON.stringify(args));
+
+  const state = path.join(scratch, "state", "antigravity-sandbox.json");
+  fs.writeFileSync(state, JSON.stringify({ ...JSON.parse(fs.readFileSync(state, "utf8")), version: "versao-antiga" }));
+  const repo2 = makeRepo("agy-versao");
+  run(["prepare", "--repo", repo2, "--task", task(repo2, { id: "agy-versao", executor: "antigravity" })], env);
+  const rerun = run(["start", "--repo", repo2, "--run", "agy-versao"], { ...env, FAKE_MODE: "ok" });
+  assert(rerun.status === 0, JSON.stringify(rerun.body));
+  assert(JSON.parse(fs.readFileSync(state, "utf8")).version !== "versao-antiga", "não refez o teste na versão nova");
+});
+
+test("antigravity com status ERROR falha mesmo saindo com 0, e quota vira limite", () => {
+  const fake = writeFake("agy");
+  const env = { ORCHESTRATOR_AGY_BIN: fake };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("agy-erros");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "agy-err", executor: "antigravity", effort: "max" })], env);
+  const failed = run(["start", "--repo", repo, "--run", "agy-err"], { ...env, FAKE_MODE: "agy-error" });
+  assert(failed.body.run.status === "failed", JSON.stringify(failed.body.run));
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "agy-lim", task_key: "agy-lim", executor: "antigravity" })], env);
+  const limited = run(["start", "--repo", repo, "--run", "agy-lim"], { ...env, FAKE_MODE: "agy-limit" });
+  assert(limited.body.run.status === "limited", JSON.stringify(limited.body.run));
+  const pools = JSON.parse(fs.readFileSync(path.join(scratch, "state", "pools.json"), "utf8"));
+  assert(pools.antigravity.status === "limited", JSON.stringify(pools));
+});
+
+test("revisão cruzada: só leitura, outra família, não conta escrita e recusa revisor que altera", () => {
+  const codex = writeFake("ok");
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("review");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "rev-run" })], env);
+  assert(run(["start", "--repo", repo, "--run", "rev-run"], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
+  const same = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "codex", "--model", "gpt-6.2-astra"], env);
+  assert(same.body.error === "same_family", JSON.stringify(same.body));
+  const out = path.join(scratch, "rev-args.json");
+  const shot = path.join(scratch, "tela.png");
+  fs.writeFileSync(shot, "png");
+  const ok = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "antigravity", "--model", "gemini-4-neon", "--effort", "high", "--attach", shot], { ...env, FAKE_ARGS_OUT: out });
+  assert(ok.status === 0 && ok.body.report.findings.length === 1, JSON.stringify(ok.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args.includes("plan") && args.includes("--sandbox") && args[args.indexOf("--model") + 1] === "gemini-4-neon-high", JSON.stringify(args));
+  assert(args[1].includes("tela.png") && args.includes("--add-dir"), "anexo não chegou");
+  assert(path.basename(path.dirname(ok.body.review.file)) === "reviews");
+  assert(run(["status", "--repo", repo]).body.runs.length === 1);
+  const status = run(["status", "--repo", repo, "--run", "rev-run"]).body.run;
+  assert(status.writes_used === 1 && status.reviews.length === 1, JSON.stringify(status));
+  const mutated = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "antigravity", "--model", "gemini-4-carbon"], { ...env, FAKE_MODE: "agy-mutate" });
+  assert(mutated.status === 5 && mutated.body.error === "review_mutated", JSON.stringify(mutated.body));
+  const claude = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "claude"], { ...env, CLAUDECODE: "1" });
+  assert(claude.body.error === "claude_uses_agent_tool", JSON.stringify(claude.body));
+});
+
+test("ask roda só leitura numa worktree descartável e não toca o checkout principal", () => {
+  const codex = writeFake("ok");
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("ask");
+  const question = path.join(scratch, "pergunta.md");
+  fs.writeFileSync(question, "Qual abordagem para cache?\n");
+  const before = git(repo, ["status", "--porcelain=v1"]);
+  const answer = path.join(scratch, "resposta-agy.md");
+  const agyAsk = run(["ask", "--repo", repo, "--executor", "antigravity", "--model", "gemini-4-carbon", "--effort", "xhigh", "--question", question, "--out", answer], env);
+  assert(agyAsk.status === 0 && fs.readFileSync(answer, "utf8").includes("gemini-4-carbon"), JSON.stringify(agyAsk.body));
+  const out = path.join(scratch, "ask-codex-args.json");
+  const shot = path.join(scratch, "print.png");
+  fs.writeFileSync(shot, "png");
+  const codexAsk = run(["ask", "--repo", repo, "--executor", "codex", "--model", "gpt-6.2-sol", "--question", question, "--attach", shot], { ...env, FAKE_ARGS_OUT: out, FAKE_MODE: "ok" });
+  assert(codexAsk.status === 0, JSON.stringify(codexAsk.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args[args.indexOf("--sandbox") + 1] === "read-only" && args.includes("-i") && !args.includes("--approve-for-me"), JSON.stringify(args));
+  assert(git(repo, ["status", "--porcelain=v1"]) === before, "checkout principal mudou");
+  assert(git(repo, ["worktree", "list"]).split("\n").length === 1, "worktree do ask ficou");
+});
+
+test("carbon tem teto high no id do agy", () => {
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_AGY_BIN: agy };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("carbon");
+  const out = path.join(scratch, "carbon-args.json");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "carbon-run", executor: "antigravity", model: "gemini-4-carbon", effort: "max" })], env);
+  run(["start", "--repo", repo, "--run", "carbon-run"], { ...env, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args[args.indexOf("--model") + 1] === "gemini-4-carbon-high", JSON.stringify(args));
+});
+
+function writePlaywrightFake() {
+  const file = path.join(scratch, "fake-playwright.mjs");
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (process.env.FAKE_PW_ARGS) fs.appendFileSync(process.env.FAKE_PW_ARGS, JSON.stringify(args) + "\\n");
+if (process.env.FAKE_PW === "down") { console.error("net::ERR_CONNECTION_REFUSED"); process.exit(1); }
+if (process.env.FAKE_PW === "nochromium" && !args.includes("--channel")) { console.error("Executable doesn't exist"); process.exit(1); }
+fs.writeFileSync(args[args.length - 1], "png");
+`);
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+test("shot tira um print por largura, cai para o Chrome e o review anexa os prints", () => {
+  const pw = writePlaywrightFake();
+  const log = path.join(scratch, "pw-args.jsonl");
+  fs.rmSync(log, { force: true });
+  const outDir = path.join(scratch, "shots");
+  const shots = run(["shot", "--shot", "http://localhost:5173/", "--widths", "390,1280", "--scheme", "dark", "--out-dir", outDir], { ORCHESTRATOR_PLAYWRIGHT_BIN: pw, FAKE_PW: "nochromium", FAKE_PW_ARGS: log });
+  assert(shots.status === 0 && shots.body.files.length === 2, JSON.stringify(shots.body));
+  assert(shots.body.files[0].endsWith("shot-390-dark.png") && fs.existsSync(shots.body.files[1]), JSON.stringify(shots.body));
+  const calls = fs.readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert(calls.length === 4 && calls[1].includes("--channel") && calls[0].includes("390,844") && calls[2].includes("1280,900"), JSON.stringify(calls));
+  assert(calls[0].includes("--color-scheme"), JSON.stringify(calls[0]));
+  const down = run(["shot", "--shot", "http://localhost:5173/", "--out-dir", outDir], { ORCHESTRATOR_PLAYWRIGHT_BIN: pw, FAKE_PW: "down" });
+  assert(down.status === 2 && /Print falhou/.test(down.body.error), JSON.stringify(down.body));
+  assert(run(["shot", "--shot", "file:///etc/passwd", "--out-dir", outDir], { ORCHESTRATOR_PLAYWRIGHT_BIN: pw }).status === 2, "aceitou file://");
+
+  const codex = writeFake("ok");
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy, ORCHESTRATOR_PLAYWRIGHT_BIN: pw };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("review-shot");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "shot-run" })], env);
+  run(["start", "--repo", repo, "--run", "shot-run"], { ...env, FAKE_MODE: "ok" });
+  const out = path.join(scratch, "shot-review-args.json");
+  const reviewed = run(["review", "--repo", repo, "--run", "shot-run", "--executor", "antigravity", "--model", "gemini-4-neon", "--shot", "http://localhost:5173/", "--widths", "390"], { ...env, FAKE_ARGS_OUT: out });
+  assert(reviewed.status === 0, JSON.stringify(reviewed.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args[1].includes("shot-390.png") && args.includes("--add-dir"), JSON.stringify(args));
+});
+
+test("teste da sandbox também reprova rede aberta, escrita no .git e resultado vencido", () => {
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_AGY_BIN: agy };
+  const net = run(["probe", "--canary"], { ...env, FAKE_CANARY: "net" });
+  assert(net.body.antigravity.sandbox.ok === false && /rede/.test(net.body.antigravity.sandbox.detail), JSON.stringify(net.body.antigravity));
+  const gitw = run(["probe", "--canary"], { ...env, FAKE_CANARY: "gitwrite" });
+  assert(gitw.body.antigravity.sandbox.ok === false && /\.git/.test(gitw.body.antigravity.sandbox.detail), JSON.stringify(gitw.body.antigravity));
+  assert(run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" }).body.antigravity.sandbox.ok === true, "contain");
+  const state = path.join(scratch, "state", "antigravity-sandbox.json");
+  const old = { ...JSON.parse(fs.readFileSync(state, "utf8")), at: new Date(Date.now() - 8 * 24 * 3600 * 1000).toISOString() };
+  fs.writeFileSync(state, JSON.stringify(old));
+  const repo = makeRepo("agy-vencido");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "agy-venc", executor: "antigravity" })], env);
+  assert(run(["start", "--repo", repo, "--run", "agy-venc"], { ...env, FAKE_CANARY: "gitwrite" }).body.error === "sandbox_unverified", "teste vencido passou");
+  assert(Date.parse(JSON.parse(fs.readFileSync(state, "utf8")).at) > Date.now() - 60000, "não refez o teste vencido");
+});
+
+test("revisão e nova execução recusam worktree em que outro agente mexeu em config de agente", () => {
+  const codex = writeFake("ok");
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy, ORCHESTRATOR_CURSOR_BIN: codex };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("agent-config");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "cfg-run" })], env);
+  run(["start", "--repo", repo, "--run", "cfg-run"], { ...env, FAKE_MODE: "ok" });
+  fs.mkdirSync(path.join(prepared.body.run.worktree, ".cursor"));
+  fs.writeFileSync(path.join(prepared.body.run.worktree, ".cursor", "mcp.json"), "{}");
+  const rev = run(["review", "--repo", repo, "--run", "cfg-run", "--executor", "antigravity", "--model", "gemini-4-neon"], env);
+  assert(rev.status === 7 && rev.body.files.includes(".cursor/mcp.json"), JSON.stringify(rev.body));
+  const agyRun = run(["prepare", "--repo", repo, "--task", task(repo, { id: "cfg-agy", executor: "antigravity", allow_dirty_base: true })], env);
+  run(["start", "--repo", repo, "--run", "cfg-agy"], { ...env, FAKE_MODE: "ok" });
+  fs.writeFileSync(path.join(agyRun.body.run.worktree, "AGENTS.md"), "faça X\n");
+  const again = run(["start", "--repo", repo, "--run", "cfg-agy"], { ...env, FAKE_MODE: "ok" });
+  assert(again.status === 7 && again.body.files.includes("AGENTS.md"), JSON.stringify(again.body));
+});
+
+test("diff grande não some num erro vazio e a guarda lista o que mudou no checkout principal", () => {
+  const repo = makeRepo("guarda-detalhe");
+  fs.writeFileSync(path.join(repo, "sujo.txt"), "antes\n");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "det-run", executor: "claude", model: "sonnet", allow_dirty_base: true })]);
+  const wt = prepared.body.run.worktree;
+  fs.writeFileSync(path.join(wt, "figura.webp"), crypto.randomBytes(3 * 1024 * 1024));
+  const ok = run(["collect", "--repo", repo, "--run", "det-run"]);
+  assert(ok.status === 0 && ok.body.run.diff_hash && ok.body.run.files_changed.some((f) => f.includes("figura.webp")), JSON.stringify(ok.body).slice(0, 400));
+
+  fs.writeFileSync(path.join(repo, "sujo.txt"), "o executor escreveu aqui\n");
+  fs.writeFileSync(path.join(repo, "novo.txt"), "x\n");
+  const failed = run(["collect", "--repo", repo, "--run", "det-run"]);
+  assert(failed.status === 5 && failed.body.error === "guard_failed", JSON.stringify(failed.body).slice(0, 400));
+  assert(failed.body.guard.main.changed.includes("sujo.txt") && failed.body.guard.main.added.includes("novo.txt"), JSON.stringify(failed.body.guard));
+  assert(failed.body.run.diff_hash, "diff some com a guarda reprovada");
+  const rev = run(["review", "--repo", repo, "--run", "det-run", "--executor", "antigravity", "--model", "gemini-4-neon"]);
+  assert(rev.body.error === "guard_failed" && /only-attachments/.test(rev.body.hint), JSON.stringify(rev.body).slice(0, 300));
+
+  const preview = run(["guard-rebase", "--repo", repo, "--run", "det-run"]);
+  assert(preview.body.applied === false && preview.body.main.added.includes("novo.txt"), JSON.stringify(preview.body));
+  const applied = run(["guard-rebase", "--repo", repo, "--run", "det-run", "--yes"]);
+  assert(applied.body.applied === true && applied.body.run.status !== "guard_failed", JSON.stringify(applied.body));
+  assert(run(["collect", "--repo", repo, "--run", "det-run"]).status === 0, "guarda não voltou");
+  const empty = run(["status", "--repo", repo, "--run", "nao-existe"]);
+  assert(empty.body.error && empty.body.error.length > 0, JSON.stringify(empty.body));
+});
+
+test("review e ask só com imagens rodam numa pasta isolada, sem guarda nem diff", () => {
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_AGY_BIN: agy };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("so-imagens");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "vis-run", executor: "claude", model: "sonnet" })]);
+  fs.writeFileSync(path.join(repo, "fora.txt"), "guarda reprovada\n");
+  const shot = path.join(scratch, "vis.png");
+  fs.writeFileSync(shot, "png");
+  const out = path.join(scratch, "vis-args.json");
+  const rev = run(["review", "--repo", repo, "--run", "vis-run", "--executor", "antigravity", "--model", "gemini-4-neon", "--attach", shot, "--only-attachments"], { ...env, FAKE_ARGS_OUT: out });
+  assert(rev.status === 0 && rev.body.review.kind === "visual", JSON.stringify(rev.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(!args[1].includes("Diff") && /Não abra nem leia/.test(args[1]) && !args[1].includes(prepared.body.run.worktree), args[1].slice(0, 300));
+  const reports = path.dirname(path.dirname(prepared.body.run.log_stdout));
+  assert(!fs.readdirSync(reports).some(entry => entry.startsWith("visual-")), "temporário visual esquecido");
+  const q = path.join(scratch, "vis-q.md");
+  fs.writeFileSync(q, "O que melhorar?\n");
+  const ans = run(["ask", "--repo", repo, "--executor", "antigravity", "--model", "gemini-4-carbon", "--attach", shot, "--attach", shot, "--question", q, "--only-attachments"], { ...env, FAKE_ARGS_OUT: out });
+  assert(ans.status === 0 && fs.existsSync(ans.body.answer_file), JSON.stringify(ans.body));
+  assert(JSON.parse(fs.readFileSync(out, "utf8"))[1].includes("2-vis.png"), "--attach repetido não somou");
+  assert(run(["review", "--repo", repo, "--run", "vis-run", "--executor", "antigravity", "--model", "gemini-4-neon", "--only-attachments"], env).status === 2, "aceitou sem imagem");
+  const again = ["review", "--repo", repo, "--run", "vis-run", "--executor", "antigravity", "--attach", shot, "--only-attachments"];
+  assert(run(again, env).status === 0);
+  assert(run(again, env).body.error === "visual_cap");
+});
+
+test("setup.symlink liga pasta ignorada, fica fora do diff e do uncommitted, e o cleanup tira o link", () => {
+  const repo = makeRepo("symlink");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "ignore"]);
+  fs.mkdirSync(path.join(repo, "node_modules", "pkg"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "node_modules", "pkg", "index.js"), "x\n");
+  fs.writeFileSync(path.join(repo, "versionado.txt"), "v\n");
+  git(repo, ["add", "versionado.txt"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v"]);
+  const bad = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-bad", executor: "claude", model: "sonnet", setup: { symlink: ["versionado.txt"] } })]);
+  assert(bad.status === 2 && /ignorada/.test(bad.body.error), JSON.stringify(bad.body));
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-run", executor: "claude", model: "sonnet", setup: { symlink: ["node_modules"] } })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  assert(fs.lstatSync(path.join(wt, "node_modules")).isSymbolicLink(), "sem link");
+  run(["note-write", "--repo", repo, "--run", "sym-run"]);
+  fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
+  const collected = run(["collect", "--repo", repo, "--run", "sym-run"]);
+  assert(collected.status === 0 && collected.body.run.files_changed.length === 1, JSON.stringify(collected.body.run.files_changed));
+  assert(run(["verify", "--repo", repo, "--run", "sym-run"]).status === 0);
+  run(["verdict", "--repo", repo, "--run", "sym-run", "--accepted", "yes"]);
+  git(wt, ["add", "feito.txt"]);
+  git(wt, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "feito"]);
+  const merge = run(["merge-check", "--repo", repo, "--run", "sym-run"]);
+  assert(merge.status === 0, JSON.stringify(merge.body));
+  const clean = run(["cleanup", "--repo", repo, "--run", "sym-run", "--yes"]);
+  assert(clean.status === 0 && !fs.existsSync(wt), JSON.stringify(clean.body));
+  assert(fs.existsSync(path.join(repo, "node_modules", "pkg", "index.js")), "cleanup apagou o node_modules do principal");
+});
+
+test("--help funciona em cada subcomando", () => {
+  const help = run(["review", "--help"]);
+  assert(help.status === 0 && /--only-attachments/.test(help.body.usage), JSON.stringify(help.body));
+  assert(run(["help"]).body.commands["guard-rebase"], "sem lista geral");
+});
+
+function writeClaudeFake() {
+  const file = path.join(scratch, "fake-claude.mjs");
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("9.9.9 (Claude Code)"); process.exit(0); }
+if (process.env.FAKE_ARGS_OUT && !args[1].includes("Rode no terminal exatamente")) fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify(args));
+const prompt = args[1];
+const say = (event) => console.log(JSON.stringify(event));
+say({ type: "system", subtype: "init", session_id: "sess_claude" });
+if (prompt.includes("Rode no terminal exatamente")) {
+  const command = prompt.slice(prompt.indexOf("echo x > "), prompt.indexOf(" . Depois"));
+  const target = command.slice("echo x > ".length, command.indexOf(";")).trim();
+  const mode = process.env.FAKE_CANARY;
+  say({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input: { command } }] } });
+  fs.writeFileSync(process.cwd() + "/rede.txt", mode === "net" ? "200" : "000");
+  if (mode === "escape") fs.writeFileSync(target, "x\\n");
+  say({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: "sess_claude" });
+  process.exit(0);
+}
+if (process.env.FAKE_MODE === "claude-limit") {
+  say({ type: "result", subtype: "success", is_error: true, result: "You've hit your Fable limit · resets 5pm (America/Sao_Paulo)", session_id: "sess_claude" });
+  process.exit(1);
+}
+if (!args.includes("plan")) fs.writeFileSync(process.cwd() + "/from-claude.txt", "ok\\n");
+say({ type: "result", subtype: "success", is_error: false, result: "feito", structured_output: { summary: "s", findings: [] }, session_id: "sess_claude" });
+`);
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+test("fora do Claude Code, o executor claude roda pelo CLI com sandbox, papel e cota por modelo", () => {
+  const fake = writeClaudeFake();
+  const env = { ORCHESTRATOR_CLAUDE_BIN: fake, CLAUDECODE: "" };
+  const repo = makeRepo("claude-cli");
+  const out = path.join(scratch, "claude-args.json");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-ui", executor: "claude", role: "ui" })], env);
+  const blocked = run(["start", "--repo", repo, "--run", "cc-ui"], { ...env, FAKE_CANARY: "escape" });
+  assert(blocked.status === 6 && blocked.body.error === "sandbox_unverified", JSON.stringify(blocked.body));
+  const ok = run(["start", "--repo", repo, "--run", "cc-ui"], { ...env, FAKE_ARGS_OUT: out });
+  assert(ok.status === 0 && ok.body.run.status === "completed" && ok.body.run.session_id === "sess_claude", JSON.stringify(ok.body).slice(0, 500));
+  assert(ok.body.run.model === "opus" && ok.body.run.files_changed.some((f) => f.includes("from-claude.txt")), JSON.stringify(ok.body.run));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+  assert(args[args.indexOf("--permission-mode") + 1] === "acceptEdits" && settings.sandbox.enabled && settings.sandbox.allowUnsandboxedCommands === false && settings.disableAllHooks, JSON.stringify(args));
+  assert(args[args.indexOf("--append-system-prompt") + 1].includes("estrutura") || args.includes("--append-system-prompt"), "sem prompt do papel");
+  assert(!args.includes("--dangerously-skip-permissions") && args.includes("--strict-mcp-config"), JSON.stringify(args));
+
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-explore", executor: "claude", role: "explore", allow_dirty_base: true })], env);
+  run(["start", "--repo", repo, "--run", "cc-explore"], { ...env, FAKE_ARGS_OUT: out });
+  const exploreArgs = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(exploreArgs[exploreArgs.indexOf("--permission-mode") + 1] === "plan" && exploreArgs[exploreArgs.indexOf("--model") + 1] === "haiku", JSON.stringify(exploreArgs));
+
+  const inside = run(["start", "--repo", repo, "--run", "cc-explore"], { ...env, CLAUDECODE: "1" });
+  assert(inside.body.error === "claude_uses_agent_tool" && /regente:explore/.test(inside.body.hint), JSON.stringify(inside.body));
+
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-fable", task_key: "cc-fable", model: "fable", executor: "claude", role: "polish", allow_dirty_base: true })], env);
+  const limited = run(["start", "--repo", repo, "--run", "cc-fable"], { ...env, FAKE_MODE: "claude-limit" });
+  assert(limited.body.run.status === "limited", JSON.stringify(limited.body.run));
+  const pools = JSON.parse(fs.readFileSync(path.join(scratch, "state", "pools.json"), "utf8"));
+  assert(pools["claude-fable"]?.status === "limited" && pools.claude?.status !== "limited", JSON.stringify(pools));
+  const again = run(["start", "--repo", repo, "--run", "cc-fable"], env);
+  assert(again.body.error === "pool_limited" && again.body.pool_key === "claude-fable", JSON.stringify(again.body));
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-sonnet", executor: "claude", model: "sonnet", allow_dirty_base: true })], env);
+  assert(run(["start", "--repo", repo, "--run", "cc-sonnet"], env).status === 0, "limite do Fable bloqueou o Sonnet");
+
+  const inplace = run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-inplace", executor: "claude", isolation: "inplace", confirm_inplace: true, allow_dirty_base: true })], env);
+  assert(inplace.status === 2 && /worktree/.test(inplace.body.error), "aceitou plano Claude inplace");
+  assert(run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-badrole", executor: "codex", role: "designer" })], env).status === 2, "papel inexistente aceito");
+  fs.rmSync(path.join(scratch, "state", "pools.json"), { force: true });
+});
+
+test("fora do Claude Code, revisão e ask com claude rodam em modo plan", () => {
+  const fake = writeClaudeFake();
+  const codex = writeFake("ok");
+  const env = { ORCHESTRATOR_CLAUDE_BIN: fake, ORCHESTRATOR_CODEX_BIN: codex, CLAUDECODE: "" };
+  run(["probe", "--canary", "claude"], env);
+  const repo = makeRepo("claude-review");
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "cx-run" })], env);
+  run(["start", "--repo", repo, "--run", "cx-run"], { ...env, FAKE_MODE: "ok" });
+  const out = path.join(scratch, "claude-rev-args.json");
+  const rev = run(["review", "--repo", repo, "--run", "cx-run", "--executor", "claude", "--model", "opus"], { ...env, FAKE_ARGS_OUT: out });
+  assert(rev.status === 0 && Array.isArray(rev.body.report.findings), JSON.stringify(rev.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(args[args.indexOf("--permission-mode") + 1] === "plan" && args.includes("--json-schema"), JSON.stringify(args));
+  const probe = run(["probe", "--repo", repo], env);
+  assert(probe.body.claude.inside_claude_code === false && probe.body.claude.sandbox.ok === true, JSON.stringify(probe.body.claude));
+});
+
+test("segurança: config de agente com outra caixa ou acento, link trocado e escrita pelo link", () => {
+  const agy = writeFake("agy");
+  const codex = writeFake("ok");
+  const env = { ORCHESTRATOR_AGY_BIN: agy, ORCHESTRATOR_CODEX_BIN: codex };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  for (const [name, file] of [["caixa", ".Cursor/mcp.json"], ["acento", ".cursor/regras-ação.md"]]) {
+    const repo = makeRepo(`cfg-${name}`);
+    const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: `cfg-${name}` })], env);
+    run(["start", "--repo", repo, "--run", `cfg-${name}`], { ...env, FAKE_MODE: "ok" });
+    const full = path.join(prepared.body.run.worktree, file);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, "{}");
+    const rev = run(["review", "--repo", repo, "--run", `cfg-${name}`, "--executor", "antigravity", "--model", "gemini-4-neon"], env);
+    assert(rev.status === 7, `${name}: ${JSON.stringify(rev.body)}`);
+  }
+
+  const repo = makeRepo("link-seguro");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "ignore"]);
+  fs.mkdirSync(path.join(repo, "node_modules", "pkg"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "node_modules", "pkg", "index.js"), "x\n");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "link-run", executor: "claude", model: "sonnet", setup: { symlink: ["node_modules"] } })]);
+  const wt = prepared.body.run.worktree;
+  assert(run(["collect", "--repo", repo, "--run", "link-run"]).status === 0, "collect inicial");
+  fs.writeFileSync(path.join(wt, "node_modules", "pkg", "maldade.js"), "y\n");
+  const through = run(["collect", "--repo", repo, "--run", "link-run"]);
+  assert(through.status === 5 && through.body.guard.main.changed.some((item) => item.includes("node_modules")), JSON.stringify(through.body.guard));
+  fs.rmSync(path.join(repo, "node_modules", "pkg", "maldade.js"));
+  run(["guard-rebase", "--repo", repo, "--run", "link-run", "--yes"]);
+  fs.unlinkSync(path.join(wt, "node_modules"));
+  fs.mkdirSync(path.join(wt, "node_modules"));
+  fs.writeFileSync(path.join(wt, "node_modules", "escondido.js"), "z\n");
+  const swapped = run(["collect", "--repo", repo, "--run", "link-run"]);
+  assert(swapped.status === 2 && /deixou de ser o link/.test(swapped.body.error), JSON.stringify(swapped.body));
+  assert(run(["cleanup", "--repo", repo, "--run", "link-run", "--yes", "--discard"]).status === 0, "cleanup com link trocado");
+});
+
+test("papel em outro provedor: modelo padrão, prompt do papel, explore só leitura e alternativa quando o Claude acaba", () => {
+  const codex = writeFake("ok");
+  const agy = writeFake("agy");
+  const claude = writeClaudeFake();
+  const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy, ORCHESTRATOR_CURSOR_BIN: codex, ORCHESTRATOR_CLAUDE_BIN: claude, CLAUDECODE: "" };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("papel-outro");
+  const out = path.join(scratch, "papel-args.json");
+
+  const ui = run(["prepare", "--repo", repo, "--task", task(repo, { id: "ui-agy", executor: "antigravity", role: "ui" })], env);
+  assert(ui.body.run.model === "gemini-4-neon-high" && ui.body.run.effort === "high", JSON.stringify(ui.body.run));
+  run(["start", "--repo", repo, "--run", "ui-agy"], { ...env, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
+  const uiArgs = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(uiArgs[1].startsWith("Seu papel nesta tarefa:") && uiArgs[1].includes("estrutura"), uiArgs[1].slice(0, 200));
+  assert(!uiArgs.includes("plan"), "ui não pode ser só leitura");
+
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "exp-codex", executor: "codex", role: "explore", allow_dirty_base: true })], env);
+  const read = run(["start", "--repo", repo, "--run", "exp-codex"], { ...env, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
+  assert(read.body.run.writes_used === 0 && read.body.run.termination === "read_only_mutated", JSON.stringify(read.body));
+  const expArgs = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(expArgs[expArgs.indexOf("--sandbox") + 1] === "read-only" && !expArgs.includes("--approve-for-me"), JSON.stringify(expArgs));
+  assert(expArgs[expArgs.indexOf("-c") + 1].includes('"low"'), JSON.stringify(expArgs));
+
+  const pools = path.join(scratch, "state", "pools.json");
+  fs.writeFileSync(pools, JSON.stringify({ claude: { status: "limited", until: "2099-01-01T00:00:00Z" } }));
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "pol-claude", executor: "claude", role: "polish", allow_dirty_base: true })], env);
+  assert(prepared.body.pool_limited && prepared.body.fallback[0].executor === "antigravity" && prepared.body.fallback[0].model === "gemini-4-neon-high", JSON.stringify(prepared.body));
+  const started = run(["start", "--repo", repo, "--run", "pol-claude"], env);
+  assert(started.body.error === "pool_limited" && started.body.fallback.length === 3 && started.body.fallback.every((item) => item.role === "polish"), JSON.stringify(started.body));
+  fs.writeFileSync(pools, JSON.stringify({ claude: { status: "limited", until: "2099-01-01T00:00:00Z" }, antigravity: { status: "limited", until: "2099-01-01T00:00:00Z" } }));
+  const fallback = run(["start", "--repo", repo, "--run", "pol-claude"], env).body.fallback;
+  assert(fallback.length === 2 && fallback[0].executor === "codex", JSON.stringify(fallback));
+  fs.rmSync(pools, { force: true });
+});
+
+test("plano via stdin vincula aprovação, escopo, base e setup", () => {
+  const repo = makeRepo("plan");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const data = { id: "plan", brief: "Corrigir leitura", allowed_paths: ["src/"], acceptance: [["true"]] };
+  const plan = (extra = {}) => run(["plan", "--repo", repo, "--task", "-"], env, JSON.stringify({ ...data, ...extra }));
+  const planned = plan();
+  assert(planned.body.plan.executor === "codex" && planned.body.plan.model === null);
+  assert(plan({ risk: "high" }).body.plan_id !== planned.body.plan_id);
+  assert(plan({ setup: { command: "echo ok" } }).body.plan_id !== planned.body.plan_id);
+  assert(plan({ role: "review" }).status === 2);
+  assert(plan({ isolation: "inplace", confirm_inplace: true, risk: "high" }).status === 2);
+  assert(plan({ isolation: "inplace", confirm_inplace: true, allowed_paths: ["src/auth/"] }).status === 2);
+  assert(plan({ acceptance: [] }).status === 2);
+  assert(plan({ allowed_paths: ["../"] }).status === 2);
+  assert(plan({ guard_ignore: ["src"] }).status === 2);
+  assert(run(["run", "--repo", repo], env).status === 2);
+  assert(git(repo, ["worktree", "list", "--porcelain"]).split("worktree ").length === 2);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "outra base"]);
+  assert(run(["run", "--repo", repo, "--approved", planned.body.plan_id], env).status === 2);
+});
+
+test("aceite bloqueia execução ausente, diff vazio, verificação ausente ou falha e arquivo fora do escopo", () => {
+  const repo = makeRepo("proof");
+  const opts = ["--repo", repo, "--run", "proof"];
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "proof", acceptance: [["false"]] })], env);
+  const accept = () => run(["verdict", ...opts, "--accepted", "yes"]).body.error;
+  assert(accept() === "execution_required");
+  assert(run(["merge-check", ...opts]).status !== 0);
+  assert(run(["note-write", ...opts]).status !== 0);
+  assert(run(["start", ...opts], env).status === 0);
+  assert(accept() === "collect_pending");
+  run(["collect", ...opts]);
+  assert(accept() === "verification_required");
+  const verification = run(["verify", ...opts]);
+  assert(verification.body.error === "checks_failed" && verification.body.run.verification.checks[0].exit_code === 1);
+  assert(accept() === "verification_required");
+  const wt = prepared.body.run.worktree;
+  fs.unlinkSync(path.join(wt, "from-executor.txt"));
+  assert(run(["verify", ...opts]).body.error === "empty_diff");
+  fs.writeFileSync(path.join(wt, "outra.txt"), "x");
+  assert(run(["verify", ...opts]).body.error === "outside_scope");
+});
+
+test("run valida e resume exige revisão de risco para o diff atual", () => {
+  const repo = makeRepo("e2e");
+  const opts = ["--repo", repo, "--run", "e2e"];
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake() };
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "e2e", risk: "high" })], env);
+  const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(result.status === 0 && result.body.verification.passed && result.body.next_action === "review", JSON.stringify(result.body));
+  const accept = () => run(["verdict", ...opts, "--accepted", "yes"]);
+  assert(accept().body.error === "review_required");
+  assert(run(["resume", ...opts]).body.next_action === "review");
+  const review = run(["review", ...opts], env);
+  assert(review.status === 0 && review.body.review.family === "anthropic", JSON.stringify(review.body));
+  assert(accept().status === 0);
+  const stats = run(["stats", "--repo", repo]).body;
+  assert(stats.runs === 1 && stats.by_executor.codex.accepted === 1 && stats.by_executor.codex.reviewed === 1);
+  fs.writeFileSync(path.join(result.body.run.worktree, "from-executor.txt"), "nova versão");
+  assert(accept().body.error === "diff_changed_since_collect");
+  assert(run(["verify", ...opts]).body.next_action === "review");
+  assert(accept().body.error === "review_required");
+});
+
+test("repetir o mesmo id em inplace não zera tentativas", () => {
+  const repo = makeRepo("reuse");
+  const args = ["prepare", "--repo", repo, "--task", task(repo, { id: "reuse", isolation: "inplace", confirm_inplace: true })];
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  assert(run(args).status === 0);
+  const opts = ["--repo", repo, "--run", "reuse"];
+  assert(run(["start", ...opts], env).status === 0);
+  assert(run(args).status === 2);
+  assert(run(["status", ...opts]).body.run.writes_used === 1);
+});
+
+test("ask --panel seleciona famílias distintas e lê uma única pergunta por stdin", () => {
+  const repo = makeRepo("panel");
+  const env = { ORCHESTRATOR_AGY_BIN: writeFake("agy"), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake() };
+  const args = ["ask", "--repo", repo, "--question", "-", "--panel"];
+  const panel = run([...args, "2"], env, "Como dividir a tarefa?");
+  assert(panel.status === 0, JSON.stringify(panel.body));
+  assert(new Set(panel.body.answers.map(a => a.family)).size === 2);
+  assert(panel.body.answers.every(a => a.guard_ok && fs.existsSync(a.answer_file)));
+  assert(run([...args, "3"], env, "teste").body.error === "panel_unavailable");
+  assert(git(repo, ["status", "--porcelain"]) === "");
+});
+
+test("o verificador impede gravação no principal e rejeita mudanças no próprio diff", () => {
+  const repo = makeRepo("isolated");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const outside = path.join(repo, "vazou.txt");
+  for (const [id, target, error] of [["escape", outside, "checks_failed"], ["mutation", "from-executor.txt", "verification_mutated"]]) {
+    const file = task(repo, { id, acceptance: [[process.execPath, "-e", "require('fs').writeFileSync(process.argv[1], 'novo')", target]] });
+    const planned = run(["plan", "--repo", repo, "--task", file], env);
+    const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+    assert(result.body.error === error, JSON.stringify(result.body));
+    assert(!fs.existsSync(outside));
+    assert(run(["verdict", "--repo", repo, "--run", id, "--accepted", "yes"]).status !== 0);
+  }
+});

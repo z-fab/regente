@@ -1,0 +1,9 @@
+{
+  "name": "regente",
+  "version": "0.7.0",
+  "description": "Delega tarefas entre Claude, Cursor, Codex e Antigravity. Verifica o resultado na worktree e resume a entrega no chat.",
+  "author": {
+    "name": "Fabricio Zillig"
+  },
+  "skills": "./skills/"
+}
