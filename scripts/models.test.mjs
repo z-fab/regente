@@ -52,7 +52,13 @@ MODELS
 test("override sem catálogo, sem duplicar sufixo nem aceitar modelo de terceiros", () => {
   assert.throws(() => resolveModel({ executor: "cursor" }));
   assert.throws(() => resolveModel({ executor: "antigravity", model: "claude-opus-x" }));
-  assert.throws(() => resolveModel({ executor: "cursor", model: "grok-47-fast" }));
+  assert.equal(resolveModel({ executor: "cursor", model: "grok-47-fast" }).model, "grok-47-fast");
+  const fast = resolveModel({ executor: "cursor", model: "grok-47-high-fast" });
+  assert.equal(cursorModelId(fast.model, fast.effort), "grok-47-high-fast");
+  assert.equal(fast.effort, "high");
+  const future = resolveModel({ executor: "cursor", model: "new_model-42" });
+  assert.equal(familyOf("cursor", future.model), null);
+  assert.throws(() => resolveModel({ executor: "cursor", model: "grok-47-paid-fast" }));
   assert.throws(() => resolveModel({ executor: "codex", model: "--help" }));
   assert.equal(resolveModel({ executor: "codex", model: "gpt-42-mini" }).model, "gpt-42-mini");
   assert.equal(cursorModelId("grok-47", "max"), "grok-47-xhigh");

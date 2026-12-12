@@ -9,7 +9,7 @@ const routes = {
   visual, vision: visual, review: visual,
 };
 const levels = ["low", "medium", "high", "xhigh", "max"];
-const suffix = /-(low|medium|high|xhigh|max)$/;
+const suffix = /-(low|medium|high|xhigh|max)(?:-fast)?$/;
 const excluded = /\b(?:fast|premium|credits?|paid|unavailable|orchestrator|disabled|legacy|deprecated)\b/i;
 
 export function origin(env = process.env) {
@@ -39,6 +39,14 @@ export function familyOf(executor, model) {
   return null;
 }
 
+// Na escolha explícita, o provedor valida a disponibilidade. Família sem
+// mapeamento permanece nula e não habilita revisão cruzada.
+function explicitModel(executor, id) {
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)) return false;
+  if (executor === "antigravity" && /^(?:claude|gpt-oss)(?:-|$)/.test(id)) return false;
+  return !excluded.test(executor === "cursor" ? id.replace(/-fast$/, "") : id);
+}
+
 function eligible(executor, id) {
   return typeof id === "string" && /^[a-z0-9][a-z0-9.-]{0,127}$/.test(id) && !excluded.test(id) && familyOf(executor, id);
 }
@@ -60,12 +68,12 @@ export function discover(executor, bin) {
 }
 
 export function cursorModelId(model, effort = "medium") {
-  if (!model?.startsWith("grok-") || suffix.test(model)) return model;
+  if (!model?.startsWith("grok-") || suffix.test(model) || model.endsWith("-fast")) return model;
   return model + "-" + (effort === "max" ? "xhigh" : effort);
 }
 
 export function agyModelId(model, effort = "medium") {
-  if (!model || suffix.test(model)) return model;
+  if (!model?.startsWith("gemini-") || suffix.test(model)) return model;
   const level = effort === "max" ? "xhigh" : effort;
   return model + "-" + (model.endsWith("-carbon") && level === "xhigh" ? "high" : level);
 }
@@ -78,7 +86,7 @@ export function resolveModel(task, bin) {
   if (!levels.includes(effort)) throw new Error("Esforço inválido.");
   let model = task.model;
   if (model != null) {
-    if (!eligible(executor, model)) throw new Error("Modelo inválido ou família não reconhecida para " + executor);
+    if (!explicitModel(executor, model)) throw new Error("Modelo inválido ou não permitido para " + executor);
   } else if (executor === "codex") {
     model = null;
   } else if (executor === "claude") {

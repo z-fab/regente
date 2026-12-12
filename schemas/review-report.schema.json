@@ -3,9 +3,26 @@
   "title": "ReviewReport",
   "type": "object",
   "additionalProperties": false,
-  "required": ["summary", "findings"],
+  "required": ["summary", "findings", "diff_read", "files_reviewed", "limitations", "supplemental_sha256", "resolutions"],
   "properties": {
     "summary": { "type": "string" },
+    "diff_read": { "type": "boolean" },
+    "files_reviewed": { "type": "array", "items": { "type": "string" } },
+    "limitations": { "type": "array", "items": { "type": "string" } },
+    "supplemental_sha256": { "type": ["string", "null"] },
+    "resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "reason"],
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string", "enum": ["resolved", "partially_resolved", "unresolved", "not_applicable"] },
+          "reason": { "type": "string" }
+        }
+      }
+    },
     "findings": {
       "type": "array",
       "items": {

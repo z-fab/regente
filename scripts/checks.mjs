@@ -11,6 +11,8 @@ export function checkTask(task) {
   if (!text(task.brief)) throw new Error("Informe o objetivo em brief.");
   if (!["worktree", "inplace"].includes(task.isolation)) throw new Error("isolation inválida.");
   if (task.isolation === "inplace" && task.confirm_inplace !== true) throw new Error("inplace exige confirm_inplace true.");
+  if (["low", "medium"].includes(task.risk)) task.risk = "normal";
+  if (task.risk === "critical") task.risk = "high";
   if (task.risk !== undefined && !["normal", "high"].includes(task.risk)) throw new Error("risk deve ser normal ou high.");
   if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) throw new Error("timeout_sec inválido.");
   if (task.role === "explore") {
