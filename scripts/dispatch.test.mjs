@@ -1,3 +1,4 @@
+import { suggestKondo } from "./kondo.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -1403,4 +1404,46 @@ test("status de consulta registra timeout e uma única repetição com logs sepa
   assert(run(["status", "--job", "../"]).status !== 0);
   fs.writeFileSync(path.join(scratch, "state", "jobs", "stale.json"), JSON.stringify({...job, pid: 892734, state: "running"}));
   assert(run(["status", "--job", "stale"]).body.job.state === "interrupted");
+});
+
+test("Kondo: plan e run lembram a abertura sem mover o cartão", () => {
+  const repo = makeRepo("kondo-ready");
+  const dir = path.join(repo, ".kondo/cards/origem");
+  fs.mkdirSync(dir, {recursive:true});
+  const card = path.join(dir, "origem.md");
+  const original = "---\nid: origem\nstatus: ready\n---\n";
+  fs.writeFileSync(card, original);
+  git(repo, ["add", ".kondo"]);
+  git(repo, ["commit", "-m", "ready"]);
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const plan = run(["plan", "--repo", repo, "--task", task(repo, {id:"parte", task_key:"origem"})], env);
+  assert(plan.body.kondo?.suggested_command.startsWith("kondo move origem building"), JSON.stringify(plan));
+  const result = run(["run", "--repo", repo, "--approved", plan.body.plan_id], env);
+  assert(result.body.kondo?.card === "origem" && result.body.kondo.status === "ready", JSON.stringify(result));
+  assert(fs.readFileSync(card, "utf8") === original);
+});
+
+test("Kondo: finish preserva os critérios e limita o lembrete ao cartão completo", async () => {
+  const repo = makeRepo("kondo-building");
+  const dir = path.join(repo, ".kondo/cards/origem");
+  fs.mkdirSync(dir, {recursive:true});
+  fs.writeFileSync(path.join(dir, "origem.md"), "---\nid: origem\nstatus: building\n---\n");
+  fs.writeFileSync(path.join(dir, "design.md"), "---\ncard: origem\ndesign_seq: 1\n---\nUma ideia.\n");
+  fs.writeFileSync(path.join(dir, "plan.md"), "---\ncard: origem\nplan_seq: 1\n---\n## Goal\nCorrigir.\n\n## Approach\nTeste.\n\n## Tasks\n- [x] Ajustar\n\n## Tests\n- [x] Validar — evidence: test -f README.md → ok\n");
+  git(repo, ["add", ".kondo"]);
+  git(repo, ["commit", "-m", "building"]);
+  const first = {id:"origem", repo, isolation:"worktree"};
+  const second = {id:"parte2", task_key:"origem", status:"running"};
+  const sha = git(repo, ["rev-parse","HEAD"]);
+  const hint = async (body, runs = [first]) => {
+    await suggestKondo(first, {body}, () => runs, true);
+    return body.kondo.suggested_command;
+  };
+  assert(await hint({error:"uncommitted"}) === "kondo brief origem");
+  const accepted = () => ({ok_to_merge:true, result_sha:sha});
+  assert((await hint(accepted())).startsWith("kondo move origem review --ref commit:" + sha));
+  assert(await hint(accepted(), [first,second]) === "kondo brief origem");
+  assert(git(repo,["status","--porcelain"]) === "");
+  fs.appendFileSync(path.join(dir, "plan.md"), "- [ ] Sem evidência\n");
+  assert(await hint(accepted()) === "kondo brief origem");
 });

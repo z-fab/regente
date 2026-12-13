@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { suggestKondo } from "./kondo.mjs";
 import { observe, activity } from "./activity.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -2877,9 +2878,20 @@ async function main() {
     let result;
     if (cmd === "doctor" || cmd === "probe") result = probe({ ...opts, discover: cmd === "doctor" });
     else if (cmd === "amend") result = amend(opts);
-    else if (cmd === "finish") result = finish(opts);
-    else if (cmd === "plan") result = plan(opts);
-    else if (cmd === "run") result = await execute(opts);
+    else if (cmd === "finish") {
+      result = finish(opts);
+      if (opts.accepted === "yes" && (result.code === 0 || result.body.error === "uncommitted")) {
+        await suggestKondo(readRun(repoTop(opts.repo || process.cwd()), opts.run), result, runsFor, true);
+      }
+    }
+    else if (cmd === "plan") {
+      result = plan(opts);
+      await suggestKondo(result.body.plan, result, runsFor);
+    }
+    else if (cmd === "run") {
+      result = await execute(opts);
+      await suggestKondo(result.body.run, result, runsFor);
+    }
     else if (cmd === "verify") result = verify(opts);
     else if (cmd === "resume") result = resume(opts);
     else if (cmd === "stats") result = stats(opts);
