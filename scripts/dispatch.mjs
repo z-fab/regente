@@ -1317,7 +1317,8 @@ function plan(opts) {
   const file = path.join(repoKey(repo).dir, "plans", id + ".json");
   ensureDir(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify(contract), { mode: 0o600 });
-  return { code: 0, body: { plan: contract, plan_id: id, ...quota, next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
+  const stale = staleWorktreesSummary(repo);
+  return { code: 0, body: { plan: contract, plan_id: id, ...quota, ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
 }
 
 function readPlan(opts) {
@@ -1952,29 +1953,290 @@ function mergeCheck(opts) {
   };
 }
 
-function cleanup(opts) {
-  if (opts.yes !== true) throw new Error("cleanup exige --yes.");
-  const repo = path.resolve(opts.repo || process.cwd());
-  const run = readRun(repo, opts.run);
-  if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
-  if (run.isolation === "worktree") {
-    const dirty = opts.discard === true ? "" : worktreeStatus(run).trim();
-    if (dirty && opts.discard !== true) {
-      throw new Error("A worktree tem alterações. Repita com --discard para removê-la.");
-    }
-    for (const { rel } of runLinks(run)) {
-      const dest = path.join(run.worktree, rel);
-      if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(dest);
-    }
-    const args = ["worktree", "remove", run.worktree];
-    if (opts.discard === true) args.push("--force");
-    runGit(run.repo, args);
-    if (opts["delete-branch"] === true && run.branch) {
-      runGit(run.repo, ["branch", "-D", run.branch]);
+const PREPARED_STALE_MS = 4 * 60 * 60 * 1000;
+
+function pathExistsStrict(target) {
+  try {
+    fs.lstatSync(target);
+    return { exists: true };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { exists: false };
+    return { exists: null, error };
+  }
+}
+
+function isIntegratedInHead(top, ref) {
+  if (gitOk(top, ["merge-base", "--is-ancestor", ref, "HEAD"])) {
+    return { integrated: true, via: "ancestor" };
+  }
+  const merged = spawnSync("git", [...SAFE_GIT, "merge-tree", "--write-tree", "HEAD", ref], {
+    cwd: top,
+    env: gitEnv(),
+    encoding: "utf8",
+    maxBuffer: MAX_BUFFER,
+  });
+  if (merged.status === 0) {
+    const mergeTree = (merged.stdout || "").trim().split("\n")[0]?.trim();
+    const headTree = runGit(top, ["rev-parse", "HEAD^{tree}"]).trim();
+    if (mergeTree && mergeTree === headTree) {
+      return { integrated: true, via: "tree" };
     }
   }
-  const saved = writeRun(repo, { ...run, status: "cleaned", worktree_removed: run.isolation === "worktree" });
-  return { code: 0, body: { run: saved } };
+  return { integrated: false, via: null };
+}
+
+function canonicalPath(target) {
+  let cur = path.resolve(target);
+  const tail = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(target);
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function pruneWorktreeMetadata(top, run) {
+  const common = canonicalPath(path.resolve(top, runGit(top, ["rev-parse", "--git-common-dir"]).trim()));
+  const worktreesDir = path.join(common, "worktrees");
+  const gitDir = canonicalPath(trustedGitDir(run));
+  if (!gitDir.startsWith(worktreesDir + path.sep)) return false;
+  if (!fs.existsSync(gitDir)) return false;
+  const gitdirFile = path.join(gitDir, "gitdir");
+  if (!fs.existsSync(gitdirFile)) return false;
+  const pointed = canonicalPath(fs.readFileSync(gitdirFile, "utf8").trim());
+  const expected = canonicalPath(path.join(run.worktree, ".git"));
+  if (pointed !== expected) return false;
+  fs.rmSync(gitDir, { recursive: true, force: true });
+  return true;
+}
+
+function classifyCleanup(top, run) {
+  const base = { id: run.id, status: run.status, role: run.role, branch: run.branch, worktree: run.worktree };
+  try {
+    if (runningState(run) === "active") {
+      return { ...base, state: "active", safe_to_clean: false, reason: "Execução em andamento." };
+    }
+    const branchRef = run.branch ? `refs/heads/${run.branch}` : null;
+    const branchExists = Boolean(branchRef && gitOk(top, ["show-ref", "--verify", "--quiet", branchRef]));
+    const dirCheck = run.worktree ? pathExistsStrict(run.worktree) : { exists: false };
+    if (dirCheck.exists === null) {
+      return { ...base, state: "untrusted", safe_to_clean: false, branch_exists: branchExists, reason: `Pasta da worktree inacessível (${dirCheck.error?.code || "erro"}).` };
+    }
+    if (!dirCheck.exists) {
+      if (branchExists) {
+        const integration = isIntegratedInHead(top, branchRef);
+        return integration.integrated
+          ? { ...base, state: "missing_dir", safe_to_clean: true, branch_exists: true, branch_merged: true, merged_via: integration.via, reason: "Worktree já removida do disco e branch já está integrada em HEAD." }
+          : { ...base, state: "unmerged", safe_to_clean: false, branch_exists: true, branch_merged: false, dir_exists: false, reason: "Worktree ausente, mas a branch tem commits fora do HEAD atual." };
+      }
+      return { ...base, state: "missing_dir", safe_to_clean: true, branch_exists: false, branch_merged: null, reason: "Worktree e branch já não existem." };
+    }
+    let dirty;
+    try {
+      dirty = worktreeStatus(run).trim();
+    } catch {
+      return { ...base, state: "untrusted", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree não confiável ou corrompida; revise antes de descartar." };
+    }
+    if (dirty) {
+      return { ...base, state: "dirty", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree tem alterações não commitadas." };
+    }
+    const wtHead = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
+    let wtSymRef = null;
+    try {
+      wtSymRef = worktreeGit(run, ["symbolic-ref", "-q", "HEAD"]).trim();
+    } catch {
+      wtSymRef = null;
+    }
+    if (branchExists) {
+      const branchSha = runGit(top, ["rev-parse", branchRef]).trim();
+      if (wtSymRef !== branchRef || wtHead !== branchSha) {
+        return { ...base, state: "unmerged", safe_to_clean: false, branch_exists: true, head_mismatch: true, reason: "HEAD da worktree diverge da branch esperada (detached ou outra branch)." };
+      }
+    }
+    const refToCheck = branchExists ? branchRef : wtHead;
+    const integration = isIntegratedInHead(top, refToCheck);
+    if (wtHead === run.base_sha) {
+      if (run.status === "prepared") {
+        const createdMs = Date.parse(run.created_at || "");
+        const stalePrepared = Number.isFinite(createdMs) && Date.now() - createdMs >= PREPARED_STALE_MS;
+        return stalePrepared
+          ? { ...base, state: "stale_prepared", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree preparada há mais de 4h e nunca executada." }
+          : { ...base, state: "prepared", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree preparada e ainda não executada." };
+      }
+      return { ...base, state: "empty", safe_to_clean: true, branch_exists: branchExists, branch_merged: integration.integrated, reason: "Worktree limpa sem alterações." };
+    }
+    if (integration.integrated) {
+      return { ...base, state: "merged", safe_to_clean: true, branch_exists: branchExists, branch_merged: true, merged_via: integration.via, reason: "Branch já integrada no HEAD atual." };
+    }
+    return { ...base, state: "unmerged", safe_to_clean: false, branch_exists: branchExists, branch_merged: false, reason: "Branch tem commits não integrados no HEAD atual." };
+  } catch (error) {
+    return { ...base, state: "error", safe_to_clean: false, reason: error.message };
+  }
+}
+
+function findOrphans(top, knownRuns) {
+  const orphans = [];
+  const activeWorktrees = new Set(
+    knownRuns
+      .filter((r) => r.isolation === "worktree" && r.status !== "cleaned" && r.worktree)
+      .map((r) => canonicalPath(r.worktree)),
+  );
+  const activeBranches = new Set(
+    knownRuns
+      .filter((r) => r.isolation === "worktree" && r.status !== "cleaned" && r.branch)
+      .map((r) => r.branch),
+  );
+  const topReal = canonicalPath(top);
+  const repoWorktreesBase = canonicalPath(path.join(worktreesRoot(), path.basename(top))) + path.sep;
+  const repoAsksBase = canonicalPath(path.join(repoKey(top).dir, "asks")) + path.sep;
+  try {
+    const raw = runGit(top, ["worktree", "list", "--porcelain"]);
+    for (const block of raw.split("\n\n")) {
+      const wtLine = block.split("\n").find((line) => line.startsWith("worktree "));
+      if (!wtLine) continue;
+      const wtPath = canonicalPath(wtLine.slice("worktree ".length).trim());
+      if (wtPath === topReal) continue;
+      const isManaged = wtPath.startsWith(repoWorktreesBase) || wtPath.startsWith(repoAsksBase);
+      if (isManaged && !activeWorktrees.has(wtPath)) {
+        orphans.push({ kind: "worktree", path: wtPath, reason: "Worktree sob diretório do Regente sem execução ativa correspondente." });
+      }
+    }
+  } catch {
+    // Não derruba o inventário se git worktree list falhar.
+  }
+  try {
+    const raw = runGit(top, ["branch", "--list", "regente/*", "--format=%(refname:short)"]);
+    for (const branch of raw.split("\n").map((line) => line.trim()).filter(Boolean)) {
+      if (!activeBranches.has(branch)) {
+        orphans.push({ kind: "branch", branch, reason: "Branch regente/* sem execução ativa correspondente." });
+      }
+    }
+  } catch {
+    // Não derruba o inventário se git branch --list falhar.
+  }
+  return orphans;
+}
+
+function cleanupInventory(top) {
+  const allRuns = runsFor(top);
+  const worktrees = allRuns
+    .filter((run) => run.isolation === "worktree" && run.status !== "cleaned")
+    .map((run) => classifyCleanup(top, run));
+  const safe_to_clean = worktrees.filter((item) => item.safe_to_clean).map((item) => item.id);
+  const needs_confirmation = worktrees
+    .filter((item) => !item.safe_to_clean && item.state !== "active" && item.state !== "prepared")
+    .map((item) => item.id);
+  const orphans = findOrphans(top, allRuns);
+  return { worktrees, safe_to_clean, needs_confirmation, orphans };
+}
+
+function staleWorktreesSummary(top) {
+  try {
+    const { safe_to_clean, needs_confirmation, orphans } = cleanupInventory(top);
+    const count = safe_to_clean.length + needs_confirmation.length + orphans.length;
+    if (!count) return null;
+    return {
+      count,
+      safe_to_clean,
+      needs_confirmation,
+      ...(orphans.length ? { orphans_count: orphans.length } : {}),
+      hint: safe_to_clean.length
+        ? "Há worktrees já integradas ou vazias. Rode cleanup --merged --yes (sem precisar perguntar) e consulte o usuário sobre as demais."
+        : "Há worktrees ou branches antigas pendentes. Rode cleanup --list e consulte o usuário antes de descartar.",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function removeRunWorktree(top, run, { discard = false, deleteBranch = false } = {}) {
+  let saved = run;
+  if (run.isolation === "worktree") {
+    const dirCheck = run.worktree ? pathExistsStrict(run.worktree) : { exists: false };
+    if (dirCheck.exists === null) {
+      throw new Error(`Pasta da worktree inacessível (${dirCheck.error?.code || "erro"}).`);
+    }
+    if (dirCheck.exists) {
+      const dirty = discard ? "" : worktreeStatus(run).trim();
+      if (dirty && !discard) {
+        throw new Error("A worktree tem alterações. Repita com --discard para removê-la.");
+      }
+      for (const { rel } of runLinks(run)) {
+        const dest = path.join(run.worktree, rel);
+        if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(dest);
+      }
+      const args = ["worktree", "remove", run.worktree];
+      if (discard) args.push("--force");
+      runGit(top, args);
+    } else {
+      pruneWorktreeMetadata(top, run);
+    }
+    saved = writeRun(top, { ...run, status: "cleaned", worktree_removed: true });
+    if (deleteBranch && run.branch && gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/${run.branch}`])) {
+      runGit(top, ["branch", "-D", run.branch]);
+      saved = writeRun(top, { ...saved, branch_deleted: true });
+    } else if (deleteBranch) {
+      saved = writeRun(top, { ...saved, branch_deleted: false });
+    }
+    return saved;
+  }
+  return writeRun(top, { ...run, status: "cleaned", worktree_removed: false });
+}
+
+function cleanup(opts) {
+  const repo = repoTop(path.resolve(opts.repo || process.cwd()));
+  if (opts.list === true) {
+    const { worktrees, safe_to_clean, needs_confirmation, orphans } = cleanupInventory(repo);
+    const next_action = safe_to_clean.length
+      ? "Use cleanup --merged --yes para remover worktrees já integradas/vazias. Confirme com o usuário antes de descartar trabalho não integrado ou órfãos."
+      : needs_confirmation.length || orphans.length
+        ? "Confirme com o usuário antes de descartar worktrees não integradas ou órfãos."
+        : "Nenhuma worktree pendente de limpeza.";
+    return { code: 0, body: { repo, worktrees, safe_to_clean, needs_confirmation, orphans, next_action } };
+  }
+  if (opts.yes !== true) throw new Error("cleanup exige --yes.");
+  return withLock(repo, () => {
+    if (opts.merged === true) {
+      const { worktrees, orphans } = cleanupInventory(repo);
+      const cleaned = [];
+      const skipped = [];
+      const failed = [];
+      for (const item of worktrees) {
+        if (!item.safe_to_clean) {
+          skipped.push({ id: item.id, state: item.state, reason: item.reason });
+          continue;
+        }
+        try {
+          const run = readRun(repo, item.id);
+          const saved = removeRunWorktree(repo, run, { discard: false, deleteBranch: true });
+          cleaned.push({ id: saved.id, state: item.state, branch_deleted: Boolean(saved.branch_deleted) });
+        } catch (error) {
+          failed.push({ id: item.id, state: item.state, error: error.message });
+        }
+      }
+      const next_action = failed.length
+        ? "Alguns itens falharam na limpeza; confira failed."
+        : skipped.some((s) => s.state !== "active" && s.state !== "prepared") || orphans.length
+          ? "Worktrees seguras removidas. Consulte o usuário sobre os itens restantes antes de descartar."
+          : cleaned.length
+            ? "Limpeza concluída."
+            : "Nenhuma worktree elegível para limpeza automática.";
+      return { code: 0, body: { repo, cleaned, skipped, failed, orphans, next_action } };
+    }
+    const run = readRun(repo, opts.run);
+    if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
+    const saved = removeRunWorktree(repo, run, {
+      discard: opts.discard === true,
+      deleteBranch: opts["delete-branch"] === true,
+    });
+    return { code: 0, body: { run: saved } };
+  });
 }
 
 // Execução só leitura, para revisão e brainstorm. Não conta no teto de escritas.
@@ -2206,8 +2468,21 @@ function collectImages(opts, dest) {
 }
 
 function shot(opts) {
-  if (!opts["out-dir"]) throw new Error("--out-dir é obrigatório.");
-  return { code: 0, body: { files: takeShots(opts, path.resolve(opts["out-dir"])) } };
+  let outDir;
+  if (opts["out-dir"]) {
+    outDir = path.resolve(opts["out-dir"]);
+  } else {
+    const stamp = `shot-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
+    let base = path.join(stateRoot(), "shots");
+    try {
+      const top = repoTop(path.resolve(opts.repo || process.cwd()));
+      base = path.join(repoKey(top).dir, "shots");
+    } catch {
+      // Fora de um repositório Git, salva no estado global do Regente.
+    }
+    outDir = path.join(base, opts.run ? safeName(opts.run) : stamp);
+  }
+  return { code: 0, body: { out_dir: outDir, files: takeShots(opts, outDir) } };
 }
 
 // Roda o executor só leitura, marca a cota se ele devolver limite e devolve a resposta.
@@ -2750,7 +3025,8 @@ function status(opts) {
     return { code: 0, body: { run, activity, pools: readPools() } };
   }
   const runs = runsFor(repo);
-  return { code: 0, body: { runs: runs.map((run) => withDeadlineForStatus(repo, run)), pools: readPools() } };
+  const stale = staleWorktreesSummary(repoTop(repo));
+  return { code: 0, body: { runs: runs.map((run) => withDeadlineForStatus(repo, run)), pools: readPools(), ...(stale ? { stale_worktrees: stale } : {}) } };
 }
 
 function probe(opts) {
@@ -2856,10 +3132,10 @@ const HELP = {
   verdict: "verdict --repo <repo> --run <id> --accepted yes|no [--notes \"...\"]",
   review: "review --repo <repo> --run <id> [--follow-up] [--executor codex|cursor|antigravity|claude --model <m>] [--effort e] [--focus \"...\"] [--attach a.png --attach b.png | --attach a.png,b.png] [--shot <url> --widths 390,1280 --scheme dark --wait-for <seletor> --wait-ms 1200] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota]",
   ask: "ask [--repo <repo>] [--base <ref> | --text-only] [--panel 2|3|executor:modelo,... | --executor <e> --model <m>] [--effort e] --question <arquivo|-> [--out <arquivo>] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota] [--attach ...] [--shot <url> ...] [--only-attachments]",
-  shot: "shot --shot <url> --out-dir <pasta> [--widths 390,1280] [--scheme light|dark] [--wait-for <seletor>] [--wait-ms 1200]",
+  shot: "shot --shot <url> [--repo <repo>] [--run <id>] [--out-dir <pasta>] [--widths 390,1280] [--scheme light|dark] [--wait-for <seletor>] [--wait-ms 1200]",
   "guard-rebase": "guard-rebase --repo <repo> --run <id> [--yes]  Mostra o que mudou no checkout principal e, com --yes, aceita como mudança sua e refaz o retrato.",
   "merge-check": "merge-check --repo <repo> --run <id> [--authorized <sha>]",
-  cleanup: "cleanup --repo <repo> --run <id> --yes [--discard] [--delete-branch]",
+  cleanup: "cleanup --repo <repo> (--list | --merged --yes | --run <id> --yes [--discard] [--delete-branch])",
   status: "status --job <id> | --repo <repo> [--run <id> [--diff]]",
   "guard-snapshot": "guard-snapshot --repo <repo> --out <arquivo>",
   "guard-check": "guard-check --repo <repo> --snapshot <arquivo>",

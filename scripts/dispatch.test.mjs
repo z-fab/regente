@@ -1447,3 +1447,134 @@ test("Kondo: finish preserva os critérios e limita o lembrete ao cartão comple
   fs.appendFileSync(path.join(dir, "plan.md"), "- [ ] Sem evidência\n");
   assert(await hint(accepted()) === "kondo brief origem");
 });
+
+test("cleanup --list, --merged e stale_worktrees removem só o que já foi integrado ou sumiu", () => {
+  const repo = makeRepo("cleanup-batch");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+
+  // 1. merged: com commit integrado em HEAD
+  const rMerged = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-merged" })], env);
+  fs.writeFileSync(path.join(rMerged.body.run.worktree, "merged.txt"), "ok\n");
+  git(rMerged.body.run.worktree, ["add", "merged.txt"]);
+  git(rMerged.body.run.worktree, ["commit", "-m", "feat: merged"]);
+  git(repo, ["merge", "--no-ff", "regente/wt-merged", "-m", "merge wt-merged"]);
+
+  // 2. unmerged: commit não integrado
+  const rUnmerged = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-unmerged" })], env);
+  fs.writeFileSync(path.join(rUnmerged.body.run.worktree, "unmerged.txt"), "pendente\n");
+  git(rUnmerged.body.run.worktree, ["add", "unmerged.txt"]);
+  git(rUnmerged.body.run.worktree, ["commit", "-m", "feat: unmerged"]);
+
+  // 3. dirty: alteração não commitada
+  const rDirty = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-dirty" })], env);
+  fs.writeFileSync(path.join(rDirty.body.run.worktree, "dirty.txt"), "sujo\n");
+
+  // 4. prepared: recém-preparada, ainda não executada
+  const rPrepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-prepared" })], env);
+
+  // 5. missing_dir: pasta apagada manualmente, branch já ancestral de HEAD
+  const rMissing = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-missing" })], env);
+  fs.rmSync(rMissing.body.run.worktree, { recursive: true, force: true });
+
+  const listed = run(["cleanup", "--repo", repo, "--list"], env);
+  assert(listed.status === 0, JSON.stringify(listed.body));
+  const byId = Object.fromEntries(listed.body.worktrees.map((w) => [w.id, w]));
+  assert(byId["wt-merged"].state === "merged" && byId["wt-merged"].safe_to_clean === true, JSON.stringify(byId["wt-merged"]));
+  assert(byId["wt-unmerged"].state === "unmerged" && byId["wt-unmerged"].safe_to_clean === false, JSON.stringify(byId["wt-unmerged"]));
+  assert(byId["wt-dirty"].state === "dirty" && byId["wt-dirty"].safe_to_clean === false, JSON.stringify(byId["wt-dirty"]));
+  assert(byId["wt-prepared"].state === "prepared" && byId["wt-prepared"].safe_to_clean === false, JSON.stringify(byId["wt-prepared"]));
+  assert(byId["wt-missing"].state === "missing_dir" && byId["wt-missing"].safe_to_clean === true, JSON.stringify(byId["wt-missing"]));
+
+  // status e plan reportam stale_worktrees (ignorando prepared)
+  const st = run(["status", "--repo", repo], env);
+  assert(st.body.stale_worktrees?.safe_to_clean.includes("wt-merged"), JSON.stringify(st.body.stale_worktrees));
+  assert(st.body.stale_worktrees?.needs_confirmation.includes("wt-unmerged"), JSON.stringify(st.body.stale_worktrees));
+  assert(!st.body.stale_worktrees?.needs_confirmation.includes("wt-prepared"), JSON.stringify(st.body.stale_worktrees));
+
+  const pl = run(["plan", "--repo", repo, "--task", task(repo, { id: "wt-next" })], env);
+  assert(pl.status === 0 && pl.body.stale_worktrees?.safe_to_clean.includes("wt-merged"), JSON.stringify(pl.body));
+
+  // cleanup --merged exige --yes
+  assert(run(["cleanup", "--repo", repo, "--merged"], env).status !== 0);
+
+  // cleanup --merged --yes limpa apenas merged e missing_dir, preservando unmerged, dirty e prepared
+  const pruned = run(["cleanup", "--repo", repo, "--merged", "--yes"], env);
+  assert(pruned.status === 0, JSON.stringify(pruned.body));
+  const cleanedIds = pruned.body.cleaned.map((c) => c.id).sort();
+  assert(JSON.stringify(cleanedIds) === JSON.stringify(["wt-merged", "wt-missing"]), JSON.stringify(pruned.body));
+  assert(!fs.existsSync(rMerged.body.run.worktree), "wt-merged não foi removida");
+  assert(fs.existsSync(rUnmerged.body.run.worktree), "wt-unmerged foi removida sem confirmação");
+  assert(fs.existsSync(rDirty.body.run.worktree), "wt-dirty foi removida sem confirmação");
+  assert(fs.existsSync(rPrepared.body.run.worktree), "wt-prepared foi removida");
+
+  // branch da wt-merged foi deletada, branch da wt-unmerged permaneceu
+  const branches = git(repo, ["branch", "--list", "regente/*"]);
+  assert(!branches.includes("regente/wt-merged"), branches);
+  assert(!branches.includes("regente/wt-missing"), branches);
+  assert(branches.includes("regente/wt-unmerged"), branches);
+});
+
+test("cleanup cobre squash, detached HEAD, prepared antigo, órfãos, prune isolado e shot fora do repo", () => {
+  const repo = makeRepo("cleanup-edge");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+
+  // 1. squash merge (não é ancestral, mas árvore coincide com HEAD)
+  const rSquash = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-squash" })], env);
+  fs.writeFileSync(path.join(rSquash.body.run.worktree, "squash.txt"), "squashed\n");
+  git(rSquash.body.run.worktree, ["add", "squash.txt"]);
+  git(rSquash.body.run.worktree, ["commit", "-m", "feat: squash"]);
+  git(repo, ["merge", "--squash", "regente/wt-squash"]);
+  git(repo, ["commit", "-m", "squash wt-squash"]);
+
+  // 2. detached HEAD na worktree (branch fica em base_sha, mas há commit destacado)
+  const rDetached = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-detached" })], env);
+  git(rDetached.body.run.worktree, ["checkout", "--detach", "HEAD"]);
+  fs.writeFileSync(path.join(rDetached.body.run.worktree, "detached.txt"), "solto\n");
+  git(rDetached.body.run.worktree, ["add", "detached.txt"]);
+  git(rDetached.body.run.worktree, ["commit", "-m", "commit destacado"]);
+
+  // 3. prepared antigo (> 4h) -> stale_prepared em needs_confirmation
+  const rOldPrep = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-old-prep" })], env);
+  const runFile = path.join(path.dirname(path.dirname(rOldPrep.body.run.log_stdout)), "runs", "wt-old-prep.json");
+  const oldRun = JSON.parse(fs.readFileSync(runFile, "utf8"));
+  oldRun.created_at = new Date(Date.now() - 5 * 3600 * 1000).toISOString();
+  fs.writeFileSync(runFile, JSON.stringify(oldRun));
+
+  // 4. missing_dir não faz prune global em worktree externa do usuário cuja pasta sumiu
+  const extWt = path.join(scratch, "user-external-wt");
+  git(repo, ["worktree", "add", "--detach", extWt, "HEAD"]);
+  fs.rmSync(extWt, { recursive: true, force: true });
+  const rMissing = run(["prepare", "--repo", repo, "--task", task(repo, { id: "wt-missing-iso" })], env);
+  fs.rmSync(rMissing.body.run.worktree, { recursive: true, force: true });
+
+  // 5. órfãos: branch regente/* sem run
+  git(repo, ["branch", "regente/orfa"]);
+
+  const listed = run(["cleanup", "--repo", repo, "--list"], env);
+  assert(listed.status === 0, JSON.stringify(listed.body));
+  const byId = Object.fromEntries(listed.body.worktrees.map((w) => [w.id, w]));
+  assert(byId["wt-squash"].state === "merged" && byId["wt-squash"].merged_via === "tree", JSON.stringify(byId["wt-squash"]));
+  assert(byId["wt-detached"].state === "unmerged" && byId["wt-detached"].head_mismatch === true && byId["wt-detached"].safe_to_clean === false, JSON.stringify(byId["wt-detached"]));
+  assert(byId["wt-old-prep"].state === "stale_prepared" && listed.body.needs_confirmation.includes("wt-old-prep"), JSON.stringify(byId["wt-old-prep"]));
+  assert(listed.body.orphans.some((o) => o.kind === "branch" && o.branch === "regente/orfa"), JSON.stringify(listed.body.orphans));
+
+  const pruned = run(["cleanup", "--repo", repo, "--merged", "--yes"], env);
+  assert(pruned.status === 0 && pruned.body.failed.length === 0, JSON.stringify(pruned.body));
+  const cleanedIds = pruned.body.cleaned.map((c) => c.id).sort();
+  assert(JSON.stringify(cleanedIds) === JSON.stringify(["wt-missing-iso", "wt-squash"]), JSON.stringify(pruned.body));
+  assert(fs.existsSync(rDetached.body.run.worktree), "wt-detached foi removida");
+  assert(fs.existsSync(rOldPrep.body.run.worktree), "wt-old-prep foi removida");
+  // Worktree externa do usuário continua registrada nos metadados (prune não foi global)
+  const wtList = git(repo, ["worktree", "list", "--porcelain"]);
+  assert(wtList.includes("user-external-wt"), wtList);
+  assert(!wtList.includes("wt-missing-iso"), wtList);
+  // Branch órfã não foi removida automaticamente
+  assert(git(repo, ["branch", "--list", "regente/orfa"]).includes("regente/orfa"));
+
+  // 6. shot sem --out-dir salva fora do repositório (no estado do Regente)
+  const pw = writePlaywrightFake();
+  const shots = run(["shot", "--repo", repo, "--shot", "http://localhost:5173/", "--widths", "390"], { ORCHESTRATOR_PLAYWRIGHT_BIN: pw });
+  assert(shots.status === 0 && shots.body.files.length === 1, JSON.stringify(shots.body));
+  assert(shots.body.out_dir.startsWith(path.join(scratch, "state")), JSON.stringify(shots.body));
+  assert(git(repo, ["status", "--porcelain"]) === "", "shot sujou o repositório");
+});
