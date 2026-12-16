@@ -970,15 +970,25 @@ test("setup.symlink liga pasta ignorada, fica fora do diff e do uncommitted, e o
   git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v"]);
   const bad = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-bad", executor: "claude", model: "sonnet", setup: { symlink: ["versionado.txt"] } })]);
   assert(bad.status === 2 && /ignorada/.test(bad.body.error), JSON.stringify(bad.body));
-  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-run", executor: "claude", model: "sonnet", setup: { symlink: ["node_modules"] } })]);
+  // O cache do Astro do principal não entra na worktree; o build grava o próprio, dentro da sandbox.
+  fs.mkdirSync(path.join(repo, "node_modules", ".astro"));
+  fs.writeFileSync(path.join(repo, "node_modules", ".astro", "data-store.json"), "principal\n");
+  const writeCache = [process.execPath, "-e", "const fs=require('fs');fs.mkdirSync('node_modules/.astro',{recursive:true});fs.writeFileSync('node_modules/.astro/data-store.json','worktree')"];
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-run", executor: "claude", model: "sonnet", setup: { symlink: ["node_modules"] }, acceptance: [writeCache] })]);
   assert(prepared.status === 0, JSON.stringify(prepared.body));
   const wt = prepared.body.run.worktree;
-  assert(fs.lstatSync(path.join(wt, "node_modules")).isSymbolicLink(), "sem link");
+  const nm = path.join(wt, "node_modules");
+  assert(fs.lstatSync(nm).isDirectory() && !fs.lstatSync(nm).isSymbolicLink(), "node_modules em camadas é pasta");
+  assert(fs.lstatSync(path.join(nm, "pkg")).isSymbolicLink() && fs.existsSync(path.join(nm, "pkg", "index.js")), "pacote ligado");
+  assert(!fs.existsSync(path.join(nm, ".astro")), "o cache do principal não é ligado");
   run(["note-write", "--repo", repo, "--run", "sym-run"]);
   fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
   const collected = run(["collect", "--repo", repo, "--run", "sym-run"]);
   assert(collected.status === 0 && collected.body.run.files_changed.length === 1, JSON.stringify(collected.body.run.files_changed));
-  assert(run(["verify", "--repo", repo, "--run", "sym-run"]).status === 0);
+  const verified = run(["verify", "--repo", repo, "--run", "sym-run"]);
+  assert(verified.status === 0, JSON.stringify(verified.body));
+  assert(fs.readFileSync(path.join(nm, ".astro", "data-store.json"), "utf8") === "worktree", "cache da worktree");
+  assert(fs.readFileSync(path.join(repo, "node_modules", ".astro", "data-store.json"), "utf8") === "principal\n", "cache do principal intacto");
   run(["verdict", "--repo", repo, "--run", "sym-run", "--accepted", "yes"]);
   git(wt, ["add", "feito.txt"]);
   git(wt, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "feito"]);
@@ -987,6 +997,51 @@ test("setup.symlink liga pasta ignorada, fica fora do diff e do uncommitted, e o
   const clean = run(["cleanup", "--repo", repo, "--run", "sym-run", "--yes"]);
   assert(clean.status === 0 && !fs.existsSync(wt), JSON.stringify(clean.body));
   assert(fs.existsSync(path.join(repo, "node_modules", "pkg", "index.js")), "cleanup apagou o node_modules do principal");
+});
+
+test("cleanup não segue uma pasta-mãe trocada por link até o node_modules do principal", () => {
+  const repo = makeRepo("link-mae");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "node_modules/\n");
+  fs.mkdirSync(path.join(repo, "app"));
+  fs.writeFileSync(path.join(repo, "app", "main.js"), "x\n");
+  git(repo, ["add", "."]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "app"]);
+  fs.mkdirSync(path.join(repo, "app", "node_modules", "pkg"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "app", "node_modules", "pkg", "index.js"), "x\n");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "mae-run", executor: "claude", model: "sonnet", setup: { symlink: ["app/node_modules"] } })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  fs.rmSync(path.join(wt, "app"), { recursive: true });
+  fs.symlinkSync(path.join(repo, "app"), path.join(wt, "app"));
+  run(["cleanup", "--repo", repo, "--run", "mae-run", "--yes", "--discard"]);
+  assert(fs.existsSync(path.join(repo, "app", "node_modules", "pkg", "index.js")), "cleanup apagou o node_modules do principal");
+});
+
+test("rebase da worktree sobre o principal: o escopo conta só o que a execução mudou", () => {
+  const repo = makeRepo("rebase-escopo");
+  const id = (who) => ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...who];
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "reb-run", executor: "claude", model: "sonnet" })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  run(["note-write", "--repo", repo, "--run", "reb-run"]);
+  fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
+  git(wt, ["add", "feito.txt"]);
+  git(wt, id(["commit", "-m", "feito"]));
+  // Outro trabalho entra no principal, fora do escopo da execução; a worktree é rebaseada sobre ele.
+  fs.writeFileSync(path.join(repo, "outro.txt"), "de outra sessão\n");
+  git(repo, ["add", "outro.txt"]);
+  git(repo, id(["commit", "-m", "outro"]));
+  run(["guard-rebase", "--repo", repo, "--run", "reb-run", "--yes"]);
+  git(wt, id(["rebase", "main"]));
+  const collected = run(["collect", "--repo", repo, "--run", "reb-run"]);
+  assert(collected.status === 0, JSON.stringify(collected.body).slice(0, 600));
+  strict.deepEqual(collected.body.run.files_changed, ["A\tfeito.txt"]);
+  strict.equal(collected.body.run.rebased_onto, git(repo, ["rev-parse", "HEAD"]));
+  const verified = run(["verify", "--repo", repo, "--run", "reb-run"]);
+  assert(verified.status === 0, JSON.stringify(verified.body).slice(0, 600));
+  run(["verdict", "--repo", repo, "--run", "reb-run", "--accepted", "yes"]);
+  const merge = run(["merge-check", "--repo", repo, "--run", "reb-run"]);
+  assert(merge.status === 0 && merge.body.base_sha === collected.body.run.rebased_onto, JSON.stringify(merge.body).slice(0, 600));
 });
 
 test("--help funciona em cada subcomando", () => {
@@ -1146,8 +1201,20 @@ test("segurança: config de agente com outra caixa ou acento, link trocado e esc
   assert(through.status === 5 && through.body.guard.main.changed.some((item) => item.includes("node_modules")), JSON.stringify(through.body.guard));
   fs.rmSync(path.join(repo, "node_modules", "pkg", "maldade.js"));
   run(["guard-rebase", "--repo", repo, "--run", "link-run", "--yes"]);
-  fs.unlinkSync(path.join(wt, "node_modules"));
-  fs.mkdirSync(path.join(wt, "node_modules"));
+  // Uma entrada trocada por pasta real, ou um arquivo novo que não é cache, esconderia código do diff.
+  fs.unlinkSync(path.join(wt, "node_modules", "pkg"));
+  fs.mkdirSync(path.join(wt, "node_modules", "pkg"));
+  const pkgSwap = run(["collect", "--repo", repo, "--run", "link-run"]);
+  assert(pkgSwap.status === 2 && /deixou de ser o link.*pkg/.test(pkgSwap.body.error), JSON.stringify(pkgSwap.body));
+  fs.rmSync(path.join(wt, "node_modules", "pkg"), { recursive: true });
+  fs.symlinkSync(path.join(fs.realpathSync(repo), "node_modules", "pkg"), path.join(wt, "node_modules", "pkg"));
+  fs.mkdirSync(path.join(wt, "node_modules", ".vite"));
+  const cached = run(["collect", "--repo", repo, "--run", "link-run"]);
+  assert(cached.status === 0, "cache local é aceito: " + JSON.stringify(cached.body).slice(0, 600));
+  fs.mkdirSync(path.join(wt, "node_modules", ".bin"));
+  const binSwap = run(["collect", "--repo", repo, "--run", "link-run"]);
+  assert(binSwap.status === 2 && /deixou de ser o link.*\.bin/.test(binSwap.body.error), JSON.stringify(binSwap.body));
+  fs.rmSync(path.join(wt, "node_modules", ".bin"), { recursive: true });
   fs.writeFileSync(path.join(wt, "node_modules", "escondido.js"), "z\n");
   const swapped = run(["collect", "--repo", repo, "--run", "link-run"]);
   assert(swapped.status === 2 && /deixou de ser o link/.test(swapped.body.error), JSON.stringify(swapped.body));

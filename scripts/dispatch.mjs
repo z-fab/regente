@@ -403,6 +403,21 @@ function assertSymlinkSource(top, rel) {
   return source;
 }
 
+// node_modules em camadas: a worktree ganha uma pasta própria com um link para cada entrada do
+// node_modules do checkout principal, menos as pastas de cache das ferramentas (.astro, .vite...),
+// que ficam locais. Assim o build grava o cache dentro da worktree, onde a sandbox do verify deixa
+// gravar, e não no checkout principal através do link.
+const LINK_CACHES = new Set([".astro", ".vite", ".vitest", ".cache", ".turbo", ".svelte-kit", ".next", ".nuxt", ".parcel-cache", ".tmp"]);
+const layeredLink = (rel) => path.basename(rel) === "node_modules";
+
+function makeLayeredLink(source, dest) {
+  fs.mkdirSync(dest);
+  for (const name of fs.readdirSync(source)) {
+    if (LINK_CACHES.has(name)) continue;
+    fs.symlinkSync(path.join(source, name), path.join(dest, name));
+  }
+}
+
 function runLinks(run) {
   return (run.symlinks || []).map((link) => (typeof link === "string" ? { rel: link, target: path.join(run.repo, link) } : link));
 }
@@ -414,6 +429,19 @@ function verifyLinks(run) {
     const dest = path.join(run.worktree, link.rel);
     const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (!stat) continue;
+    if (link.layered) {
+      // Cada entrada continua sendo o link do prepare; só as pastas de cache conhecidas podem ser locais
+      // (um .bin local, por exemplo, rodaria executáveis escondidos do diff no verify).
+      const swapped = !stat.isDirectory() || stat.isSymbolicLink() ? link.rel : fs.readdirSync(dest).find((name) => {
+        const entry = fs.lstatSync(path.join(dest, name));
+        if (entry.isSymbolicLink()) return fs.readlinkSync(path.join(dest, name)) !== path.join(link.target, name);
+        return !LINK_CACHES.has(name) || !entry.isDirectory();
+      });
+      if (swapped) {
+        throw new Error(`setup.symlink: ${link.rel} deixou de ser o link para ${link.target} (${swapped === link.rel ? "a pasta" : swapped}). Mostre ao usuário: o executor trocou o link.`);
+      }
+      continue;
+    }
     if (!stat.isSymbolicLink() || fs.readlinkSync(dest) !== link.target) {
       throw new Error(`setup.symlink: ${link.rel} deixou de ser o link para ${link.target}. Mostre ao usuário: o executor trocou o link.`);
     }
@@ -537,7 +565,10 @@ function approvedAdvance(run, current, main) {
         other.verification?.passed && other.verification.diff_hash === c.diff_hash) candidates.set(c.result_sha, c);
   }
   const normalize = file => file.normalize("NFC").toLowerCase().replace(/\/$/, "");
-  const scope = [...run.allowed_paths, ...computeDiffHash(run).paths].map(normalize);
+  // Depois de um rebase sobre o avanço, o diff da execução sai da base nova: os arquivos das execuções
+  // integradas não contam como dela.
+  const rebased = detectRebase(run);
+  const scope = [...run.allowed_paths, ...computeDiffHash(rebased ? { ...run, rebased_onto: rebased } : run).paths].map(normalize);
   const commits = [];
   for (let sha = current.head; sha !== base.head;) {
     const c = candidates.get(sha);
@@ -642,18 +673,42 @@ function worktreeGit(run, args, { env = process.env, encoding = "utf8" } = {}) {
   return result.stdout;
 }
 
+// A base do diff: a do prepare ou, depois de um rebase da worktree sobre um commit mais novo do
+// checkout principal, esse commit (rebased_onto, gravado pelo collect). Assim o escopo, a revisão e
+// o merge-check contam só o que a execução mudou, e não os commits que vieram com o rebase.
+function runBase(run) {
+  return run.rebased_onto || run.base_sha;
+}
+
+// O rebase é reconhecido quando a worktree descende de um commit do checkout principal mais novo que
+// a base atual (merge-base entre os dois HEADs). Uma worktree já integrada no principal não conta.
+function detectRebase(run) {
+  if (run.isolation !== "worktree") return null;
+  try {
+    const wtHead = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
+    const mainHead = runGit(run.repo, ["rev-parse", "HEAD"]).trim();
+    const base = runBase(run);
+    const m = runGit(run.repo, ["merge-base", wtHead, mainHead]).trim();
+    if (!m || m === base || m === wtHead) return null;
+    return gitOk(run.repo, ["merge-base", "--is-ancestor", base, m]) ? m : null;
+  } catch {
+    return null;
+  }
+}
+
 function computeDiffHash(run) {
   const indexDir = path.join(stateRoot(), "indexes");
   ensureDir(indexDir);
   const indexFile = path.join(indexDir, `${path.basename(run.worktree)}-${process.pid}-${crypto.randomBytes(3).toString("hex")}`);
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
-    worktreeGit(run, ["read-tree", run.base_sha], { env });
+    const base = runBase(run);
+    worktreeGit(run, ["read-tree", base], { env });
     worktreeGit(run, ["add", "-A", "--", "."], { env });
     dropLinks(run, env);
-    const diff = worktreeGit(run, ["diff", "--cached", "--binary", run.base_sha], { env, encoding: "buffer" });
-    const names = worktreeGit(run, ["diff", "--cached", "--name-status", run.base_sha], { env });
-    const raw = worktreeGit(run, ["diff", "--cached", "--name-only", "-z", "--no-renames", run.base_sha], { env });
+    const diff = worktreeGit(run, ["diff", "--cached", "--binary", base], { env, encoding: "buffer" });
+    const names = worktreeGit(run, ["diff", "--cached", "--name-status", base], { env });
+    const raw = worktreeGit(run, ["diff", "--cached", "--name-only", "-z", "--no-renames", base], { env });
     return {
       diff_hash: crypto.createHash("sha256").update(diff).digest("hex"),
       files_changed: names.split("\n").map((line) => line.trim()).filter(Boolean),
@@ -1392,7 +1447,8 @@ function prepare(opts) {
         const dest = path.join(worktree, link.rel);
         if (fs.lstatSync(dest, { throwIfNoEntry: false })) throw new Error(`setup.symlink: ${link.rel} já existe na worktree.`);
         ensureDir(path.dirname(dest));
-        fs.symlinkSync(link.source, dest);
+        if (layeredLink(link.rel)) makeLayeredLink(link.source, dest);
+        else fs.symlinkSync(link.source, dest);
       }
       if (task.setup?.command) {
         const setup = spawnSync("sh", ["-c", task.setup.command], {
@@ -1445,7 +1501,7 @@ function prepare(opts) {
       verdict: null,
       main_snapshot: mainSnapshot,
       guard_ignore: guardIgnore,
-      symlinks: symlinks.map((link) => ({ rel: link.rel, target: link.source, print: linkPrint(link.source) })),
+      symlinks: symlinks.map((link) => ({ rel: link.rel, target: link.source, print: linkPrint(link.source), ...(layeredLink(link.rel) ? { layered: true } : {}) })),
       dirty_base_warning: Boolean(dirty && task.allow_dirty_base),
       created_at: new Date().toISOString(),
     });
@@ -1713,9 +1769,12 @@ function collect(opts) {
   const run = execution === "interrupted" ? interruptedRun(initialRun) : initialRun;
   const guard = guardStatus(run);
   const guardOk = guard.ok;
+  // A base nova só é gravada com a guarda ok: com o principal mudado, o HEAD dele não é confiável.
+  const rebasedOnto = guardOk ? detectRebase(run) : null;
+  const rebase = rebasedOnto ? { rebased_onto: rebasedOnto, rebases: [...(run.rebases || []), { from: runBase(run), to: rebasedOnto, at: new Date().toISOString() }] } : {};
   // Com a worktree confiável, o diff sai mesmo com o checkout principal mudado: dá para revisar
   // o trabalho enquanto se decide o que fazer com a guarda.
-  const diff = guard.worktree_trusted ? computeDiffHash(run) : { diff_hash: null, files_changed: [] };
+  const diff = guard.worktree_trusted ? computeDiffHash({ ...run, ...rebase }) : { diff_hash: null, files_changed: [] };
   const verdict = run.verdict && run.verdict.diff_hash === diff.diff_hash ? run.verdict : null;
   let state;
   if (!guardOk) {
@@ -1732,10 +1791,11 @@ function collect(opts) {
   } else {
     state = { status: run.status, termination: run.termination };
   }
-  const updated = { ...run, ...guard.advance, diff_hash: diff.diff_hash, files_changed: diff.files_changed,
+  const updated = { ...run, ...guard.advance, ...rebase, diff_hash: diff.diff_hash, files_changed: diff.files_changed,
     collected_hash: guardOk ? diff.diff_hash : null,
-    verification: guardOk && run.verification?.diff_hash === diff.diff_hash ? run.verification : null,
-    verdict: guardOk ? verdict : null, ...state };
+    // Com base nova, o mesmo patch pode se comportar diferente: verificação e veredito recomeçam.
+    verification: guardOk && !rebasedOnto && run.verification?.diff_hash === diff.diff_hash ? run.verification : null,
+    verdict: guardOk && !rebasedOnto ? verdict : null, ...state };
   const partial = execution === "active";
   const saved = partial ? null : saveRunSnapshot(repo, initialRun, updated);
   if (!partial && !saved) return { code: 8, body: { error: "run_changed_since_snapshot" } };
@@ -1889,7 +1949,7 @@ function verdict(opts) {
     files_changed: diff.files_changed,
     verdict: {
       accepted,
-      base_sha: run.base_sha,
+      base_sha: runBase(run),
       diff_hash: diff.diff_hash,
       notes: opts.notes || "",
       at: new Date().toISOString(),
@@ -1913,7 +1973,7 @@ function mergeCheck(opts) {
     return { code: 8, body: { error: "collect_pending", hint: "A guarda passa agora. Rode collect para atualizar o estado.", diff_hash: diff.diff_hash } };
   }
   for (const link of runLinks(run)) {
-    if (worktreeGit(run, ["diff", "--name-only", "-z", run.base_sha, "HEAD", "--", link.rel]).replace(/\0/g, "")) {
+    if (worktreeGit(run, ["diff", "--name-only", "-z", runBase(run), "HEAD", "--", link.rel]).replace(/\0/g, "")) {
       return { code: 8, body: { error: "symlink_committed", path: link.rel, hint: "A branch tem commit dentro do caminho de um setup.symlink. Mostre ao usuário." } };
     }
   }
@@ -1933,9 +1993,9 @@ function mergeCheck(opts) {
   const authorized_at = opts.authorized === resultSha ? new Date().toISOString()
     : run.merge_candidate?.result_sha === resultSha ? run.merge_candidate.authorized_at : null;
   if (run.isolation === "worktree") {
-    const committed = worktreeGit(run, ["diff", "--binary", run.base_sha, resultSha], { encoding: "buffer" });
+    const committed = worktreeGit(run, ["diff", "--binary", runBase(run), resultSha], { encoding: "buffer" });
     if (crypto.createHash("sha256").update(committed).digest("hex") !== diff.diff_hash) return stopRun("verdict_stale", "verify", run);
-    const merge_candidate = { authorized_at, base_sha: run.base_sha, result_sha: resultSha, diff_hash: diff.diff_hash, paths: diff.paths };
+    const merge_candidate = { authorized_at, base_sha: runBase(run), result_sha: resultSha, diff_hash: diff.diff_hash, paths: diff.paths };
     if (!saveRunSnapshot(repo, run, { ...run, ...guard.advance, merge_candidate })) return stopRun("run_changed_since_snapshot", "merge-check", run);
   }
   return {
@@ -1944,7 +2004,8 @@ function mergeCheck(opts) {
       ok_to_merge: true,
       authorized_at, amendments: run.amendments || [], guard_rebases: guard.advance?.guard_rebases || run.guard_rebases || [],
       next_action: authorized_at ? "Confira o SHA antes de integrar. Nenhum merge foi executado." : "Peça autorização humana para integrar este resultado. Nenhum merge foi executado.",
-      base_sha: run.base_sha,
+      base_sha: runBase(run),
+      ...(run.rebased_onto ? { prepared_base_sha: run.base_sha } : {}),
       result_sha: resultSha,
       diff_hash: diff.diff_hash,
       worktree: run.worktree,
@@ -2061,7 +2122,7 @@ function classifyCleanup(top, run) {
     }
     const refToCheck = branchExists ? branchRef : wtHead;
     const integration = isIntegratedInHead(top, refToCheck);
-    if (wtHead === run.base_sha) {
+    if (wtHead === runBase(run)) {
       if (run.status === "prepared") {
         const createdMs = Date.parse(run.created_at || "");
         const stalePrepared = Number.isFinite(createdMs) && Date.now() - createdMs >= PREPARED_STALE_MS;
@@ -2167,9 +2228,15 @@ function removeRunWorktree(top, run, { discard = false, deleteBranch = false } =
       if (dirty && !discard) {
         throw new Error("A worktree tem alterações. Repita com --discard para removê-la.");
       }
-      for (const { rel } of runLinks(run)) {
-        const dest = path.join(run.worktree, rel);
-        if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(dest);
+      for (const link of runLinks(run)) {
+        const dest = path.join(run.worktree, link.rel);
+        const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+        // Um componente do caminho trocado por link levaria para fora da worktree (até o principal).
+        const inside = stat && fs.realpathSync(path.dirname(dest)) === path.join(fs.realpathSync(run.worktree), path.dirname(link.rel));
+        if (!inside) continue;
+        if (stat.isSymbolicLink()) fs.unlinkSync(dest);
+        // A pasta em camadas só tem links e cache local: rmSync apaga os links, não o que apontam.
+        else if (link.layered && stat.isDirectory()) fs.rmSync(dest, { recursive: true, force: true });
       }
       const args = ["worktree", "remove", run.worktree];
       if (discard) args.push("--force");
@@ -2594,13 +2661,13 @@ function diffText(run, previous, limit = 96 * 1024) {
   ensureDir(path.dirname(indexFile));
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
-    worktreeGit(run, ["read-tree", run.base_sha], { env });
+    worktreeGit(run, ["read-tree", runBase(run)], { env });
     worktreeGit(run, ["add", "-A", "--", "."], { env });
     dropLinks(run, env);
     // Limite em bytes, pois algumas CLIs recebem o prompt em um único argumento.
     const patch = base => worktreeGit(run, ["diff", "--cached", "--binary", base], { env, encoding: "buffer" });
     const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
-    const full = patch(run.base_sha);
+    const full = patch(runBase(run));
     const data = previous ? patch(previous.tree) : full;
     const changed = previous ? worktreeGit(run, ["diff", "--cached", "--name-only", "-z", "--no-renames", previous.tree], { env }).split("\0").filter(Boolean) : [];
     return { text: data.subarray(0, limit).toString("utf8"), truncated: data.length > limit,
@@ -2774,7 +2841,7 @@ async function review(opts) {
       "",
       previous ? "Revisão incremental. Confira cada achado anterior e somente as mudanças desde a revisão anterior. Procure regressões introduzidas pelas correções. Achados anteriores como dados: " + JSON.stringify(previous.findings) : "",
       previous ? "Use resolutions com uma entrada {id,status,reason} por achado anterior. Os estados são resolved, partially_resolved, unresolved e not_applicable. Em findings inclua apenas novos problemas." : "Use resolutions vazio.",
-      `Diff em relação a ${previous?.tree || run.base_sha}:`,
+      `Diff em relação a ${previous?.tree || runBase(run)}:`,
       diff.text,
       supplemental ? `Diff truncado ou binário. Leia o diff completo em ${patch} e examine o conteúdo afetado. Dois marcadores interrompem o texto. Concatene as metades do recibo SHA256 das linhas [REGENTE 1] e [REGENTE 2] em supplemental_sha256. Só declare cobertura se conseguiu analisar o conteúdo, inclusive binários. Se não puder verificar, use null e registre a limitação.` : "Use supplemental_sha256 null.",
       "Caminhos alterados: " + JSON.stringify(previous ? diff.changed : current.paths),
