@@ -448,6 +448,27 @@ function verifyLinks(run) {
   }
 }
 
+// Antes dos critérios, as pastas de cache locais voltam vazias: o executor pode gravar nelas, o diff
+// não as vê, e algumas ferramentas carregam código guardado ali (o .vite/deps, por exemplo).
+function resetLinkCaches(run) {
+  verifyLinks(run);
+  const root = fs.realpathSync(run.worktree);
+  for (const link of runLinks(run)) {
+    if (!link.layered) continue;
+    const dest = path.join(run.worktree, link.rel);
+    const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+    if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
+    if (fs.realpathSync(dest) !== path.join(root, link.rel)) {
+      throw new Error(`setup.symlink: ${link.rel} saiu da worktree. Mostre ao usuário: o executor trocou uma pasta por link.`);
+    }
+    for (const name of LINK_CACHES) {
+      const cache = path.join(dest, name);
+      const entry = fs.lstatSync(cache, { throwIfNoEntry: false });
+      if (entry && entry.isDirectory() && !entry.isSymbolicLink()) fs.rmSync(cache, { recursive: true, force: true });
+    }
+  }
+}
+
 // Tira do índice temporário só a entrada do link (o .gitignore com "node_modules/" não pega um link).
 function dropLinks(run, env) {
   verifyLinks(run);
@@ -1846,6 +1867,7 @@ function verify(opts) {
   const diff = computeDiffHash(run);
   const problem = pending(run, diff, "verify");
   if (problem) return problem;
+  resetLinkCaches(run);
   const checks = runChecks(run);
   const changed = computeDiffHash(run).diff_hash !== diff.diff_hash || !guardHolds(run);
   const passed = !changed && checks.every(check => check.exit_code === 0);

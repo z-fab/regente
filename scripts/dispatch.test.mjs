@@ -974,7 +974,9 @@ test("setup.symlink liga pasta ignorada, fica fora do diff e do uncommitted, e o
   fs.mkdirSync(path.join(repo, "node_modules", ".astro"));
   fs.writeFileSync(path.join(repo, "node_modules", ".astro", "data-store.json"), "principal\n");
   const writeCache = [process.execPath, "-e", "const fs=require('fs');fs.mkdirSync('node_modules/.astro',{recursive:true});fs.writeFileSync('node_modules/.astro/data-store.json','worktree')"];
-  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-run", executor: "claude", model: "sonnet", setup: { symlink: ["node_modules"] }, acceptance: [writeCache] })]);
+  // O critério falha se encontrar o que o executor deixou no cache: o verify esvazia os caches antes.
+  const noPlanted = [process.execPath, "-e", "process.exit(require('fs').existsSync('node_modules/.vite/deps/plantado.js')?1:0)"];
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "sym-run", executor: "claude", model: "sonnet", setup: { symlink: ["node_modules"] }, acceptance: [writeCache, noPlanted] })]);
   assert(prepared.status === 0, JSON.stringify(prepared.body));
   const wt = prepared.body.run.worktree;
   const nm = path.join(wt, "node_modules");
@@ -983,11 +985,14 @@ test("setup.symlink liga pasta ignorada, fica fora do diff e do uncommitted, e o
   assert(!fs.existsSync(path.join(nm, ".astro")), "o cache do principal não é ligado");
   run(["note-write", "--repo", repo, "--run", "sym-run"]);
   fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
+  fs.mkdirSync(path.join(nm, ".vite", "deps"), { recursive: true });
+  fs.writeFileSync(path.join(nm, ".vite", "deps", "plantado.js"), "escondido\n");
   const collected = run(["collect", "--repo", repo, "--run", "sym-run"]);
   assert(collected.status === 0 && collected.body.run.files_changed.length === 1, JSON.stringify(collected.body.run.files_changed));
   const verified = run(["verify", "--repo", repo, "--run", "sym-run"]);
   assert(verified.status === 0, JSON.stringify(verified.body));
   assert(fs.readFileSync(path.join(nm, ".astro", "data-store.json"), "utf8") === "worktree", "cache da worktree");
+  assert(!fs.existsSync(path.join(nm, ".vite")), "o cache deixado pelo executor some antes dos critérios");
   assert(fs.readFileSync(path.join(repo, "node_modules", ".astro", "data-store.json"), "utf8") === "principal\n", "cache do principal intacto");
   run(["verdict", "--repo", repo, "--run", "sym-run", "--accepted", "yes"]);
   git(wt, ["add", "feito.txt"]);
