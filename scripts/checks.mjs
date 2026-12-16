@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
-const fields = new Set("id task_key repo role executor profile model effort isolation base_sha brief acceptance allowed_paths risk timeout_sec setup confirm_inplace allow_dirty_base guard_ignore guard_tolerate".split(" "));
+const fields = new Set("id task_key repo role executor profile model effort isolation base_sha brief acceptance allowed_paths risk timeout_sec setup confirm_inplace allow_dirty_base guard_ignore guard_tolerate context_files".split(" "));
 
 export function checkTask(task) {
   for (const key of Object.keys(task)) if (!fields.has(key)) throw new Error("Campo desconhecido: " + key);

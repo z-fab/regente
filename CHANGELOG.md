@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.11.0 — 2026-12-16
+
+### Aceite e guarda
+- Quando a guarda tolerou mudanças em `.kondo/cards/`, `.kondo/refs/` ou `.kondo/.cache/` durante a execução, `verdict`, `finish`, `merge-check` e `deliver` param com `tolerated_ack_required` e a lista. O coordenador confere que foi ele ou o usuário quem escreveu e repete com `--tolerated <hash>`. O hash é do conteúdo atual, incluindo o índice: se essas mudanças mudarem, a ciência é pedida de novo, mesmo depois de um avanço autorizado ou de uma entrega por cópia. A verificação não é zerada.
+
+### Contexto e entrega sem commit
+- `context_files` no contrato: arquivos ou pastas do checkout principal (com mudanças não commitadas) vão como cópia somente leitura para uma pasta fora da worktree, citada no prompt e passada em `--add-dir` ao Claude e ao Antigravity. Recusa `.git`, arquivo sensível, link para fora do repositório e mais de 5 MB.
+- `deliver --run <id> --copy [--yes]`: entrega sem commit. Exige o veredito aceito e a verificação no diff atual. Copia os arquivos para o checkout principal e refaz o retrato da guarda. Recusa remoção, link, destino fora do repositório e destino que não está como na base (conteúdo, índice, permissão ou arquivo ignorado do usuário). Copia para temporários e confere que o diff e cada arquivo continuam os aceitos antes de instalar. O retrato só é refeito se o checkout mudou apenas nos caminhos entregues; senão sai `main_changed_during_delivery` e a guarda segue reprovando. Uma parada no meio sai como `delivery_partial` com a lista do que foi copiado. Sem `--yes`, só mostra a lista.
+
+### Faxina
+- `finish` reconhece a entrega integrada no HEAD ou copiada e diz o comando de limpeza. Com `--cleanup`, remove a worktree e a branch no mesmo passo.
+- `cleanup` trata a entrega copiada e intacta como segura para remover, sem `--discard`: o diff é o entregue, os arquivos no checkout continuam iguais, o HEAD é o da entrega e nada fica só no índice da worktree. Se um arquivo entregue mudou no checkout, `finish` devolve `delivered_changed`.
+
+### Modelos
+- Novo comando `models`: lista executores e modelos com apelido (astra, sol, grok, composer, neon, opus...), família e esforço padrão por papel.
+- O apelido vale em `--panel astra,grok`, em `--model astra` sem `--executor` e no `model` do contrato. Um apelido ambíguo ou desconhecido é recusado com as opções.
+- `ask` usa esforço `high` por padrão. O `status --job` mostra o esforço de cada participante.
+
 ## 0.10.0 — 2026-12-16
 
 ### Guarda e checkout sujo

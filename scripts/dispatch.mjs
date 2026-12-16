@@ -9,7 +9,7 @@ import path from "node:path";
 import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { choices, origin, discover, resolveModel, familyOf, cursorModelId, agyModelId } from "./models.mjs";
+import { choices, origin, discover, resolveModel, familyOf, cursorModelId, agyModelId, catalog, resolveAlias } from "./models.mjs";
 import { checkTask, runChecks, scopeError, reviewRequired } from "./checks.mjs";
 
 const activeChildren = new Set();
@@ -676,7 +676,7 @@ function approvedAdvance(run, current, main) {
     sha = c.base_sha;
   }
   const record = { auto: true, at: new Date().toISOString(), accepted: { from: base.head, to: current.head, commits } };
-  return { main_snapshot: current, guard_rebases: [...(run.guard_rebases || []), record] };
+  return { main_snapshot: current, guard_rebases: [...(run.guard_rebases || []), record], tolerated_seen: seenTolerated(run, main.tolerated) };
 }
 
 function guardStatus(run) {
@@ -708,6 +708,36 @@ function toleratedNote(guard) {
   const list = guard?.main?.tolerated || [];
   if (!list.length) return {};
   return { main_tolerated: list, tolerated_hint: "Mudanças no checkout principal em pastas toleradas (como .kondo/cards/). Confira que são suas ou do usuário antes do aceite." };
+}
+
+// Ciência das mudanças toleradas. A guarda não sabe quem escreveu em .kondo/cards/ ou refs/: um
+// executor poderia forjar estado do kondo ali. O aceite exige que o coordenador confirme a lista,
+// presa ao hash do conteúdo atual; se ela mudar, a ciência é pedida de novo.
+// Caminhos tolerados já vistos. Um avanço autorizado ou uma entrega refazem o retrato da guarda e
+// absorvem as mudanças toleradas; a lista acumulada mantém a ciência exigida para elas.
+// Blob do caminho no índice (vazio se não estiver lá).
+function indexBlob(cwd, rel) {
+  return spawnSync("git", ["rev-parse", "--verify", "-q", `:${rel}`], { cwd, env: gitEnv(), encoding: "utf8" }).stdout.trim();
+}
+
+function seenTolerated(run, more = []) {
+  return [...new Set([...(run.tolerated_seen || []), ...more])].sort();
+}
+
+function toleratedState(run) {
+  if (run.isolation !== "worktree") return null;
+  const list = seenTolerated(run, guardStatus(run).main?.tolerated || []);
+  if (!list.length) return null;
+  const top = repoTop(run.repo);
+  const hashValue = crypto.createHash("sha256").update(list.map((file) => `${file}\0${contentHash(top, file)}\0${indexBlob(top, file)}`).join("\n")).digest("hex");
+  return { list, hash: hashValue };
+}
+
+function toleratedAck(run, given, state = toleratedState(run)) {
+  if (!state) return null;
+  if (run.verdict?.tolerated_ack === state.hash || given === state.hash) return null;
+  return { code: 8, body: { error: "tolerated_ack_required", main_tolerated: state.list, tolerated_hash: state.hash,
+    next_action: `O checkout principal mudou em pastas toleradas durante a execução. Confira que cada caminho de main_tolerated foi escrito por você ou pelo usuário, e não pelo executor; então repita com --tolerated ${state.hash}.` } };
 }
 
 function guardHolds(run) {
@@ -961,7 +991,30 @@ function candidates(task, exclude = [], families = []) {
   return available;
 }
 
-function route(task, families = []) {
+function currentBins() {
+  return Object.fromEntries(Object.entries(BINS).map(([executor, bin]) => [executor, bin()]));
+}
+
+// Nome dito pelo usuário (astra, grok, opus) vira executor e modelo. Sem executor, o apelido é
+// obrigatório e precisa ser único. Com executor, um nome sem número é tentado como apelido dele;
+// se não houver, segue como id explícito (o provedor valida).
+function withAlias(task) {
+  if (!task.model) return task;
+  if (!task.executor) {
+    const found = resolveAlias(task.model, catalog(currentBins()));
+    return { ...task, executor: found.executor, model: found.model };
+  }
+  if (/\d/.test(task.model)) return task;
+  try {
+    return { ...task, model: resolveAlias(task.model, catalog(currentBins()), task.executor).model };
+  } catch (error) {
+    if (/ambíguo/.test(error.message)) throw error;
+    return task;
+  }
+}
+
+function route(rawTask, families = []) {
+  const task = withAlias(rawTask);
   if (!task.executor) {
     if (task.model) throw new Error("Informe o executor para um modelo explícito.");
     const first = candidates({ ...task, count: 1 }, [], families)[0];
@@ -1265,6 +1318,7 @@ function promptFor(run) {
     role + brief.trim(),
     "",
     "Escopo permitido: " + JSON.stringify(run.allowed_paths),
+    ...(run.context_dir ? [`Contexto (somente leitura, cópia do checkout, fora do repositório): ${run.context_dir}. Leia o que precisar dali; não copie nem edite esses arquivos.`] : []),
     "Critérios verificáveis:",
     acceptance || "- Nenhum comando foi declarado.",
     "",
@@ -1323,6 +1377,7 @@ function commandFor(run) {
         mode: run.role === "explore" ? "plan" : "acceptEdits",
         schema: run.role === "explore" ? null : REPORT_SCHEMA,
         appendSystem: role?.prompt,
+        addDirs: run.context_dir ? [run.context_dir] : [],
       }),
       input: "",
     };
@@ -1345,6 +1400,7 @@ function commandFor(run) {
         "--disable-slash-commands",
         "--json-schema",
         REPORT_SCHEMA,
+        ...(run.context_dir ? ["--add-dir", run.context_dir] : []),
       ],
       input: "",
     };
@@ -1430,16 +1486,49 @@ function amend(opts) {
   });
 }
 
+// Faxina no mesmo passo do finish: com a entrega integrada no HEAD ou copiada (e intacta), a
+// worktree pode sair. Sem --cleanup, só diz o comando.
+function withCleanup(repo, run, opts, result) {
+  if (run.isolation !== "worktree" || run.status === "cleaned") return result;
+  const state = classifyCleanup(repo, run);
+  if (!state.safe_to_clean || !["merged", "delivered"].includes(state.state)) return result;
+  if (opts.cleanup !== true) {
+    result.body.cleanup = { safe: true, state: state.state, command: `cleanup --run ${run.id} --yes --delete-branch` };
+    result.body.next_action = `${result.body.next_action || ""} A worktree já pode sair: repita finish com --cleanup ou rode cleanup --run ${run.id} --yes --delete-branch.`.trim();
+    return result;
+  }
+  const saved = withLock(repo, () => removeRunWorktree(repo, readRun(repo, run.id), { deleteBranch: true }));
+  result.body.cleanup = { done: true, state: state.state, branch_deleted: Boolean(saved.branch_deleted) };
+  result.body.next_action = "Entrega concluída e worktree removida.";
+  return result;
+}
+
 function finish(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   if (opts.accepted === "no") return verdict(opts);
   let run = readRun(repo, opts.run);
   if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
+  // Já integrada no HEAD (worktree limpa e branch contida): não há o que verificar, só a faxina.
+  // A guarda não vale aqui, porque o próprio merge moveu o checkout principal.
+  if (run.isolation === "worktree" && run.status !== "cleaned" && classifyCleanup(repo, run).state === "merged") {
+    const ack = toleratedAck(run, opts.tolerated);
+    if (ack) return ack;
+    return withCleanup(repo, run, opts, { code: 0, body: { merged: true, run, next_action: "Entrega integrada no HEAD." } });
+  }
   const diff = computeDiffHash(run);
   if (!run.verification?.passed || run.verification.diff_hash !== diff.diff_hash) {
     const result = verify(opts);
     if (result.code) return result;
     run = result.body.run;
+  }
+  if (run.verdict?.accepted && run.verdict.diff_hash === diff.diff_hash) {
+    const state = toleratedState(run);
+    const ack = toleratedAck(run, opts.tolerated, state);
+    if (ack) return ack;
+    // Ciência dada agora sobre um veredito já aceito: grava o hash conferido.
+    if (state && run.verdict.tolerated_ack !== state.hash) {
+      run = writeRun(repo, { ...run, verdict: { ...run.verdict, tolerated_ack: state.hash } });
+    }
   }
   if (!run.verdict?.accepted || run.verdict.diff_hash !== diff.diff_hash) {
     const problem = pending({...run, review_notes: opts.notes}, diff, "verdict");
@@ -1448,10 +1537,78 @@ function finish(opts) {
     const result = verdict(opts);
     if (result.code) return result;
   }
+  const current = readRun(repo, opts.run);
+  if (current.delivered?.mode === "copy" && current.delivered.diff_hash === diff.diff_hash) {
+    const changed = current.delivered.files.filter((file) => contentHash(repo, file.rel) !== file.hash).map((file) => file.rel);
+    if (changed.length) return { code: 8, body: { error: "delivered_changed", changed, run: current,
+      next_action: "A entrega foi copiada, mas estes arquivos mudaram no checkout depois. Confira com o usuário antes de remover a worktree." } };
+    const guard = guardStatus(current);
+    if (!guard.ok) return { code: 8, body: { error: "guard_failed", guard, run: current,
+      next_action: "A entrega foi copiada, mas a guarda não confere o checkout principal. Mostre as mudanças ao usuário antes de encerrar." } };
+    const ack = toleratedAck(current, opts.tolerated);
+    if (ack) return ack;
+    return withCleanup(repo, current, opts, { code: 0, body: { delivered: current.delivered, run: current, next_action: "Entregue por cópia." } });
+  }
   const result = mergeCheck(opts);
+  if (result.code === 0) return withCleanup(repo, readRun(repo, opts.run), opts, result);
   if (run.isolation === "worktree") Object.assign(result.body, toleratedNote(guardStatus(readRun(repo, opts.run))));
   if (result.body.error === "uncommitted") result.body.next_action = "Peça autorização para o commit e repita finish.";
   return result;
+}
+
+// context_files: arquivos do checkout principal (com mudanças locais) que o executor precisa ler.
+// Vão como cópia somente leitura para o estado do Regente, fora da worktree e do diff.
+const CONTEXT_LIMIT = 5 * 1024 * 1024;
+
+function contextFiles(top, list) {
+  if (list === undefined) return [];
+  if (!Array.isArray(list) || !list.length) throw new Error("context_files deve ser uma lista de caminhos relativos.");
+  const realTop = fs.realpathSync(top);
+  const files = [];
+  let total = 0;
+  const visit = (rel) => {
+    const parts = rel.split("/");
+    if (parts.some((part) => part === ".git")) throw new Error(`context_files não aceita .git: ${rel}`);
+    if (parts.some((part) => isSecret(part) || isSecret(part.toLowerCase()))) throw new Error(`context_files recusa arquivo sensível: ${rel}`);
+    const full = path.join(top, rel);
+    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+    if (!stat) throw new Error(`context_files: ${rel} não existe no checkout.`);
+    const real = fs.realpathSync(full);
+    if (real !== realTop && !real.startsWith(realTop + path.sep)) throw new Error(`context_files aponta para fora do repositório: ${rel}`);
+    const realParts = path.relative(realTop, real).split(path.sep);
+    if (realParts.includes(".git")) throw new Error(`context_files não aceita .git (nem por link): ${rel}`);
+    if (realParts.some((part) => isSecret(part) || isSecret(part.toLowerCase()))) throw new Error(`context_files recusa arquivo sensível: ${rel}`);
+    if (secretAttachment(full)) throw new Error(`context_files recusa arquivo sensível: ${rel}`);
+    const target = fs.statSync(real);
+    if (target.isDirectory()) {
+      for (const name of fs.readdirSync(real).sort()) visit(rel.replace(/\/$/, "") + "/" + name);
+      return;
+    }
+    if (!target.isFile()) return;
+    total += target.size;
+    if (total > CONTEXT_LIMIT) throw new Error(`context_files passa de ${CONTEXT_LIMIT / 1024 / 1024} MB. Escolha menos arquivos.`);
+    files.push({ rel, real, bytes: target.size });
+  };
+  for (const item of list) {
+    if (typeof item !== "string" || !item.trim() || path.isAbsolute(item) || item.split("/").includes("..")) {
+      throw new Error(`context_files inválido: ${item}. Use caminhos relativos ao repositório.`);
+    }
+    visit(item.replace(/^\.\//, ""));
+  }
+  return files;
+}
+
+function copyContext(top, task, files) {
+  if (!files.length) return null;
+  const dir = path.join(stateRoot(), "context", path.basename(repoKey(top).dir), safeName(task.id));
+  fs.rmSync(dir, { recursive: true, force: true });
+  for (const file of files) {
+    const dest = path.join(dir, file.rel);
+    ensureDir(path.dirname(dest));
+    fs.copyFileSync(file.real, dest);
+    fs.chmodSync(dest, 0o444);
+  }
+  return dir;
 }
 
 function plan(opts) {
@@ -1474,6 +1631,7 @@ function plan(opts) {
   if (task.setup?.command) assertSetupCommand(task.setup.command);
   const base = resolveSha(repo, task.base_sha);
   if (base !== resolveSha(repo, "HEAD")) throw new Error("Planeje sobre HEAD para validar a base atual.");
+  const context = contextFiles(repo, task.context_files);
   const contract = { ...task, ...spec, repo, base_sha: base, task_key: task.task_key ?? task.id, dirty, guard_tolerate: guardTolerate };
   if (task.isolation === "inplace") contract.checkout = hash(snapshot(repo));
   const id = hash(contract);
@@ -1484,7 +1642,8 @@ function plan(opts) {
   const outside = task.isolation === "worktree" && dirtyPaths.outside.length
     ? { dirty_outside_scope: { paths: dirtyPaths.outside.slice(0, 20), count: dirtyPaths.outside.length, note: "Fora de allowed_paths: a worktree parte do HEAD e não vê esses arquivos. Se o executor precisar de algum, commite antes ou cite no brief." } }
     : {};
-  return { code: 0, body: { plan: contract, plan_id: id, ...quota, ...outside, ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
+  const contextSummary = context.length ? { context: { files: context.length, bytes: context.reduce((n, f) => n + f.bytes, 0), note: "Cópia somente leitura do checkout atual, feita no prepare." } } : {};
+  return { code: 0, body: { plan: contract, plan_id: id, ...quota, ...outside, ...contextSummary, ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
 }
 
 function readPlan(opts) {
@@ -1539,6 +1698,7 @@ function prepare(opts) {
     }
     const symlinks = (task.setup?.symlink || []).map((rel) => ({ rel, source: assertSymlinkSource(top, rel) }));
     if (task.setup?.command) assertSetupCommand(task.setup.command);
+    const contextDir = copyContext(top, task, contextFiles(top, task.context_files));
     let created = false;
     let gitDir = null;
     try {
@@ -1614,6 +1774,7 @@ function prepare(opts) {
       main_snapshot: mainSnapshot,
       guard_ignore: guardIgnore,
       guard_tolerate: guardTolerate,
+      ...(contextDir ? { context_dir: contextDir, context_files: task.context_files } : {}),
       symlinks: symlinks.map((link) => ({ rel: link.rel, target: link.source, print: linkPrint(link.source), ...(layeredLink(link.rel) ? { layered: true } : {}) })),
       dirty_base_warning: Boolean(dirty && task.allow_dirty_base),
       created_at: new Date().toISOString(),
@@ -1991,7 +2152,7 @@ async function execute(opts) {
         const reserved = charge(params);
         if (reserved.code) return reserved;
       }
-      return { code: 0, body: { run: readRun(repo, run.id), next_action: "Agent regente:" + run.role + " na worktree indicada. Depois use " + (run.role === "explore" ? "collect" : "verify") } };
+      return { code: 0, body: { run: readRun(repo, run.id), next_action: "Agent regente:" + run.role + " na worktree indicada." + (run.context_dir ? ` Diga ao subagente que o contexto somente leitura está em ${run.context_dir}.` : "") + " Depois use " + (run.role === "explore" ? "collect" : "verify") } };
     }
     const execution = start(params);
     release();
@@ -2057,9 +2218,14 @@ function verdict(opts) {
   if (opts.accepted !== "yes" && opts.accepted !== "no") {
     throw new Error("--accepted yes ou no.");
   }
+  let toleratedHash;
   if (accepted) {
     const problem = pending({ ...run, review_notes: opts.notes }, diff, "verdict");
     if (problem) return problem;
+    const state = toleratedState(run);
+    const ack = toleratedAck({ ...run, verdict: null }, opts.tolerated, state);
+    if (ack) return ack;
+    toleratedHash = state?.hash;
   }
   const saved = saveRunSnapshot(repo, initialRun, {
     ...run,
@@ -2070,6 +2236,7 @@ function verdict(opts) {
       base_sha: runBase(run),
       diff_hash: diff.diff_hash,
       notes: opts.notes || "",
+      ...(toleratedHash ? { tolerated_ack: toleratedHash } : {}),
       at: new Date().toISOString(),
     },
   });
@@ -2106,6 +2273,8 @@ function mergeCheck(opts) {
   }
   const problem = pending(run, diff, "merge");
   if (problem) return problem;
+  const ack = toleratedAck(run);
+  if (ack) return ack;
   const resultSha = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
   if (opts.authorized !== undefined && opts.authorized !== resultSha) return stopRun("approval_mismatch", "merge-check", run);
   const authorized_at = opts.authorized === resultSha ? new Date().toISOString()
@@ -2195,6 +2364,32 @@ function pruneWorktreeMetadata(top, run) {
   return true;
 }
 
+// Entrega por cópia intacta: o diff da worktree é o entregue e os arquivos no checkout principal
+// continuam iguais aos copiados. Aí a worktree não guarda nada que o checkout não tenha.
+function deliveredFilesIntact(top, run) {
+  return run.delivered.files.every((file) => contentHash(top, file.rel) === file.hash);
+}
+
+function deliveredIntact(top, run) {
+  if (run.delivered?.mode !== "copy" || !run.delivered.head) return false;
+  try {
+    // Nada só no índice: todo caminho preparado é um dos entregues e está no índice como no disco.
+    const delivered = new Set(run.delivered.files.map((file) => file.rel));
+    const staged = worktreeGit(run, ["diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD"]).split("\0").filter(Boolean);
+    for (const rel of staged) {
+      if (!delivered.has(rel)) return false;
+      const disk = spawnSync("git", ["hash-object", "--no-filters", "--", rel], { cwd: run.worktree, env: gitEnv(), encoding: "utf8" }).stdout.trim();
+      if (!disk || indexBlob(run.worktree, rel) !== disk) return false;
+    }
+    if (worktreeGit(run, ["rev-parse", "HEAD"]).trim() !== run.delivered.head) return false;
+    const branchRef = run.branch ? `refs/heads/${run.branch}` : null;
+    if (branchRef && gitOk(top, ["show-ref", "--verify", "--quiet", branchRef]) && runGit(top, ["rev-parse", branchRef]).trim() !== run.delivered.head) return false;
+    return computeDiffHash(run).diff_hash === run.delivered.diff_hash && deliveredFilesIntact(top, run);
+  } catch {
+    return false;
+  }
+}
+
 function classifyCleanup(top, run) {
   const base = { id: run.id, status: run.status, role: run.role, branch: run.branch, worktree: run.worktree };
   try {
@@ -2215,6 +2410,9 @@ function classifyCleanup(top, run) {
           : { ...base, state: "unmerged", safe_to_clean: false, branch_exists: true, branch_merged: false, dir_exists: false, reason: "Worktree ausente, mas a branch tem commits fora do HEAD atual." };
       }
       return { ...base, state: "missing_dir", safe_to_clean: true, branch_exists: false, branch_merged: null, reason: "Worktree e branch já não existem." };
+    }
+    if (deliveredIntact(top, run)) {
+      return { ...base, state: "delivered", safe_to_clean: true, branch_exists: branchExists, reason: "Entrega copiada para o checkout e intacta lá." };
     }
     let dirty;
     try {
@@ -2342,6 +2540,8 @@ function removeRunWorktree(top, run, { discard = false, deleteBranch = false } =
       throw new Error(`Pasta da worktree inacessível (${dirCheck.error?.code || "erro"}).`);
     }
     if (dirCheck.exists) {
+      // A worktree de uma entrega por cópia intacta tem as mudanças, mas elas já estão no checkout.
+      if (!discard && deliveredIntact(top, run)) discard = true;
       const dirty = discard ? "" : worktreeStatus(run).trim();
       if (dirty && !discard) {
         throw new Error("A worktree tem alterações. Repita com --discard para removê-la.");
@@ -2674,7 +2874,7 @@ function shot(opts) {
 async function runReadOnly(spec, options) {
   const opts = spec.observe || {};
   const update = fields => opts.progress?.(spec.panelIndex ?? 0, fields);
-  const begin = base => update({ executor: spec.executor, model: spec.model, state: "running",
+  const begin = base => update({ executor: spec.executor, model: spec.model, effort: spec.effort, state: "running",
     log_stdout: base + ".stdout", log_stderr: base + ".stderr" });
   begin(options.logBase);
   try {
@@ -2760,6 +2960,9 @@ const AGENT_CONFIG = /(^|\/)(\.cursor|\.codex|\.gemini|\.agents|\.agent|\.claude
 function agentConfigChanges(paths) {
   return (paths || []).map((file) => String(file).normalize("NFC")).filter((file) => AGENT_CONFIG.test(file));
 }
+
+// Consulta é para decisão difícil: esforço alto por padrão (--effort muda).
+const ASK_EFFORT = "high";
 
 function reviewSpec(opts, families = []) {
   return { ...route({ executor: opts.executor, model: opts.model, effort: opts.effort, profile: opts.profile || "review" }, families),
@@ -3090,15 +3293,20 @@ async function panel(opts) {
     selected = specs.filter((s, i) => specs.findIndex(x => x.family === s.family) === i).slice(0, count);
     if (selected.length < count) return stopRun("panel_unavailable", "doctor");
   } else {
-    const entries = String(opts.panel).split(",");
+    const entries = String(opts.panel).split(",").map((entry) => entry.trim());
     if (![2, 3].includes(entries.length) || new Set(entries).size !== entries.length ||
-        entries.some(entry => !/^(claude|cursor|codex|antigravity):[^:,\s]+$/.test(entry))) {
-      throw new Error("Use --panel 2|3 ou uma lista de 2 ou 3 pares executor:modelo distintos.");
+        entries.some(entry => !/^(claude|cursor|codex|antigravity):[^:,\s]+$/.test(entry) && !/^[a-z0-9][a-z0-9._-]*$/.test(entry))) {
+      throw new Error("Use --panel 2|3 ou uma lista de 2 ou 3 modelos distintos, como apelido (astra,grok) ou executor:modelo.");
     }
     selected = entries.map(entry => {
+      if (!entry.includes(":")) {
+        const found = resolveAlias(entry, catalog(currentBins()));
+        return { executor: found.executor, model: found.model };
+      }
       const [executor, model] = entry.split(":");
       return { executor, model };
     });
+    if (new Set(selected.map((s) => `${s.executor}:${s.model}`)).size !== selected.length) throw new Error("O painel repete o mesmo modelo.");
   }
   const question = fs.readFileSync(opts.question === "-" ? 0 : opts.question, "utf8").trim();
   if (!question) throw new Error("Pergunta vazia.");
@@ -3119,7 +3327,7 @@ async function panel(opts) {
   }
   if (opts.check === true) {
     const entries = selected.map((s) => {
-      const spec = reviewSpec({ ...opts, ...s, profile: opts.profile || "balanced" });
+      const spec = reviewSpec({ ...opts, ...s, effort: opts.effort ?? ASK_EFFORT, profile: opts.profile || "balanced" });
       return { executor: spec.executor, model: spec.model, effort: spec.effort, via: spec.executor === "claude" && insideClaudeCode() ? "agent_tool" : "cli", ...(outDir ? { out: entryOut(s) } : {}) };
     });
     return { code: 0, body: { check: true, entries, text_only: Boolean(context.textOnly), base: context.base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
@@ -3164,7 +3372,7 @@ async function ask(opts, { top, textOnly = false, base, attachments } = askConte
     writeAnswer(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
     return { code: 0, body: { answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort } };
   }
-  const spec = reviewSpec({ ...opts, executor: textOnly ? "claude" : opts.executor, profile: opts.profile || "balanced" });
+  const spec = reviewSpec({ ...opts, executor: textOnly ? "claude" : opts.executor, effort: opts.effort ?? ASK_EFFORT, profile: opts.profile || "balanced" });
   if (!opts.question) throw new Error("--question <arquivo> é obrigatório.");
   const question = sharedQuestion ?? (opts.question === "-" ? fs.readFileSync(0, "utf8").trim() : fs.readFileSync(path.resolve(opts.question), "utf8").trim());
   const dir = textOnly ? path.join(stateRoot(), "text") : repoKey(top).dir;
@@ -3392,6 +3600,139 @@ function guardRebase(opts) {
   return { code: 0, body: { applied: true, accepted: guard.main, run: { id: saved.id, status: saved.status } } };
 }
 
+function models() {
+  const entries = catalog(currentBins());
+  const defaults = { ask: ASK_EFFORT, review: "high", build: "medium", ui: "high", polish: "high", explore: "low" };
+  return { code: 0, body: { models: entries, effort_defaults: defaults,
+    note: "Use o apelido (astra, grok) em --panel, em --model sem --executor ou no contrato. Codex sem catálogo: a lista é a conhecida pelo Regente; o padrão do Codex é o da config dele.",
+    next_action: "Escolha pelo apelido ou por executor:modelo." } };
+}
+
+// Entrega sem commit (protótipo em refs, por exemplo): copia os arquivos do diff da worktree para
+// o checkout principal e refaz o retrato da guarda. Sem --yes, só mostra o que copiaria.
+function deliver(opts) {
+  if (opts.copy !== true) throw new Error("Use deliver --run <id> --copy [--yes].");
+  const repo = repoTop(opts.repo || process.cwd());
+  return withLock(repo, () => {
+    const run = readRun(repo, opts.run);
+    if (run.isolation !== "worktree") throw new Error("deliver --copy só vale para execução em worktree.");
+    const diff = computeDiffHash(run);
+    const problem = pending(run, diff, "delivery");
+    if (problem) return problem;
+    if (!run.verdict?.accepted || run.verdict.diff_hash !== diff.diff_hash) return stopRun("verdict_required", "Aceite o diff atual com verdict --accepted yes antes de entregar.", run);
+    const ack = toleratedAck(run);
+    if (ack) return ack;
+    if (!diff.paths.length) return stopRun("nothing_to_deliver", "O diff está vazio.", run);
+    const realTop = fs.realpathSync(repo);
+    const realWt = fs.realpathSync(run.worktree);
+    const blob = (rev, rel) => spawnSync("git", ["rev-parse", "--verify", "-q", `${rev}:${rel}`], { cwd: repo, env: gitEnv(), encoding: "utf8" }).stdout.trim();
+    const insideTop = (dir) => {
+      let ancestor = dir;
+      while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
+      const real = fs.realpathSync(ancestor);
+      return real === realTop || real.startsWith(realTop + path.sep);
+    };
+    // O destino precisa estar como na base (ou ausente nela e no checkout): cobre mudança local,
+    // arquivo ignorado e avanço do HEAD, sem depender do status do git.
+    const destProblem = (rel) => {
+      const dest = path.join(repo, rel);
+      if (!insideTop(path.dirname(dest))) return `O destino de ${rel} sai do repositório por um link.`;
+      const baseBlob = blob(runBase(run), rel);
+      if (blob("HEAD", rel) !== baseBlob) return `${rel} mudou no HEAD do checkout principal desde a base da execução: integre por commit.`;
+      if (indexBlob(repo, rel) !== baseBlob) return `${rel} tem mudança no índice do checkout principal: confira antes de sobrescrever.`;
+      const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+      if (!stat) return baseBlob ? `${rel} foi removido no checkout principal: confira antes de recriar.` : null;
+      if (!stat.isFile()) return `${rel} não é um arquivo comum no checkout principal.`;
+      const current = spawnSync("git", ["hash-object", "--no-filters", "--", rel], { cwd: repo, env: gitEnv(), encoding: "utf8" }).stdout.trim();
+      if (!baseBlob || current !== baseBlob) return `${rel} mudou no checkout principal desde a base: confira antes de sobrescrever.`;
+      const baseExec = /^100755 /.test(spawnSync("git", ["ls-tree", runBase(run), "--", rel], { cwd: repo, env: gitEnv(), encoding: "utf8" }).stdout);
+      if (baseExec !== Boolean(stat.mode & 0o111)) return `${rel} mudou de permissão no checkout principal: confira antes de sobrescrever.`;
+      return null;
+    };
+    const files = [];
+    for (const rel of diff.paths) {
+      const source = path.join(run.worktree, rel);
+      const stat = fs.lstatSync(source, { throwIfNoEntry: false });
+      if (!stat) return stopRun("delivery_has_deletion", `O diff remove ${rel}: faça remoções por commit ou à mão.`, run);
+      if (!stat.isFile()) return stopRun("delivery_not_file", `${rel} não é um arquivo comum (link ou pasta): entregue por commit.`, run);
+      if (!fs.realpathSync(source).startsWith(realWt + path.sep)) return stopRun("delivery_outside", `${rel} sai da worktree.`, run);
+      const problem = destProblem(rel);
+      if (problem) return stopRun(/sai do repositório/.test(problem) ? "delivery_outside" : "delivery_conflict", problem, run);
+      files.push({ rel, bytes: stat.size, hash: contentHash(realWt, rel) });
+    }
+    if (opts.yes !== true) {
+      return { code: 0, body: { applied: false, files, next_action: "Mostre a lista ao usuário e, com o ok dele para integrar, repita com --yes." } };
+    }
+    // O retrato de antes precisa bater com a guarda: uma escrita feita depois do pending não entra
+    // no retrato novo.
+    const before = snapshot(repo);
+    const sinceGuard = guardDiff(run.main_snapshot, before, run.guard_ignore || [], runTolerate(run));
+    if (!sinceGuard.clean) return { code: 8, body: { error: "guard_failed", main: sinceGuard, run,
+      next_action: "O checkout principal mudou desde o último retrato da guarda. Rode collect e confira as mudanças antes de entregar." } };
+    const temps = [];
+    const dropTemps = () => { for (const t of temps) fs.rmSync(t.tmp, { force: true }); };
+    try {
+      // Copia para temporários e só então confere que o diff ainda é o aceito: o que for renomeado é
+      // exatamente o que foi verificado.
+      for (const file of files) {
+        const dest = path.join(repo, file.rel);
+        if (!insideTop(path.dirname(dest))) throw new Error(`O destino de ${file.rel} sai do repositório por um link.`);
+        ensureDir(path.dirname(dest));
+        if (!insideTop(path.dirname(dest))) throw new Error(`O destino de ${file.rel} sai do repositório por um link.`);
+        const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.${crypto.randomBytes(4).toString("hex")}.regente`);
+        fs.copyFileSync(path.join(run.worktree, file.rel), tmp, fs.constants.COPYFILE_EXCL);
+        const tmpHash = crypto.createHash("sha256").update(fs.readFileSync(tmp)).digest("hex");
+        temps.push({ ...file, dest, tmp });
+        if (tmpHash !== file.hash) throw new Error(`${file.rel} mudou na worktree durante a entrega. Nada foi copiado.`);
+      }
+      if (computeDiffHash(run).diff_hash !== diff.diff_hash) throw new Error("O diff da worktree mudou durante a entrega. Nada foi copiado; rode verify.");
+      for (const t of temps) if (contentHash(realWt, t.rel) !== t.hash) throw new Error(`${t.rel} mudou na worktree durante a entrega. Nada foi copiado.`);
+      for (const t of temps) {
+        const problem = destProblem(t.rel);
+        if (problem) throw new Error(problem + " Nada foi copiado.");
+      }
+    } catch (error) {
+      dropTemps();
+      return stopRun("delivery_aborted", error.message, run);
+    }
+    // Cada destino é conferido de novo logo antes do rename. A janela que resta exige outro processo
+    // trocando pastas do checkout ao mesmo tempo, e esse processo já pode escrever onde quiser.
+    const installed = [];
+    try {
+      for (const t of temps) {
+        const problem = destProblem(t.rel);
+        if (problem) throw new Error(problem);
+        fs.renameSync(t.tmp, t.dest);
+        installed.push(t.rel);
+        if (!insideTop(path.dirname(t.dest)) || contentHash(repo, t.rel) !== t.hash) throw new Error(`${t.rel} não ficou dentro do repositório como esperado.`);
+      }
+    } catch (error) {
+      dropTemps();
+      writeRun(repo, { ...run, delivery_partial: { installed, at: new Date().toISOString(), error: error.message } });
+      return { code: 8, body: { error: "delivery_partial", installed, reason: error.message,
+        next_action: "A entrega parou no meio. Mostre ao usuário os arquivos já copiados (installed) e decida com ele antes de repetir." } };
+    }
+    const after = snapshot(repo);
+    const delivered = { mode: "copy", diff_hash: diff.diff_hash, head: worktreeGit(run, ["rev-parse", "HEAD"]).trim(), files, at: new Date().toISOString() };
+    // Só os caminhos entregues podem ter mudado no checkout durante a cópia. Se outro mudou, o retrato
+    // não é refeito e a guarda vai mostrar a mudança.
+    const moved = guardDiff(before, after, [], []);
+    const deliveredSet = new Set(files.map((file) => file.rel));
+    const extra = [...moved.added, ...moved.removed, ...moved.changed].filter((rel) => !deliveredSet.has(rel));
+    if (moved.head_changed || extra.length) {
+      // Registra a cópia, mas sem refazer o retrato: a guarda segue reprovando até o usuário conferir.
+      writeRun(repo, { ...run, delivered });
+      return { code: 8, body: { error: "main_changed_during_delivery", applied: true, delivered, unexpected: extra,
+        next_action: "A entrega foi copiada, mas outros caminhos mudaram no checkout principal ao mesmo tempo. A guarda não foi atualizada: confira essas mudanças com o usuário." } };
+    }
+    const tolerated = guardStatus(run).main?.tolerated || [];
+    const saved = writeRun(repo, { ...run, main_snapshot: after, delivered, tolerated_seen: seenTolerated(run, tolerated),
+      symlinks: runLinks(run).map((link) => ({ ...link, print: linkPrint(link.target) })) });
+    return { code: 0, body: { applied: true, delivered, run: { id: saved.id, status: saved.status },
+      next_action: "Entrega copiada para o checkout. Confira os arquivos e rode finish (ou cleanup) para remover a worktree." } };
+  });
+}
+
 function guardSnapshot(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const snap = snapshot(repo);
@@ -3423,7 +3764,7 @@ function stopActive(signal) {
 const HELP = {
   doctor: "doctor --repo <repo> [--canary]  Diagnóstico de provedores, modelos e sandbox.",
   amend: "amend --run <id> [--allow-path <path>]... [--extra-write] [--approved <hash>]",
-  finish: "finish --run <id> [--accepted yes|no] [--notes <texto>]",
+  finish: "finish --run <id> [--accepted yes|no] [--notes <texto>] [--tolerated <hash>] [--cleanup]  Com a entrega já integrada no HEAD ou copiada (deliver --copy), --cleanup remove a worktree e a branch no mesmo passo.",
   plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]]}. Opcionais role build|ui|polish|explore, profile fast|balanced|deep|visual|vision|review, risk normal|high, executor, model, effort, task_key (liga execuções da mesma tarefa, como o cartão do kondo; o id é a execução e é novo a cada tentativa), setup, isolation, timeout_sec, allow_dirty_base (só para mudança local dentro de allowed_paths), guard_ignore, guard_tolerate (pastas que o coordenador escreve no principal durante a execução, fora de allowed_paths; .kondo/cards/, .kondo/refs/ e .kondo/.cache/ já são toleradas).',
   run: "run --repo <repo> --approved <plan_id> [--retry-quota]  Só após o ok no chat. Prepara, executa, coleta e verifica.",
   resume: "resume --repo <repo> --run <id>  Retorna o estado e o próximo passo.",
@@ -3435,7 +3776,7 @@ const HELP = {
   start: "start --repo <repo> --run <id> [--retry-quota]  Repete a execução aprovada na mesma worktree.",
   extend: "extend --repo <repo> --run <id> [--seconds 1800]  Prorroga o prazo do executor em andamento.",
   collect: "collect --repo <repo> --run <id>  Diff, arquivos e guarda. Com a guarda reprovada, lista o que mudou no checkout principal.",
-  verdict: "verdict --repo <repo> --run <id> --accepted yes|no [--notes \"...\"]",
+  verdict: "verdict --repo <repo> --run <id> --accepted yes|no [--notes \"...\"] [--tolerated <hash>]  Com mudanças em pastas toleradas, o aceite pede --tolerated com o hash que a recusa mostra.",
   review: "review --repo <repo> --run <id> [--follow-up] [--executor codex|cursor|antigravity|claude --model <m>] [--effort e] [--focus \"...\"] [--attach a.png --attach b.png | --attach a.png,b.png] [--shot <url> --widths 390,1280 --scheme dark --wait-for <seletor> --wait-ms 1200] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota]",
   ask: "ask [--repo <repo>] [--base <ref> | --text-only] [--panel 2|3|executor:modelo,... | --executor <e> --model <m>] [--effort e] --question <arquivo|-> [--out <arquivo; pasta no painel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota] [--attach ...] [--shot <url> ...] [--only-attachments]  --check valida e mostra executor, modelo e esforço sem rodar. --text-only: só Claude, sem repositório; --attach de texto (até 200 KB) entra no prompt; recusa --base, --shot, imagem e --only-attachments. --panel: recusa --executor, --model e --only-attachments; com --text-only, só modelos Claude. Dentro do Claude Code, Claude volta como handoff.prompt_file para a ferramenta Agent. O resultado separa answer_ok de guard_ok.",
   shot: "shot --shot <url> [--repo <repo>] [--run <id>] [--out-dir <pasta>] [--widths 390,1280] [--scheme light|dark] [--wait-for <seletor>] [--wait-ms 1200]",
@@ -3444,6 +3785,8 @@ const HELP = {
   cleanup: "cleanup --repo <repo> (--list | --merged --yes | --run <id> --yes [--discard] [--delete-branch])",
   status: "status --job <id> | --repo <repo> [--run <id> [--diff]]",
   "guard-snapshot": "guard-snapshot --repo <repo> --out <arquivo>",
+  deliver: "deliver --repo <repo> --run <id> --copy [--yes]  Entrega sem commit: copia os arquivos do diff aceito da worktree para o checkout principal (sem remoções, sem sobrescrever o que mudou no principal). Sem --yes só mostra a lista; com --yes é integração e pede o ok do usuário.",
+  models: "models  Lista executores e modelos com apelido (astra, sol, grok, composer, neon...), família e esforço padrão por papel.",
   "guard-check": "guard-check --repo <repo> --snapshot <arquivo>",
 };
 
@@ -3486,6 +3829,8 @@ async function main() {
     else if (cmd === "review") result = await observe(stateRoot(), cmd, opts, dispatcherStamp, review);
     else if (cmd === "ask") result = await observe(stateRoot(), cmd, opts, dispatcherStamp, opts.panel ? panel : ask);
     else if (cmd === "shot") result = shot(opts);
+    else if (cmd === "models") result = models();
+    else if (cmd === "deliver") result = deliver(opts);
     else if (cmd === "merge-check") result = mergeCheck(opts);
     else if (cmd === "cleanup") result = cleanup(opts);
     else if (cmd === "status") result = status(opts);

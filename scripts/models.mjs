@@ -106,3 +106,47 @@ export function resolveModel(task, bin) {
   }
   return { model, effort };
 }
+
+// Modelos que o Regente conhece sem perguntar à CLI. O Codex não tem catálogo: estes são os ids
+// usados até aqui (o padrão do Codex é o da config dele). Atualize ao surgir um modelo novo.
+export const CLAUDE_MODELS = ["haiku", "sonnet", "opus", "fable"];
+export const CODEX_KNOWN = ["gpt-6.2-sol", "gpt-6.2-astra"];
+const VENDOR = new Set(["gpt", "gemini", "claude", "codex"]);
+
+// Id sem o sufixo de esforço do Cursor e do Antigravity (grok-4.7-high -> grok-4.7).
+export function baseModel(id) {
+  return String(id).replace(/-fast$/, "").replace(suffix, "");
+}
+
+// Apelido: a última palavra do id que não é número nem fabricante (gpt-6.2-astra -> astra,
+// grok-4.7 -> grok, gemini-4-neon -> neon).
+export function aliasOf(id) {
+  const words = baseModel(id).split("-").filter((w) => w && !/^\d/.test(w) && !VENDOR.has(w));
+  return words.length ? words[words.length - 1] : baseModel(id);
+}
+
+// Catálogo atual: Claude e Codex conhecidos, Cursor e Antigravity pela CLI.
+export function catalog(bins) {
+  const entries = [];
+  const add = (executor, id) => {
+    const model = baseModel(id);
+    if (entries.some((e) => e.executor === executor && e.model === model)) return;
+    entries.push({ executor, model, alias: aliasOf(model), family: familyOf(executor, model), available: Boolean(bins[executor]) });
+  };
+  for (const id of CLAUDE_MODELS) add("claude", id);
+  for (const id of CODEX_KNOWN) add("codex", id);
+  for (const executor of ["cursor", "antigravity"]) for (const id of discover(executor, bins[executor])) add(executor, id);
+  return entries;
+}
+
+// Resolve um nome dito pelo usuário (apelido ou id) para executor e modelo. Restrito ao executor,
+// se ele vier. Ambíguo ou desconhecido: erro com as opções.
+export function resolveAlias(name, entries, executor) {
+  const pool = executor ? entries.filter((e) => e.executor === executor) : entries;
+  const exact = pool.filter((e) => e.model === name);
+  const found = exact.length ? exact : pool.filter((e) => e.alias === name);
+  if (found.length === 1) return found[0];
+  const options = (found.length ? found : pool).map((e) => `${e.alias} (${e.executor}:${e.model})`).join(", ");
+  if (found.length > 1) throw new Error(`"${name}" é ambíguo: ${options}. Use executor:modelo.`);
+  throw new Error(`Modelo "${name}" desconhecido${executor ? " para " + executor : ""}. Opções: ${options}. Rode models para ver a lista.`);
+}

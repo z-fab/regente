@@ -107,6 +107,7 @@ if (args.includes("--version")) {
   process.exit(0);
 }
 if (process.env.FAKE_ARGS_OUT) fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify(args));
+if (process.env.FAKE_INPUT_OUT) fs.writeFileSync(process.env.FAKE_INPUT_OUT, fs.readFileSync(0, "utf8"));
 if (process.env.FAKE_MAIN_WRITE) for (const f of process.env.FAKE_MAIN_WRITE.split(",")) fs.writeFileSync(f, "durante a consulta\\n");
 const flag = args.includes("-C") ? "-C" : args.includes("--workspace") ? "--workspace" : null;
 const cwd = flag ? args[args.indexOf(flag) + 1] : process.cwd();
@@ -323,6 +324,232 @@ test("ask --panel com --out grava uma resposta por modelo na pasta", () => {
   const viaLink = run(["ask", "--repo", repo, "--panel", "codex:gpt-6.2-astra,codex:gpt-6.2-sol", "--question", "-", "--out", linked], { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok" }, "Qual?");
   assert(viaLink.status === 2 && /link/.test(viaLink.body.error), JSON.stringify(viaLink.body));
   assert(fs.readFileSync(alvo, "utf8") === "original\n", "seguiu o link");
+});
+
+test("models lista apelidos e o painel e --model resolvem astra e grok", () => {
+  const env = { ORCHESTRATOR_CURSOR_BIN: writeFake("ok"), ORCHESTRATOR_AGY_BIN: writeFake("agy"), ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const listed = run(["models"], env);
+  assert(listed.status === 0, JSON.stringify(listed.body));
+  const find = (executor, alias) => listed.body.models.find((m) => m.executor === executor && m.alias === alias);
+  assert(find("codex", "astra")?.model === "gpt-6.2-astra" && find("codex", "sol"), JSON.stringify(listed.body.models));
+  assert(find("cursor", "grok")?.model === "grok-4.7" && find("cursor", "composer")?.model === "composer-2.5", JSON.stringify(listed.body.models));
+  assert(find("antigravity", "neon")?.model === "gemini-4-neon" && find("claude", "opus") && listed.body.effort_defaults.ask === "high", JSON.stringify(listed.body));
+  const repo = makeRepo("alias");
+  const panel = run(["ask", "--repo", repo, "--panel", "astra,grok", "--question", "-", "--check"], env, "Qual?");
+  assert(panel.status === 0, JSON.stringify(panel.body));
+  strict.deepEqual(panel.body.entries.map((e) => `${e.executor}:${e.model}:${e.effort}`), ["codex:gpt-6.2-astra:high", "cursor:grok-4.7:high"]);
+  const single = run(["ask", "--repo", repo, "--model", "astra", "--effort", "low", "--question", "-", "--check"], env, "Qual?");
+  assert(single.status === 0 && single.body.entries[0].executor === "codex" && single.body.entries[0].model === "gpt-6.2-astra" && single.body.entries[0].effort === "low", JSON.stringify(single.body));
+  const scoped = run(["ask", "--repo", repo, "--executor", "codex", "--model", "astra", "--question", "-", "--check"], env, "Qual?");
+  assert(scoped.status === 0 && scoped.body.entries[0].model === "gpt-6.2-astra", JSON.stringify(scoped.body));
+  const unknown = run(["ask", "--repo", repo, "--panel", "astra,zeta", "--question", "-", "--check"], env, "Qual?");
+  assert(unknown.status === 2 && /desconhecido/.test(unknown.body.error) && /grok/.test(unknown.body.error), JSON.stringify(unknown.body));
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "alias-plan", executor: undefined, model: "astra" })], env);
+  assert(planned.status === 0 && planned.body.plan.executor === "codex" && planned.body.plan.model === "gpt-6.2-astra", JSON.stringify(planned.body));
+});
+
+test("context_files vai como cópia somente leitura fora da worktree, citada no prompt e fora do diff", () => {
+  const repo = makeRepo("contexto");
+  fs.mkdirSync(path.join(repo, ".kondo", "refs"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "refs", "parecer.md"), "Parecer não commitado.\n");
+  const fake = writeFake("ok");
+  const input = path.join(scratch, "contexto-input.txt");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "ctx-run", model: "gpt-6.2-sol", context_files: [".kondo/refs/"] })], { ORCHESTRATOR_CODEX_BIN: fake });
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const dir = prepared.body.run.context_dir;
+  const copy = path.join(dir, ".kondo", "refs", "parecer.md");
+  assert(fs.readFileSync(copy, "utf8") === "Parecer não commitado.\n" && (fs.statSync(copy).mode & 0o222) === 0, "cópia somente leitura");
+  assert(!dir.startsWith(fs.realpathSync(prepared.body.run.worktree)) && !dir.startsWith(fs.realpathSync(repo)), dir);
+  const started = run(["start", "--repo", repo, "--run", "ctx-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok", FAKE_INPUT_OUT: input });
+  assert(started.status === 0, JSON.stringify(started.body));
+  assert(fs.readFileSync(input, "utf8").includes(dir), "o prompt não cita o contexto");
+  strict.deepEqual(started.body.run.files_changed, ["A\tfrom-executor.txt"]);
+  const secret = path.join(repo, "config.env");
+  for (const [list, why] of [[["../fora"], /inválido/], [[".env"], /não existe|sensível/], [[".git/config"], /\.git/]]) {
+    if (list[0] === ".env") fs.writeFileSync(path.join(repo, ".env"), "T=1\n");
+    const r = run(["plan", "--repo", repo, "--task", task(repo, { id: "ctx-bad", context_files: list })]);
+    assert(r.status === 2 && why.test(r.body.error), JSON.stringify([list, r.body]));
+  }
+  fs.symlinkSync(path.join(scratch, "fora-do-repo.txt"), path.join(repo, "link-fora.md"));
+  fs.writeFileSync(path.join(scratch, "fora-do-repo.txt"), "x");
+  const link = run(["plan", "--repo", repo, "--task", task(repo, { id: "ctx-link", context_files: ["link-fora.md"], allow_dirty_base: true })]);
+  assert(link.status === 2 && /fora do repositório/.test(link.body.error), JSON.stringify(link.body));
+  fs.writeFileSync(path.join(repo, "grande.bin"), Buffer.alloc(6 * 1024 * 1024));
+  const big = run(["plan", "--repo", repo, "--task", task(repo, { id: "ctx-big", context_files: ["grande.bin"], allow_dirty_base: true })]);
+  assert(big.status === 2 && /MB/.test(big.body.error), JSON.stringify(big.body));
+  assert(!fs.existsSync(secret));
+});
+
+test("deliver --copy leva a entrega aceita ao checkout, mantém a guarda e o finish não pede commit", () => {
+  const repo = makeRepo("entrega");
+  const fake = writeFake("ok");
+  const env = { ORCHESTRATOR_CODEX_BIN: fake };
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dl-run", model: "gpt-6.2-sol" })], env);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  assert(run(["start", "--repo", repo, "--run", "dl-run"], { ...env, FAKE_MODE: "ok" }).status === 0);
+  assert(run(["verify", "--repo", repo, "--run", "dl-run"]).status === 0);
+  const early = run(["deliver", "--repo", repo, "--run", "dl-run", "--copy"]);
+  assert(early.status === 8 && early.body.error === "verdict_required", JSON.stringify(early.body));
+  assert(run(["verdict", "--repo", repo, "--run", "dl-run", "--accepted", "yes"]).status === 0);
+  const preview = run(["deliver", "--repo", repo, "--run", "dl-run", "--copy"]);
+  assert(preview.status === 0 && preview.body.applied === false && preview.body.files[0].rel === "from-executor.txt", JSON.stringify(preview.body));
+  assert(!fs.existsSync(path.join(repo, "from-executor.txt")), "a prévia copiou");
+  fs.writeFileSync(path.join(repo, "from-executor.txt"), "outro\n");
+  const conflict = run(["deliver", "--repo", repo, "--run", "dl-run", "--copy", "--yes"]);
+  assert(conflict.status !== 0 && fs.readFileSync(path.join(repo, "from-executor.txt"), "utf8") === "outro\n", JSON.stringify(conflict.body));
+  fs.rmSync(path.join(repo, "from-executor.txt"));
+  const done = run(["deliver", "--repo", repo, "--run", "dl-run", "--copy", "--yes"]);
+  assert(done.status === 0 && done.body.applied, JSON.stringify(done.body));
+  assert(fs.readFileSync(path.join(repo, "from-executor.txt"), "utf8") === "ok\n", "não copiou");
+  const collected = run(["collect", "--repo", repo, "--run", "dl-run"]);
+  assert(collected.status === 0 && collected.body.guard_ok, JSON.stringify(collected.body));
+  const finished = run(["finish", "--repo", repo, "--run", "dl-run"]);
+  assert(finished.status === 0 && finished.body.delivered?.mode === "copy", JSON.stringify(finished.body));
+  assert(finished.body.cleanup?.safe && finished.body.cleanup.state === "delivered", JSON.stringify(finished.body.cleanup));
+  // Mudou no checkout depois da entrega: a worktree guarda a versão entregue e não sai sozinha.
+  fs.writeFileSync(path.join(repo, "from-executor.txt"), "editado depois\n");
+  const kept = run(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(kept.status === 0 && !kept.body.cleaned.length && fs.existsSync(prepared.body.run.worktree), JSON.stringify(kept.body));
+  fs.writeFileSync(path.join(repo, "from-executor.txt"), "ok\n");
+  const cleaned = run(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(cleaned.status === 0 && cleaned.body.cleaned.some((c) => c.id === "dl-run" && c.state === "delivered"), JSON.stringify(cleaned.body));
+  assert(!fs.existsSync(prepared.body.run.worktree) && fs.readFileSync(path.join(repo, "from-executor.txt"), "utf8") === "ok\n", "a faxina mexeu no checkout");
+});
+
+test("finish --cleanup remove worktree e branch de entrega integrada, e não remove sem entrega", () => {
+  const repo = makeRepo("finish-faxina");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "fx-run", executor: "claude", model: "sonnet" })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  run(["note-write", "--repo", repo, "--run", "fx-run"]);
+  fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
+  git(wt, ["add", "feito.txt"]);
+  git(wt, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "feito"]);
+  const before = run(["finish", "--repo", repo, "--run", "fx-run", "--accepted", "yes", "--cleanup"]);
+  assert(before.status === 0 && !before.body.cleanup && fs.existsSync(wt), JSON.stringify(before.body));
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "merge", "--ff-only", "regente/fx-run"]);
+  const done = run(["finish", "--repo", repo, "--run", "fx-run", "--cleanup"]);
+  assert(done.status === 0 && done.body.cleanup?.done && done.body.cleanup.state === "merged", JSON.stringify(done.body));
+  assert(!fs.existsSync(wt) && !git(repo, ["branch", "--list", "regente/fx-run"]), "worktree ou branch ficou");
+});
+
+test("deliver --copy não sobrescreve arquivo ignorado, e a faxina não descarta mudança só no índice", () => {
+  const repo = makeRepo("entrega-ignorado");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "local.txt\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "ignore"]);
+  fs.writeFileSync(path.join(repo, "local.txt"), "do usuário\n");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dli-run", executor: "claude", model: "sonnet", allowed_paths: [".gitignore", "local.txt", "novo.txt"] })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  run(["note-write", "--repo", repo, "--run", "dli-run"]);
+  fs.writeFileSync(path.join(wt, ".gitignore"), "");
+  fs.writeFileSync(path.join(wt, "local.txt"), "do executor\n");
+  fs.writeFileSync(path.join(wt, "novo.txt"), "novo\n");
+  assert(run(["verify", "--repo", repo, "--run", "dli-run"]).status === 0);
+  assert(run(["verdict", "--repo", repo, "--run", "dli-run", "--accepted", "yes"]).status === 0);
+  const conflict = run(["deliver", "--repo", repo, "--run", "dli-run", "--copy", "--yes"]);
+  assert(conflict.status === 8 && conflict.body.error === "delivery_conflict" && /local\.txt/.test(conflict.body.next_action), JSON.stringify(conflict.body));
+  assert(fs.readFileSync(path.join(repo, "local.txt"), "utf8") === "do usuário\n" && !fs.existsSync(path.join(repo, "novo.txt")));
+  fs.writeFileSync(path.join(wt, ".gitignore"), "local.txt\n");
+  fs.rmSync(path.join(wt, "local.txt"));
+  assert(run(["verify", "--repo", repo, "--run", "dli-run"]).status === 0);
+  assert(run(["verdict", "--repo", repo, "--run", "dli-run", "--accepted", "yes"]).status === 0);
+  const done = run(["deliver", "--repo", repo, "--run", "dli-run", "--copy", "--yes"]);
+  assert(done.status === 0 && done.body.delivered.head, JSON.stringify(done.body));
+  assert(fs.readFileSync(path.join(repo, "local.txt"), "utf8") === "do usuário\n" && fs.readFileSync(path.join(repo, "novo.txt"), "utf8") === "novo\n");
+  // Mudança só no índice da worktree: a faxina não limpa sozinha.
+  fs.writeFileSync(path.join(wt, "novo.txt"), "no índice\n");
+  git(wt, ["add", "novo.txt"]);
+  fs.writeFileSync(path.join(wt, "novo.txt"), "novo\n");
+  const kept = run(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(kept.status === 0 && !kept.body.cleaned.some((c) => c.id === "dli-run") && fs.existsSync(wt), JSON.stringify(kept.body));
+  git(wt, ["add", "novo.txt"]);
+  // Arquivo entregue mudou no checkout: finish não declara a entrega intacta.
+  fs.writeFileSync(path.join(repo, "novo.txt"), "editado\n");
+  const changed = run(["finish", "--repo", repo, "--run", "dli-run"]);
+  assert(changed.status === 8 && changed.body.error === "delivered_changed", JSON.stringify(changed.body));
+});
+
+test("a ciência do tolerado sobrevive ao retrato refeito pela entrega", () => {
+  const repo = makeRepo("entrega-ciencia");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dlc-run", executor: "claude", model: "sonnet", allowed_paths: ["novo.txt"] })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  run(["note-write", "--repo", repo, "--run", "dlc-run"]);
+  fs.writeFileSync(path.join(prepared.body.run.worktree, "novo.txt"), "novo\n");
+  fs.mkdirSync(path.join(repo, ".kondo", "cards", "x"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "cards", "x", "x.md"), "nota\n");
+  assert(run(["verify", "--repo", repo, "--run", "dlc-run"]).status === 0);
+  const asked = run(["verdict", "--repo", repo, "--run", "dlc-run", "--accepted", "yes"]);
+  assert(asked.body.error === "tolerated_ack_required", JSON.stringify(asked.body));
+  assert(run(["verdict", "--repo", repo, "--run", "dlc-run", "--accepted", "yes", "--tolerated", asked.body.tolerated_hash]).status === 0);
+  const done = run(["deliver", "--repo", repo, "--run", "dlc-run", "--copy", "--yes"]);
+  assert(done.status === 0, JSON.stringify(done.body));
+  fs.writeFileSync(path.join(repo, ".kondo", "cards", "x", "x.md"), "forjada\n");
+  const again = run(["finish", "--repo", repo, "--run", "dlc-run"]);
+  const reacked = run(["verdict", "--repo", repo, "--run", "dlc-run", "--accepted", "yes"]);
+  assert(again.body.error === "tolerated_ack_required", JSON.stringify(again.body));
+  assert(reacked.body.error === "tolerated_ack_required" && reacked.body.tolerated_hash !== asked.body.tolerated_hash, JSON.stringify([again.body, reacked.body]));
+});
+
+test("faxina da entrega de arquivo versionado: limpa sem stage, segura com arquivo ignorado forçado no índice", () => {
+  const repo = makeRepo("entrega-versionado");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "segredo.local\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "ignore"]);
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dlv-run", executor: "claude", model: "sonnet", allowed_paths: ["README.md"] })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  run(["note-write", "--repo", repo, "--run", "dlv-run"]);
+  fs.writeFileSync(path.join(wt, "README.md"), "base\nmais\n");
+  assert(run(["verify", "--repo", repo, "--run", "dlv-run"]).status === 0);
+  assert(run(["verdict", "--repo", repo, "--run", "dlv-run", "--accepted", "yes"]).status === 0);
+  assert(run(["deliver", "--repo", repo, "--run", "dlv-run", "--copy", "--yes"]).status === 0);
+  fs.writeFileSync(path.join(wt, "segredo.local"), "só aqui\n");
+  git(wt, ["add", "-f", "segredo.local"]);
+  const kept = run(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(!kept.body.cleaned.some((c) => c.id === "dlv-run") && fs.existsSync(wt), JSON.stringify(kept.body));
+  git(wt, ["rm", "--cached", "-q", "segredo.local"]);
+  const finished = run(["finish", "--repo", repo, "--run", "dlv-run", "--cleanup"]);
+  assert(finished.status === 0 && finished.body.cleanup?.done && finished.body.cleanup.state === "delivered", JSON.stringify(finished.body));
+  assert(!fs.existsSync(wt) && fs.readFileSync(path.join(repo, "README.md"), "utf8") === "base\nmais\n");
+});
+
+test("finish --tolerated sem --accepted grava a ciência sobre o veredito já aceito", () => {
+  const repo = makeRepo("finish-ciencia");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "fc-run", executor: "claude", model: "sonnet", allowed_paths: ["novo.txt"] })]);
+  run(["note-write", "--repo", repo, "--run", "fc-run"]);
+  fs.writeFileSync(path.join(prepared.body.run.worktree, "novo.txt"), "novo\n");
+  assert(run(["verify", "--repo", repo, "--run", "fc-run"]).status === 0);
+  assert(run(["verdict", "--repo", repo, "--run", "fc-run", "--accepted", "yes"]).status === 0);
+  fs.mkdirSync(path.join(repo, ".kondo", "refs"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "refs", "r.md"), "r\n");
+  const asked = run(["finish", "--repo", repo, "--run", "fc-run"]);
+  assert(asked.body.error === "tolerated_ack_required", JSON.stringify(asked.body));
+  const given = run(["finish", "--repo", repo, "--run", "fc-run", "--tolerated", asked.body.tolerated_hash]);
+  assert(given.body.error !== "tolerated_ack_required", JSON.stringify(given.body));
+  const later = run(["finish", "--repo", repo, "--run", "fc-run"]);
+  assert(later.body.error !== "tolerated_ack_required", JSON.stringify(later.body));
+});
+
+test("context_files recusa .git alcançado por link interno", () => {
+  const repo = makeRepo("contexto-git");
+  fs.symlinkSync(".git/config", path.join(repo, "notas.md"));
+  const r = run(["plan", "--repo", repo, "--task", task(repo, { id: "ctx-git", context_files: ["notas.md"], allow_dirty_base: true })]);
+  assert(r.status === 2 && /\.git/.test(r.body.error), JSON.stringify(r.body));
+});
+
+test("deliver --copy recusa remoção no diff", () => {
+  const repo = makeRepo("entrega-remove");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dlr-run", executor: "claude", model: "sonnet", allowed_paths: ["README.md"], acceptance: [["test", "-d", "."]] })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  run(["note-write", "--repo", repo, "--run", "dlr-run"]);
+  fs.rmSync(path.join(prepared.body.run.worktree, "README.md"));
+  assert(run(["verify", "--repo", repo, "--run", "dlr-run"]).status === 0);
+  assert(run(["verdict", "--repo", repo, "--run", "dlr-run", "--accepted", "yes"]).status === 0);
+  const r = run(["deliver", "--repo", repo, "--run", "dlr-run", "--copy", "--yes"]);
+  assert(r.status === 8 && r.body.error === "delivery_has_deletion", JSON.stringify(r.body));
+  assert(fs.existsSync(path.join(repo, "README.md")));
 });
 
 test("plan recusa risk fora de normal e high", () => {
@@ -842,8 +1069,22 @@ test("guarda tolera o .kondo do coordenador, lista o que tolerou e mantém a ver
   assert(JSON.stringify(collected.body.main_tolerated.sort()) === JSON.stringify([".kondo/cards/x/x.md", ".kondo/refs/pesquisa.md"]), JSON.stringify(collected.body.main_tolerated));
   assert(collected.body.run.verification?.passed, "a verificação foi zerada");
   assert(collected.body.run.main_tolerated?.length === 2, "run sem main_tolerated");
-  const verdict = run(["verdict", "--repo", repo, "--run", "tol-run", "--accepted", "yes"]);
+  // O aceite exige ciência do que foi tolerado, presa ao conteúdo.
+  const asked = run(["verdict", "--repo", repo, "--run", "tol-run", "--accepted", "yes"]);
+  assert(asked.status === 8 && asked.body.error === "tolerated_ack_required" && asked.body.main_tolerated.length === 2, JSON.stringify(asked.body));
+  const wrong = run(["verdict", "--repo", repo, "--run", "tol-run", "--accepted", "yes", "--tolerated", "0".repeat(64)]);
+  assert(wrong.body.error === "tolerated_ack_required", JSON.stringify(wrong.body));
+  const verdict = run(["verdict", "--repo", repo, "--run", "tol-run", "--accepted", "yes", "--tolerated", asked.body.tolerated_hash]);
   assert(verdict.status === 0, JSON.stringify(verdict.body));
+  git(prepared.body.run.worktree, ["add", "feito.txt"]);
+  git(prepared.body.run.worktree, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "feito"]);
+  assert(run(["merge-check", "--repo", repo, "--run", "tol-run"]).status === 0, "merge-check com ciência");
+  // A mudança tolerada mudou depois da ciência: pede de novo.
+  fs.appendFileSync(path.join(repo, ".kondo", "refs", "pesquisa.md"), "mais\n");
+  const again = run(["merge-check", "--repo", repo, "--run", "tol-run"]);
+  assert(again.status === 8 && again.body.error === "tolerated_ack_required" && again.body.tolerated_hash !== asked.body.tolerated_hash, JSON.stringify(again.body));
+  const refinished = run(["finish", "--repo", repo, "--run", "tol-run", "--accepted", "yes", "--tolerated", again.body.tolerated_hash]);
+  assert(refinished.status === 0 && refinished.body.ok_to_merge, JSON.stringify(refinished.body));
   // Escrita do executor em código do principal, dentro e fora do escopo, continua reprovando.
   for (const file of ["feito.txt", "outro.js"]) {
     fs.writeFileSync(path.join(repo, file), "escrita no main\n");
