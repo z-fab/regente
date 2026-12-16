@@ -279,7 +279,12 @@ function porcelainZ(text) {
     if (item.length < 4) continue;
     const xy = item.slice(0, 2);
     entries.set(item.slice(3), xy);
-    if (xy[0] === "R" || xy[0] === "C") i += 1;
+    if (xy[0] === "R" || xy[0] === "C") {
+      i += 1;
+      // A origem de um rename também mudou (sumiu do lugar): sem ela, um `git mv codigo .kondo/x`
+      // apareceria só como o destino tolerado.
+      if (xy[0] === "R" && parts[i]) entries.set(parts[i], "R<");
+    }
   }
   return entries;
 }
@@ -322,18 +327,22 @@ function snapshotEntries(snap, extra) {
   return all;
 }
 
-function guardDiff(left, right, extra = []) {
+function guardDiff(left, right, extra = [], tolerate = []) {
   const before = snapshotEntries(left, extra);
   const after = snapshotEntries(right, extra);
   const added = [];
   const removed = [];
   const changed = [];
+  const tolerated = [];
+  // Pastas toleradas (o .kondo/ do coordenador e as de guard_tolerate): a mudança não reprova a
+  // guarda, mas fica listada para o coordenador conferir que é dele.
+  const push = (list, file) => (tolerated_(file, tolerate) ? tolerated : list).push(file);
   for (const [file, xy] of after) {
-    if (!before.has(file)) added.push(file);
-    else if (before.get(file) !== xy) changed.push(file);
-    else if (left.content && right.content && left.content[file] !== right.content[file]) changed.push(file);
+    if (!before.has(file)) push(added, file);
+    else if (before.get(file) !== xy) push(changed, file);
+    else if (left.content && right.content && left.content[file] !== right.content[file]) push(changed, file);
   }
-  for (const file of before.keys()) if (!after.has(file)) removed.push(file);
+  for (const file of before.keys()) if (!after.has(file)) push(removed, file);
   const headChanged = left.head !== right.head;
   return {
     clean: !headChanged && !added.length && !removed.length && !changed.length,
@@ -341,7 +350,53 @@ function guardDiff(left, right, extra = []) {
     added,
     removed,
     changed,
+    tolerated,
   };
+}
+
+function tolerated_(file, tolerate) {
+  return tolerate.some((dir) => file.startsWith(dir));
+}
+
+// Pastas que o coordenador escreve enquanto o executor roda. Saem da tolerância padrão quando a
+// própria tarefa mexe nelas (aí uma escrita no principal é suspeita).
+// Só cartões, refs e cache: .kondo/project/, README.md, config e areas.md trazem regras que o
+// agente lê como instrução e continuam vigiados.
+const COORDINATOR_DIRS = [".kondo/cards/", ".kondo/refs/", ".kondo/.cache/"];
+
+function overlapsScope(dir, allowed = []) {
+  const norm = (value) => value.normalize("NFC").toLowerCase().replace(/\/$/, "");
+  const d = norm(dir);
+  return allowed.some((item) => {
+    const a = norm(item);
+    return a === d || a.startsWith(d + "/") || d.startsWith(a + "/") || a === "" || a === ".";
+  });
+}
+
+function validGuardTolerate(list, allowed = []) {
+  const extra = list === undefined ? [] : list;
+  if (!Array.isArray(extra)) throw new Error("guard_tolerate deve ser uma lista de pastas.");
+  const dirs = extra.map((dir) => {
+    if (typeof dir !== "string" || !dir.trim() || path.isAbsolute(dir) || dir.includes("\\") ||
+        dir.split("/").some((part) => part === ".." || part === "." || part === ".git") || dir.replace(/\/+$/, "") === "") {
+      throw new Error(`guard_tolerate inválido: ${dir}. Use pastas relativas, sem .., .git ou a raiz.`);
+    }
+    const norm = dir.replace(/\/+$/, "") + "/";
+    if (overlapsScope(norm, allowed)) throw new Error(`guard_tolerate cruza allowed_paths: ${dir}. Uma escrita no principal dentro do escopo não pode ser tolerada.`);
+    return norm;
+  });
+  const defaults = COORDINATOR_DIRS.filter((dir) => !overlapsScope(dir, allowed));
+  return [...new Set([...defaults, ...dirs])];
+}
+
+function runTolerate(run) {
+  return run.guard_tolerate ?? COORDINATOR_DIRS.filter((dir) => !overlapsScope(dir, run.allowed_paths || []));
+}
+
+// Caminhos sujos fora das pastas toleradas, lidos das entradas -z (os dois lados de um rename).
+function porcelainOutside(snap, tolerate) {
+  const entries = snap.entries ? Object.keys(snap.entries) : [...porcelainEntries(snap.porcelain).keys()];
+  return entries.filter((file) => !tolerated_(file, tolerate)).join("\n");
 }
 
 function snapshotsEqual(left, right, extra = []) {
@@ -357,6 +412,13 @@ function validGuardIgnore(list) {
     }
     return dir.endsWith("/") ? dir : `${dir}/`;
   });
+}
+
+// Anexo lido pelo caminho real: um link com nome inocente para um .env, ou .ENV num disco sem
+// distinção de caixa, é segredo do mesmo jeito.
+function secretAttachment(source) {
+  const real = fs.realpathSync(source);
+  return [source, real].some((file) => isSecret(file) || isSecret(path.join(path.dirname(file), path.basename(file).toLowerCase())));
 }
 
 function isSecret(rel) {
@@ -551,6 +613,17 @@ function resolveSha(repo, base) {
   return runGit(repo, ["rev-parse", "--verify", base || "HEAD"]).trim();
 }
 
+// Caminhos sujos do checkout principal separados pelo escopo da tarefa. Sem allowed_paths, tudo
+// conta como escopo.
+function dirtySplit(repo, ignored, allowed) {
+  const paths = [...porcelainZ(runGit(repoTop(repo), ["status", "--porcelain=v1", "-z", "--untracked-files=all"]))]
+    .filter(([file, xy]) => !(xy === "??" && [...TOOL_ARTIFACT_DIRS, ...ignored].some((dir) => file.startsWith(dir))))
+    .map(([file]) => file);
+  const scoped = Array.isArray(allowed) && allowed.length;
+  const in_scope = scoped ? paths.filter((file) => overlapsScope(file, allowed)) : paths;
+  return { in_scope, outside: paths.filter((file) => !in_scope.includes(file)) };
+}
+
 function porcelain(repo) {
   return runGit(repo, ["status", "--porcelain=v1", "--untracked-files=all"]);
 }
@@ -577,7 +650,9 @@ function cursorBin() {
 // Só um encadeamento de commits individuais já conferidos pode mover a guarda.
 function approvedAdvance(run, current, main) {
   const base = run.main_snapshot;
-  if (!main.head_changed || base.porcelain || current.porcelain || main.changed.length ||
+  const tolerate = runTolerate(run);
+  if (!main.head_changed || porcelainOutside(base, tolerate) || porcelainOutside(current, tolerate) ||
+      main.changed.length || main.added.length || main.removed.length ||
       !base.branch || base.branch === "HEAD" || current.branch !== base.branch) return;
   const candidates = new Map();
   for (const other of runsFor(run.repo)) {
@@ -612,7 +687,7 @@ function guardStatus(run) {
     return { ok: false, worktree_trusted: false, reason: error.message, main: null };
   }
   const current = snapshot(run.repo);
-  const main = guardDiff(run.main_snapshot, current, run.guard_ignore || []);
+  const main = guardDiff(run.main_snapshot, current, run.guard_ignore || [], runTolerate(run));
   for (const link of runLinks(run)) {
     if (!link.print) continue;
     const now = linkPrint(link.target);
@@ -624,8 +699,15 @@ function guardStatus(run) {
   if (main.clean) return { ok: true, worktree_trusted: true, main };
   const advance = approvedAdvance(run, current, main);
   if (advance) return { ok: true, worktree_trusted: true, main, advance };
-  const reason = main.head_changed && !current.porcelain && !main.changed.length ? "main_advanced" : "main_modified";
+  const reason = main.head_changed && !porcelainOutside(current, runTolerate(run)) && !main.changed.length ? "main_advanced" : "main_modified";
   return { ok: false, worktree_trusted: true, main, reason };
+}
+
+// O que a guarda tolerou, para o coordenador conferir que as mudanças são dele (ou do usuário).
+function toleratedNote(guard) {
+  const list = guard?.main?.tolerated || [];
+  if (!list.length) return {};
+  return { main_tolerated: list, tolerated_hint: "Mudanças no checkout principal em pastas toleradas (como .kondo/cards/). Confira que são suas ou do usuário antes do aceite." };
 }
 
 function guardHolds(run) {
@@ -1330,16 +1412,18 @@ function amend(opts) {
     const extra_write = opts["extra-write"] === true;
     if (!extra_write && !expanded) throw new Error("Informe --allow-path ou --extra-write.");
     checkTask({brief: run.brief, isolation: run.isolation, allowed_paths: paths, acceptance: run.acceptance});
+    // A tolerância da guarda é refeita para o escopo novo: o que passa a ser escopo deixa de ser tolerado.
+    const tolerate = validGuardTolerate(runTolerate(run).filter((dir) => !COORDINATOR_DIRS.includes(dir)), paths);
     const quota = budget(repo, run);
     if (extra_write && quota.max_writes > MAX_WRITES) return stopRun("extension_used", "Informe que a tentativa extra desta tarefa já foi concedida.", run);
     if (extra_write && quota.remaining) return stopRun("budget_remaining", "Use o saldo antes de pedir outra tentativa.", run);
     const proposal = { run: run.id, task_key: run.task_key, previous: run.allowed_paths,
-      allowed_paths: paths, extra_write, quota, diff_hash: computeDiffHash(run).diff_hash };
+      allowed_paths: paths, guard_tolerate: tolerate, extra_write, quota, diff_hash: computeDiffHash(run).diff_hash };
     const approval = hash([run, proposal]);
     if (!opts.approved) return { code: 0, body: { proposal, approval, next_action: "Peça aprovação no chat e repita com --approved e o hash." } };
     if (opts.approved !== approval) return stopRun("approval_mismatch", "amend", run);
     const amendment = { ...proposal, approval, at: new Date().toISOString() };
-    const saved = writeRun(repo, { ...run, allowed_paths: paths, amendments: [...(run.amendments || []), amendment],
+    const saved = writeRun(repo, { ...run, allowed_paths: paths, guard_tolerate: tolerate, amendments: [...(run.amendments || []), amendment],
       ...(expanded && { verification: null, verdict: null, reviews: [], merge_candidate: null,
         archived_reviews: [...(run.archived_reviews || []), ...(run.reviews || [])] }) });
     return { code: 0, body: { amendment, budget: budget(repo, saved), next_action: expanded ? "verify" : "resume" } };
@@ -1365,6 +1449,7 @@ function finish(opts) {
     if (result.code) return result;
   }
   const result = mergeCheck(opts);
+  if (run.isolation === "worktree") Object.assign(result.body, toleratedNote(guardStatus(readRun(repo, opts.run))));
   if (result.body.error === "uncommitted") result.body.next_action = "Peça autorização para o commit e repita finish.";
   return result;
 }
@@ -1380,21 +1465,26 @@ function plan(opts) {
   const spec = route(task);
   if (task.isolation === "inplace" && spec.executor === "claude") throw new Error("Claude exige worktree.");
   const ignored = validGuardIgnore(task.guard_ignore);
-  const dirty = Boolean(guardLines(porcelain(repo), ignored).trim());
+  const guardTolerate = validGuardTolerate(task.guard_tolerate, task.allowed_paths);
+  const dirtyPaths = dirtySplit(repo, ignored, task.allowed_paths);
+  const dirty = dirtyPaths.in_scope.length > 0;
   if (dirty && task.isolation === "worktree" && task.allow_dirty_base !== true) {
-    throw new Error("Checkout sujo. Confirme no chat se a tarefa pode usar apenas a base commitada antes de marcar allow_dirty_base.");
+    throw new Error(`Checkout sujo dentro do escopo da tarefa (${dirtyPaths.in_scope.slice(0, 5).join(", ")}). A worktree parte do HEAD e não veria essas mudanças. Confirme no chat se a tarefa pode usar apenas a base commitada antes de marcar allow_dirty_base.`);
   }
   if (task.setup?.command) assertSetupCommand(task.setup.command);
   const base = resolveSha(repo, task.base_sha);
   if (base !== resolveSha(repo, "HEAD")) throw new Error("Planeje sobre HEAD para validar a base atual.");
-  const contract = { ...task, ...spec, repo, base_sha: base, task_key: task.task_key ?? task.id, dirty };
+  const contract = { ...task, ...spec, repo, base_sha: base, task_key: task.task_key ?? task.id, dirty, guard_tolerate: guardTolerate };
   if (task.isolation === "inplace") contract.checkout = hash(snapshot(repo));
   const id = hash(contract);
   const file = path.join(repoKey(repo).dir, "plans", id + ".json");
   ensureDir(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify(contract), { mode: 0o600 });
   const stale = staleWorktreesSummary(repo);
-  return { code: 0, body: { plan: contract, plan_id: id, ...quota, ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
+  const outside = task.isolation === "worktree" && dirtyPaths.outside.length
+    ? { dirty_outside_scope: { paths: dirtyPaths.outside.slice(0, 20), count: dirtyPaths.outside.length, note: "Fora de allowed_paths: a worktree parte do HEAD e não vê esses arquivos. Se o executor precisar de algum, commite antes ou cite no brief." } }
+    : {};
+  return { code: 0, body: { plan: contract, plan_id: id, ...quota, ...outside, ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
 }
 
 function readPlan(opts) {
@@ -1419,7 +1509,8 @@ function prepare(opts) {
     const quota = budget(top, task);
     if (!quota.remaining && task.role !== "explore") throw Object.assign(new Error("cap_reached"), { budget: quota });
     const guardIgnore = validGuardIgnore(task.guard_ignore);
-    const dirty = guardLines(porcelain(top), guardIgnore).trim();
+    const guardTolerate = validGuardTolerate(task.guard_tolerate?.filter((dir) => !COORDINATOR_DIRS.includes(dir)), task.allowed_paths);
+    const dirty = dirtySplit(top, guardIgnore, task.allowed_paths).in_scope.length > 0;
     if (task.isolation === "worktree" && dirty && (!task.dirty || task.allow_dirty_base !== true)) {
       throw new Error("Checkout sujo. A worktree não receberia essas alterações. Confirme allow_dirty_base ou limpe o checkout.");
     }
@@ -1522,6 +1613,7 @@ function prepare(opts) {
       verdict: null,
       main_snapshot: mainSnapshot,
       guard_ignore: guardIgnore,
+      guard_tolerate: guardTolerate,
       symlinks: symlinks.map((link) => ({ rel: link.rel, target: link.source, print: linkPrint(link.source), ...(layeredLink(link.rel) ? { layered: true } : {}) })),
       dirty_base_warning: Boolean(dirty && task.allow_dirty_base),
       created_at: new Date().toISOString(),
@@ -1726,6 +1818,7 @@ function finishExecution(repo, run, result) {
   const saved = writeRun(repo, {
     ...run,
     ...guard.advance,
+    main_tolerated: guard.main?.tolerated?.length ? guard.main.tolerated : undefined,
     status,
     termination,
     exec_status: guardOk ? undefined : run.exec_status,
@@ -1745,6 +1838,7 @@ function finishExecution(repo, run, result) {
       run: saved,
       accepted: false,
       guard_ok: guardOk,
+      ...toleratedNote(guard),
       ...(guardOk ? {} : { guard, hint: guardHint(guard) }),
       ...(status === "limited" ? { fallback: roleFallback(run.role, [run.executor]) } : {}),
       log_stdout: saved.log_stdout,
@@ -1813,6 +1907,7 @@ function collect(opts) {
     state = { status: run.status, termination: run.termination };
   }
   const updated = { ...run, ...guard.advance, ...rebase, diff_hash: diff.diff_hash, files_changed: diff.files_changed,
+    main_tolerated: guard.main?.tolerated?.length ? guard.main.tolerated : undefined,
     collected_hash: guardOk ? diff.diff_hash : null,
     // Com base nova, o mesmo patch pode se comportar diferente: verificação e veredito recomeçam.
     verification: guardOk && !rebasedOnto && run.verification?.diff_hash === diff.diff_hash ? run.verification : null,
@@ -1824,6 +1919,7 @@ function collect(opts) {
     run: partial ? { ...withDeadlineForStatus(repo, run), ...diff } : saved,
     accepted: guardOk && !partial && Boolean(verdict?.accepted),
     guard_ok: guardOk,
+    ...toleratedNote(guard),
     ...(partial ? { partial: true } : {}),
   };
   if (!guardOk) Object.assign(body, { error: "guard_failed", guard, hint: guardHint(guard) });
@@ -1879,7 +1975,7 @@ function verify(opts) {
   }
   if (!passed) return stopRun(changed ? "verification_mutated" : "checks_failed", "Confira os resultados e corrija a tarefa.", saved);
   const next = pending(saved, diff, "delivery");
-  return { code: 0, body: { run: saved, verification, accepted: false,
+  return { code: 0, body: { run: saved, verification, accepted: false, ...(collected.body.main_tolerated ? { main_tolerated: collected.body.main_tolerated, tolerated_hint: collected.body.tolerated_hint } : {}),
     next_action: next?.body.next_action || "Leia o diff e decida o verdict." } };
 }
 
@@ -2416,9 +2512,9 @@ function copyAttachments(list, dest) {
   return files.map((file, index) => {
     const source = path.resolve(file);
     if (!fs.existsSync(source) || !fs.statSync(source).isFile()) throw new Error(`Anexo não existe: ${file}`);
-    if (isSecret(source)) throw new Error(`Recusa de anexo sensível: ${file}`);
+    if (secretAttachment(source)) throw new Error(`Recusa de anexo sensível: ${file}`);
     const target = path.join(dest, `${index + 1}-${path.basename(source)}`);
-    fs.copyFileSync(source, target);
+    fs.copyFileSync(fs.realpathSync(source), target);
     return target;
   });
 }
@@ -2909,12 +3005,63 @@ async function review(opts) {
   return { code: 0, body: { review: entry, report, next_action: "Confira cada achado antes do verdict.", run: { id: saved.id, diff_hash: saved.diff_hash, guard_rebases: saved.guard_rebases } } };
 }
 
+// Anexos de texto de uma consulta só-texto: entram no prompt, com o nome do arquivo.
+const TEXT_ATTACH_LIMIT = 200 * 1024;
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|ico|pdf)$/i;
+
+// Grava a resposta num temporário exclusivo da mesma pasta e troca pelo nome final: um link que
+// esteja no lugar é substituído, nunca seguido.
+function writeAnswer(file, text) {
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+  fs.writeFileSync(tmp, text, { flag: "wx", mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+// Nome de arquivo seguro a partir de um id ou modelo (sem barra, ponto inicial ou espaço).
+function safeName(value) {
+  return String(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "").slice(0, 80) || "x";
+}
+
+function textAttachments(list) {
+  const files = [].concat(list || []).flatMap((item) => String(item).split(",")).map((item) => item.trim()).filter(Boolean);
+  let total = 0;
+  return files.map((file) => {
+    const source = path.resolve(file);
+    if (!fs.existsSync(source) || !fs.statSync(source).isFile()) throw new Error(`Anexo não existe: ${file}`);
+    if (secretAttachment(source)) throw new Error(`Recusa de anexo sensível: ${file}`);
+    if (IMAGE_FILE.test(source)) throw new Error(`--text-only só embute anexos de texto: ${file}. Para imagens, use ask sem --text-only.`);
+    const bytes = fs.readFileSync(fs.realpathSync(source));
+    if (bytes.includes(0)) throw new Error(`--text-only só embute anexos de texto: ${file} parece binário.`);
+    total += bytes.length;
+    if (total > TEXT_ATTACH_LIMIT) throw new Error(`Anexos de texto passam de ${TEXT_ATTACH_LIMIT / 1024} KB no total. Resuma ou mande menos arquivos.`);
+    return { name: path.basename(source), content: bytes.toString("utf8") };
+  });
+}
+
+function withTextAttachments(question, attachments = []) {
+  if (!attachments.length) return question;
+  return [question, ...attachments.map((a) => `\n## Anexo: ${a.name}\n\n\`\`\`\`\n${a.content.replace(/\n$/, "")}\n\`\`\`\``)].join("\n");
+}
+
+// Dentro do Claude Code o Claude não roda como processo: a consulta vira um prompt pronto para o
+// subagente pela ferramenta Agent.
+function claudeHandoff(spec, prompt, textOnly) {
+  const file = path.join(stateRoot(), "handoffs", `ask-${new Date().toISOString().replace(/[:.]/g, "-")}-${spec.model}-${crypto.randomBytes(2).toString("hex")}.md`);
+  ensureDir(path.dirname(file));
+  fs.writeFileSync(file, prompt, { mode: 0o600 });
+  const how = textOnly
+    ? "Peça ao subagente que responda só com o texto do prompt, sem usar ferramentas."
+    : "O subagente lê o código no commit indicado no prompt e não edita nada.";
+  return { executor: "claude", model: spec.model, effort: spec.effort, via: "agent_tool", prompt_file: file,
+    next_action: `Chame a ferramenta Agent com subagent_type regente:explore e model ${spec.model}, passando o conteúdo de ${file} como prompt. ${how}` };
+}
+
 function askContext(opts) {
   if (opts["text-only"] !== undefined) {
-    if (opts["text-only"] !== true || opts.base || opts.attach || opts.shot || opts["only-attachments"]) {
-      throw new Error("--text-only só aceita texto, sem base ou anexos.");
+    if (opts["text-only"] !== true || opts.base || opts.shot || opts["only-attachments"]) {
+      throw new Error("--text-only não usa repositório: recusa --base, --shot e --only-attachments. Anexos de texto (--attach) entram no prompt; para imagens, use ask sem --text-only.");
     }
-    return { textOnly: true, base: null };
+    return { textOnly: true, base: null, attachments: textAttachments(opts.attach) };
   }
   const top = repoTop(path.resolve(opts.repo || process.cwd()));
   if (opts["only-attachments"]) {
@@ -2932,11 +3079,12 @@ function askContext(opts) {
 }
 
 async function panel(opts) {
-  if (opts.executor || opts.model || opts.out || opts["only-attachments"]) throw new Error("Use --panel sem executor, modelo, out ou only-attachments.");
+  assertFlag(opts, "check");
+  if (opts.executor || opts.model || opts["only-attachments"]) throw new Error("Use --panel sem --executor, --model ou --only-attachments: os executores e modelos vêm do próprio --panel. --out, no painel, é uma pasta.");
   if (!opts.question) throw new Error("Use --question - ou --question <arquivo>.");
   let selected;
   if (["2", "3"].includes(String(opts.panel))) {
-    if (opts["text-only"]) throw new Error("--text-only exige painel explícito com modelos Claude.");
+    if (opts["text-only"]) throw new Error("--text-only no painel exige a lista explícita de modelos Claude (--panel claude:opus,claude:fable). Para outras famílias, rode o painel sem --text-only.");
     const count = Number(opts.panel);
     const specs = candidates({ profile: opts.profile || "balanced" });
     selected = specs.filter((s, i) => specs.findIndex(x => x.family === s.family) === i).slice(0, count);
@@ -2954,28 +3102,66 @@ async function panel(opts) {
   }
   const question = fs.readFileSync(opts.question === "-" ? 0 : opts.question, "utf8").trim();
   if (!question) throw new Error("Pergunta vazia.");
-  if (opts["text-only"] && selected.some(s => s.executor !== "claude")) throw new Error("Painel textual exige apenas modelos Claude.");
+  if (opts["text-only"] && selected.some(s => s.executor !== "claude")) {
+    throw new Error("Painel com --text-only só aceita modelos Claude: Codex, Cursor e Antigravity precisam de um repositório. Rode o mesmo --panel sem --text-only (cada um lê o HEAD numa worktree só de leitura).");
+  }
   const context = askContext(opts);
-  const results = await Promise.allSettled(selected.map((s, i) => ask({ ...opts, ...s }, context, question, i)));
+  let outDir = opts.out ? path.resolve(opts.out) : null;
+  if (outDir && fs.existsSync(outDir) && !fs.statSync(outDir).isDirectory()) throw new Error("--out no painel é uma pasta (uma resposta por modelo).");
+  if (outDir && fs.existsSync(outDir)) outDir = fs.realpathSync(outDir);
+  const entryOut = (s) => outDir ? path.join(outDir, `${s.executor}-${safeName(s.model || "padrao")}.md`) : undefined;
+  for (const s of selected) {
+    const file = entryOut(s);
+    if (file && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`--out: ${file} é um link. Use uma pasta nova.`);
+  }
+  if (opts.shot && insideClaudeCode() && selected.some((s) => s.executor === "claude")) {
+    throw new Error("Dentro do Claude Code, as entradas Claude do painel vão pela ferramenta Agent e não capturam telas: rode shot antes e passe os prints com --attach.");
+  }
+  if (opts.check === true) {
+    const entries = selected.map((s) => {
+      const spec = reviewSpec({ ...opts, ...s, profile: opts.profile || "balanced" });
+      return { executor: spec.executor, model: spec.model, effort: spec.effort, via: spec.executor === "claude" && insideClaudeCode() ? "agent_tool" : "cli", ...(outDir ? { out: entryOut(s) } : {}) };
+    });
+    return { code: 0, body: { check: true, entries, text_only: Boolean(context.textOnly), base: context.base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
+  }
+  if (outDir) ensureDir(outDir);
+  const results = await Promise.allSettled(selected.map((s, i) => ask({ ...opts, ...s, out: entryOut(s) }, context, question, i)));
   const answers = results.map((r, i) => {
-    if (r.status === "rejected") return { ...selected[i], error: r.reason.message };
-    return { ...selected[i], ...r.value.body, ...(r.value.code && { error: r.value.body.error || "guard_failed" }) };
+    if (r.status === "rejected") return { ...selected[i], answer_ok: false, error: r.reason.message };
+    return { answer_ok: false, ...selected[i], ...r.value.body, ...(r.value.code && { error: r.value.body.error || "command_failed" }) };
   });
   answers.forEach((a,i) => opts.progress?.(i, {executor:a.executor, model:a.model,
-    state:a.error ? "failed" : "completed", error:a.error, answer_file:a.answer_file}));
+    state:a.answer_ok ? "completed" : "failed", error:a.error, answer_file:a.answer_file}));
   const partial = answers.some(a => a.error) && answers.some(a => !a.error);
-  return { code: answers.some(a => a.error) ? 1 : 0, body: { partial, base: context.base, answers, next_action: "Leia as respostas válidas e resuma consenso e divergências." } };
+  const guardFailed = answers.some(a => a.answer_ok && a.error === "guard_failed");
+  const handoffs = answers.filter(a => a.handoff);
+  return { code: answers.some(a => a.error) ? 1 : 0, body: { partial, base: context.base, answers,
+    next_action: handoffs.length
+      ? `Os modelos Claude rodam pela ferramenta Agent: ${handoffs.map(a => a.handoff.next_action).join(" ")} Depois junte com as respostas em answer_file e resuma consenso e divergências.`
+      : guardFailed
+      ? "Há respostas completas (answer_ok) com a guarda reprovada: o checkout principal mudou durante a consulta (veja main em cada uma). Se as mudanças são suas ou do usuário, as respostas valem. Depois resuma consenso e divergências."
+      : "Leia as respostas válidas e resuma consenso e divergências." } };
 }
 
-async function ask(opts, { top, textOnly = false, base } = askContext(opts), sharedQuestion, panelIndex = 0) {
-  if (textOnly && opts.executor && opts.executor !== "claude") throw new Error("--text-only requer Claude.");
+function assertFlag(opts, name) {
+  if (opts[name] !== undefined && opts[name] !== true) throw new Error(`--${name} não recebe valor: use só --${name}.`);
+}
+
+async function ask(opts, { top, textOnly = false, base, attachments } = askContext(opts), sharedQuestion, panelIndex = 0) {
+  assertFlag(opts, "check");
+  if (textOnly && opts.executor && opts.executor !== "claude") {
+    throw new Error("--text-only só roda com Claude: Codex, Cursor e Antigravity precisam de um repositório. Rode a mesma consulta sem --text-only (lê o HEAD numa worktree só de leitura).");
+  }
+  if (opts["only-attachments"] === true && opts.check === true) {
+    throw new Error("--check não se aplica a --only-attachments: a consulta visual captura as telas ao rodar. Confira os argumentos com shot antes.");
+  }
   if (opts["only-attachments"] === true) {
     const label = `ask-visual-${new Date().toISOString().replace(/[:.]/g, "-")}-${opts.executor}-${crypto.randomBytes(2).toString("hex")}`;
     const { spec, outcome } = await visualOnly(opts, { repo: top, label, record: false });
     if (outcome.code !== 0) return outcome;
     const out = opts.out ? path.resolve(opts.out) : path.join(repoKey(top).dir, "asks", `${label}.md`);
     ensureDir(path.dirname(out));
-    fs.writeFileSync(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
+    writeAnswer(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
     return { code: 0, body: { answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort } };
   }
   const spec = reviewSpec({ ...opts, executor: textOnly ? "claude" : opts.executor, profile: opts.profile || "balanced" });
@@ -2983,6 +3169,31 @@ async function ask(opts, { top, textOnly = false, base } = askContext(opts), sha
   const question = sharedQuestion ?? (opts.question === "-" ? fs.readFileSync(0, "utf8").trim() : fs.readFileSync(path.resolve(opts.question), "utf8").trim());
   const dir = textOnly ? path.join(stateRoot(), "text") : repoKey(top).dir;
   if (!question) throw new Error("Pergunta vazia.");
+  const agentTool = spec.executor === "claude" && insideClaudeCode();
+  if (agentTool && !textOnly && opts.shot) throw new Error("Dentro do Claude Code, o Claude recebe a consulta pela ferramenta Agent e não captura telas: rode shot antes e passe os prints com --attach.");
+  if (opts.check === true) {
+    return { code: 0, body: { check: true, entries: [{ executor: spec.executor, model: spec.model, effort: spec.effort, via: agentTool ? "agent_tool" : "cli" }],
+      text_only: textOnly, base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
+  }
+  if (agentTool) {
+    // Cópias privadas dos anexos: o subagente lê o que foi conferido agora, não o que estiver no caminho depois.
+    let images = [];
+    if (!textOnly && opts.attach) {
+      ensureDir(path.join(stateRoot(), "handoffs"));
+      images = copyAttachments(opts.attach, fs.mkdtempSync(path.join(stateRoot(), "handoffs", "anexos-")));
+    }
+    const pinned = !textOnly
+      ? `Leia o código como está no commit ${base.resolved_sha} (${base.requested}), com git show ${base.resolved_sha}:<caminho> e git ls-tree: o checkout em ${top} pode ter mudanças locais ou estar em outro commit.`
+      : "";
+    const prompt = textOnly ? withTextAttachments(question, attachments) : [
+      `Responda à pergunta abaixo sobre o repositório em ${top}. ${readOnlyHint("claude")}`,
+      pinned,
+      "Seja direto: diga o que você recomenda e por quê, os riscos, e o que faria você mudar de ideia. Se discordar da premissa, diga.",
+      images.length ? `Imagens anexadas, leia cada uma:\n${images.map((image) => `- ${image}`).join("\n")}` : "",
+    ].filter(Boolean).join("\n") + "\n\n" + question;
+    const handoff = claudeHandoff(spec, prompt, textOnly);
+    return { code: 0, body: { answer_ok: false, handoff, executor: "claude", model: spec.model, effort: spec.effort, text_only: textOnly, base, next_action: handoff.next_action } };
+  }
   const label = `ask-${new Date().toISOString().replace(/[:.]/g, "-")}-${spec.executor}-${crypto.randomBytes(2).toString("hex")}`;
   const wt = textOnly ? fs.mkdtempSync(path.join(os.tmpdir(), "regente-text-")) : path.join(dir, "asks", label);
   const before = !textOnly && snapshot(top);
@@ -2990,7 +3201,7 @@ async function ask(opts, { top, textOnly = false, base } = askContext(opts), sha
   if (!textOnly) runGit(top, ["worktree", "add", "--detach", wt, base.resolved_sha]);
   try {
     const images = textOnly ? [] : collectImages(opts, path.join(wt, ".regente-anexos"));
-    const prompt = textOnly ? question : [
+    const prompt = textOnly ? withTextAttachments(question, attachments) : [
       `Responda à pergunta abaixo sobre este repositório. ${readOnlyHint(spec.executor)}`,
       "Seja direto: diga o que você recomenda e por quê, os riscos, e o que faria você mudar de ideia. Se discordar da premissa, diga.",
       images.length ? `Imagens anexadas, leia cada uma:\n${images.map((image) => `- ${image}`).join("\n")}` : "",
@@ -3003,9 +3214,15 @@ async function ask(opts, { top, textOnly = false, base } = askContext(opts), sha
     if (outcome.code !== 0) return outcome;
     const out = opts.out ? path.resolve(opts.out) : path.join(dir, "asks", `${label}.md`);
     ensureDir(path.dirname(out));
-    fs.writeFileSync(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
-    const guardOk = textOnly || snapshotsEqual(before, snapshot(top));
-    return { code: guardOk ? 0 : 5, body: { answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort, guard_ok: textOnly ? null : guardOk, text_only: textOnly, base } };
+    writeAnswer(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
+    // A resposta já está gravada: a guarda só diz se o checkout principal mudou durante a consulta.
+    const main = textOnly ? null : guardDiff(before, snapshot(top), [], COORDINATOR_DIRS);
+    const guardOk = textOnly || main.clean;
+    const body = { answer_ok: true, answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort, guard_ok: textOnly ? null : guardOk, text_only: textOnly, base,
+      ...(main?.tolerated.length ? toleratedNote({ main }) : {}) };
+    if (guardOk) return { code: 0, body };
+    return { code: 5, body: { ...body, error: "guard_failed", main,
+      next_action: `A resposta está completa em ${out}. O checkout principal mudou durante a consulta (veja main): se as mudanças são suas ou do usuário, a resposta vale; se não, mostre-as ao usuário.` } };
   } finally {
     if (textOnly) fs.rmSync(wt, { recursive: true, force: true });
     else spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: top, env: gitEnv(), encoding: "utf8" });
@@ -3207,7 +3424,7 @@ const HELP = {
   doctor: "doctor --repo <repo> [--canary]  Diagnóstico de provedores, modelos e sandbox.",
   amend: "amend --run <id> [--allow-path <path>]... [--extra-write] [--approved <hash>]",
   finish: "finish --run <id> [--accepted yes|no] [--notes <texto>]",
-  plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]]}. Opcionais role build|ui|polish|explore, profile fast|balanced|deep|visual|vision|review, risk high, executor, model, effort, task_key, setup, isolation, timeout_sec.',
+  plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]]}. Opcionais role build|ui|polish|explore, profile fast|balanced|deep|visual|vision|review, risk normal|high, executor, model, effort, task_key (liga execuções da mesma tarefa, como o cartão do kondo; o id é a execução e é novo a cada tentativa), setup, isolation, timeout_sec, allow_dirty_base (só para mudança local dentro de allowed_paths), guard_ignore, guard_tolerate (pastas que o coordenador escreve no principal durante a execução, fora de allowed_paths; .kondo/cards/, .kondo/refs/ e .kondo/.cache/ já são toleradas).',
   run: "run --repo <repo> --approved <plan_id> [--retry-quota]  Só após o ok no chat. Prepara, executa, coleta e verifica.",
   resume: "resume --repo <repo> --run <id>  Retorna o estado e o próximo passo.",
   verify: "verify --repo <repo> --run <id>  Coleta e verifica o diff atual.",
@@ -3220,7 +3437,7 @@ const HELP = {
   collect: "collect --repo <repo> --run <id>  Diff, arquivos e guarda. Com a guarda reprovada, lista o que mudou no checkout principal.",
   verdict: "verdict --repo <repo> --run <id> --accepted yes|no [--notes \"...\"]",
   review: "review --repo <repo> --run <id> [--follow-up] [--executor codex|cursor|antigravity|claude --model <m>] [--effort e] [--focus \"...\"] [--attach a.png --attach b.png | --attach a.png,b.png] [--shot <url> --widths 390,1280 --scheme dark --wait-for <seletor> --wait-ms 1200] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota]",
-  ask: "ask [--repo <repo>] [--base <ref> | --text-only] [--panel 2|3|executor:modelo,... | --executor <e> --model <m>] [--effort e] --question <arquivo|-> [--out <arquivo>] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota] [--attach ...] [--shot <url> ...] [--only-attachments]",
+  ask: "ask [--repo <repo>] [--base <ref> | --text-only] [--panel 2|3|executor:modelo,... | --executor <e> --model <m>] [--effort e] --question <arquivo|-> [--out <arquivo; pasta no painel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota] [--attach ...] [--shot <url> ...] [--only-attachments]  --check valida e mostra executor, modelo e esforço sem rodar. --text-only: só Claude, sem repositório; --attach de texto (até 200 KB) entra no prompt; recusa --base, --shot, imagem e --only-attachments. --panel: recusa --executor, --model e --only-attachments; com --text-only, só modelos Claude. Dentro do Claude Code, Claude volta como handoff.prompt_file para a ferramenta Agent. O resultado separa answer_ok de guard_ok.",
   shot: "shot --shot <url> [--repo <repo>] [--run <id>] [--out-dir <pasta>] [--widths 390,1280] [--scheme light|dark] [--wait-for <seletor>] [--wait-ms 1200]",
   "guard-rebase": "guard-rebase --repo <repo> --run <id> [--yes]  Mostra o que mudou no checkout principal e, com --yes, aceita como mudança sua e refaz o retrato.",
   "merge-check": "merge-check --repo <repo> --run <id> [--authorized <sha>]",

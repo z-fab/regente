@@ -107,6 +107,7 @@ if (args.includes("--version")) {
   process.exit(0);
 }
 if (process.env.FAKE_ARGS_OUT) fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify(args));
+if (process.env.FAKE_MAIN_WRITE) for (const f of process.env.FAKE_MAIN_WRITE.split(",")) fs.writeFileSync(f, "durante a consulta\\n");
 const flag = args.includes("-C") ? "-C" : args.includes("--workspace") ? "--workspace" : null;
 const cwd = flag ? args[args.indexOf(flag) + 1] : process.cwd();
 if (args[0] === "-p") {
@@ -213,6 +214,126 @@ console.log(JSON.stringify({type:"result",is_error:false,result:"feito"}));`, { 
   }
 });
 
+test("ask --check valida antes de rodar e mostra executor, modelo e esforço", () => {
+  const repo = makeRepo("ask-check");
+  const logs = () => fs.existsSync(path.join(scratch, "state")) ? JSON.stringify(fs.readdirSync(path.join(scratch, "state"), { recursive: true }).filter((f) => /asks\/ask-/.test(String(f)))) : "[]";
+  const before = logs();
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const bad = run(["ask", "--repo", repo, "--panel", "codex:gpt-6.2-astra,cursor:grok-4.7", "--text-only", "--question", "-", "--check"], env, "Qual?");
+  assert(bad.status === 2 && /sem --text-only/.test(bad.body.error), JSON.stringify(bad.body));
+  const out = run(["ask", "--repo", repo, "--panel", "codex:gpt-6.2-astra,codex:gpt-6.2-sol", "--question", "-", "--out", path.join(scratch, "painel-check"), "--check"], env, "Qual?");
+  assert(out.status === 0 && out.body.check && out.body.entries.length === 2, JSON.stringify(out.body));
+  assert(out.body.entries.every((e) => e.executor === "codex" && e.model && e.effort && e.via === "cli" && e.out), JSON.stringify(out.body.entries));
+  const single = run(["ask", "--repo", repo, "--executor", "codex", "--model", "gpt-6.2-astra", "--effort", "high", "--question", "-", "--check"], env, "Qual?");
+  assert(single.status === 0 && single.body.entries[0].effort === "high" && single.body.entries[0].model === "gpt-6.2-astra", JSON.stringify(single.body));
+  assert(!fs.existsSync(path.join(scratch, "painel-check")), "--check criou a pasta de saída");
+  const calls = path.join(scratch, "check-chamadas.json");
+  fs.rmSync(calls, { force: true });
+  const png = path.join(scratch, "check-tela.png");
+  fs.writeFileSync(png, "png");
+  const visual = run(["ask", "--repo", repo, "--executor", "codex", "--only-attachments", "--attach", png, "--question", "-", "--check"], { ...env, FAKE_ARGS_OUT: calls }, "Qual?");
+  assert(visual.status === 2 && /only-attachments/.test(visual.body.error), JSON.stringify(visual.body));
+  assert(!fs.existsSync(calls), "--check chamou o executor");
+  assert(logs() === before, "--check rodou a consulta");
+  assert(git(repo, ["worktree", "list"]).split("\n").length === 1, "--check criou worktree");
+});
+
+test("ask --text-only embute anexos de texto e recusa sensível, imagem e excesso", () => {
+  const bin = path.join(scratch, "text-fake-anexo.mjs");
+  const capture = path.join(scratch, "text-capture-anexo");
+  fs.writeFileSync(bin, `#!${process.execPath}
+import fs from "node:fs";
+fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify({ input: fs.readFileSync(0, "utf8") }));
+console.log(JSON.stringify({type:"result",is_error:false,result:"feito"}));`, { mode: 0o755 });
+  const env = { ORCHESTRATOR_CLAUDE_BIN: bin, FAKE_ARGS_OUT: capture };
+  const doc = path.join(scratch, "parecer.md");
+  fs.writeFileSync(doc, "# Parecer\nUse cache local.\n");
+  const args = ["ask", "--text-only", "--executor", "claude", "--model", "fable", "--question", "-"];
+  const ok = run([...args, "--attach", doc], env, "O que acha do parecer?");
+  strict.equal(ok.status, 0, JSON.stringify(ok.body));
+  const input = JSON.parse(fs.readFileSync(capture, "utf8")).input;
+  assert(input.startsWith("O que acha do parecer?") && input.includes("## Anexo: parecer.md") && input.includes("Use cache local."), input);
+  const secret = path.join(scratch, ".env");
+  fs.writeFileSync(secret, "TOKEN=1\n");
+  const png = path.join(scratch, "tela-anexo.png");
+  fs.writeFileSync(png, "png");
+  const big = path.join(scratch, "grande.md");
+  fs.writeFileSync(big, "x".repeat(210 * 1024));
+  const disfarce = path.join(scratch, "parecer-link.md");
+  fs.rmSync(disfarce, { force: true });
+  fs.symlinkSync(secret, disfarce);
+  const upper = path.join(scratch, "caixa");
+  fs.mkdirSync(upper, { recursive: true });
+  fs.writeFileSync(path.join(upper, ".ENV"), "TOKEN=1\n");
+  for (const [file, why] of [[secret, /sensível/], [disfarce, /sensível/], [path.join(upper, ".ENV"), /sensível/], [png, /texto/], [big, /KB/]]) {
+    const refused = run([...args, "--attach", file], env, "Olá");
+    assert(refused.status === 2 && why.test(refused.body.error), JSON.stringify(refused.body));
+  }
+});
+
+test("Claude dentro do Claude Code: ask e painel devolvem o prompt para a ferramenta Agent", () => {
+  const doc = path.join(scratch, "contexto.md");
+  fs.writeFileSync(doc, "Contexto do brain.\n");
+  const single = run(["ask", "--text-only", "--executor", "claude", "--model", "fable", "--question", "-", "--attach", doc], { CLAUDECODE: "1" }, "Qual a melhor abordagem?");
+  assert(single.status === 0 && single.body.answer_ok === false && single.body.handoff?.via === "agent_tool", JSON.stringify(single.body));
+  const prompt = fs.readFileSync(single.body.handoff.prompt_file, "utf8");
+  assert(prompt.includes("Qual a melhor abordagem?") && prompt.includes("Contexto do brain."), prompt);
+  assert(/Agent/.test(single.body.next_action) && /fable/.test(single.body.next_action), single.body.next_action);
+  const repo = makeRepo("ask-handoff");
+  const panel = run(["ask", "--repo", repo, "--panel", "claude:opus,codex:gpt-6.2-sol", "--question", "-"], { CLAUDECODE: "1", ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok" }, "Qual?");
+  assert(panel.status === 0, JSON.stringify(panel.body));
+  const [claude, codex] = panel.body.answers;
+  assert(claude.handoff?.prompt_file && fs.existsSync(claude.handoff.prompt_file) && !claude.error, JSON.stringify(claude));
+  assert(codex.answer_ok && fs.existsSync(codex.answer_file), JSON.stringify(codex));
+  assert(/Agent/.test(panel.body.next_action), panel.body.next_action);
+  const sha = git(repo, ["rev-parse", "HEAD"]);
+  git(repo, ["commit", "--allow-empty", "-m", "depois"]);
+  const tela = path.join(scratch, "handoff-tela.png");
+  fs.writeFileSync(tela, "png");
+  const pinned = run(["ask", "--repo", repo, "--executor", "claude", "--model", "opus", "--base", sha, "--attach", tela, "--question", "-"], { CLAUDECODE: "1" }, "Qual?");
+  assert(pinned.status === 0, JSON.stringify(pinned.body));
+  const text = fs.readFileSync(pinned.body.handoff.prompt_file, "utf8");
+  assert(text.includes(sha) && !text.includes(tela) && /handoffs\/anexos-[^/]+\/1-handoff-tela\.png/.test(text) && text.endsWith("Qual?"), text);
+  assert(/commit indicado/.test(pinned.body.next_action), pinned.body.next_action);
+  for (const extra of [[], ["--check"]]) {
+    const shot = run(["ask", "--repo", repo, "--executor", "claude", "--shot", "http://127.0.0.1:9", "--question", "-", ...extra], { CLAUDECODE: "1" }, "Qual?");
+    assert(shot.status === 2 && /shot/.test(shot.body.error), JSON.stringify(shot.body));
+  }
+  const checkValue = run(["ask", "--repo", repo, "--executor", "codex", "--question", "-", "--check", "true"], {}, "Qual?");
+  assert(checkValue.status === 2 && /não recebe valor/.test(checkValue.body.error), JSON.stringify(checkValue.body));
+});
+
+test("ask --panel com --out grava uma resposta por modelo na pasta", () => {
+  const repo = makeRepo("ask-out");
+  const dir = path.join(scratch, "painel-out");
+  const result = run(["ask", "--repo", repo, "--panel", "codex:gpt-6.2-astra,codex:gpt-6.2-sol", "--question", "-", "--out", dir], { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok" }, "Qual?");
+  assert(result.status === 0, JSON.stringify(result.body));
+  strict.deepEqual(fs.readdirSync(dir).sort(), ["codex-gpt-6.2-astra.md", "codex-gpt-6.2-sol.md"]);
+  assert(result.body.answers.every((a) => a.answer_file.startsWith(dir)), JSON.stringify(result.body.answers));
+  const file = path.join(scratch, "painel-arquivo.md");
+  fs.writeFileSync(file, "x");
+  const refused = run(["ask", "--repo", repo, "--panel", "codex:gpt-6.2-astra,codex:gpt-6.2-sol", "--question", "-", "--out", file], {}, "Qual?");
+  assert(refused.status === 2 && /pasta/.test(refused.body.error), JSON.stringify(refused.body));
+  const linked = path.join(scratch, "painel-link");
+  fs.mkdirSync(linked, { recursive: true });
+  const alvo = path.join(scratch, "alvo-externo.txt");
+  fs.writeFileSync(alvo, "original\n");
+  fs.rmSync(path.join(linked, "codex-gpt-6.2-sol.md"), { force: true });
+  fs.symlinkSync(alvo, path.join(linked, "codex-gpt-6.2-sol.md"));
+  const viaLink = run(["ask", "--repo", repo, "--panel", "codex:gpt-6.2-astra,codex:gpt-6.2-sol", "--question", "-", "--out", linked], { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok" }, "Qual?");
+  assert(viaLink.status === 2 && /link/.test(viaLink.body.error), JSON.stringify(viaLink.body));
+  assert(fs.readFileSync(alvo, "utf8") === "original\n", "seguiu o link");
+});
+
+test("plan recusa risk fora de normal e high", () => {
+  const repo = makeRepo("risk");
+  for (const risk of ["low", "medium", "critical", "alto"]) {
+    const r = run(["plan", "--repo", repo, "--task", task(repo, { id: "risk-" + risk, risk })]);
+    assert(r.status === 2 && /normal/.test(r.body.error) && /high/.test(r.body.error), JSON.stringify(r.body));
+  }
+  assert(run(["plan", "--repo", repo, "--task", task(repo, { id: "risk-high", risk: "high" })]).status === 0);
+});
+
 test("ask --panel explícito fixa base local e preserva sucesso parcial", () => {
   const repo = makeRepo("explicit-panel");
   const sha = git(repo, ["rev-parse", "HEAD"]);
@@ -243,15 +364,41 @@ test("prepara worktree limpa e não altera o checkout principal", () => {
   assert(git(repo, ["status", "--porcelain=v1"]) === before, "checkout principal mudou");
 });
 
-test("recusa checkout sujo e aceita a base suja só com aviso", () => {
+test("recusa checkout sujo no escopo e aceita a base suja só com aviso", () => {
   const repo = makeRepo("dirty");
-  fs.writeFileSync(path.join(repo, "local.txt"), "local\n");
+  fs.writeFileSync(path.join(repo, "feito.txt"), "local\n");
   const refused = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dirty-run" })]);
-  assert(refused.status === 2, JSON.stringify(refused.body));
+  assert(refused.status === 2 && /feito\.txt/.test(refused.body.error), JSON.stringify(refused.body));
   const allowed = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dirty-ok", allow_dirty_base: true })]);
   assert(allowed.status === 0, JSON.stringify(allowed.body));
   assert(allowed.body.warning, "sem aviso");
-  assert(!fs.existsSync(path.join(allowed.body.run.worktree, "local.txt")), "worktree copiou arquivo local");
+  assert(!fs.existsSync(path.join(allowed.body.run.worktree, "feito.txt")), "worktree copiou arquivo local");
+});
+
+test("arquivo sujo fora do escopo não bloqueia o plan: vira dirty_outside_scope", () => {
+  const repo = makeRepo("dirty-fora");
+  fs.mkdirSync(path.join(repo, ".kondo", "refs"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "refs", "pesquisa.md"), "x\n");
+  fs.writeFileSync(path.join(repo, "rascunho.md"), "x\n");
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "dirty-fora" })]);
+  assert(planned.status === 0, JSON.stringify(planned.body));
+  assert(planned.body.dirty_outside_scope?.count === 2, JSON.stringify(planned.body.dirty_outside_scope));
+  assert(planned.body.plan.dirty === false, "sujo fora do escopo não marca a base como suja");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "dirty-fora2" })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+});
+
+test("guard_tolerate: recusa caminho inválido ou que cruza allowed_paths; .kondo sai da tolerância quando está no escopo", () => {
+  const repo = makeRepo("tolerate");
+  for (const bad of [["../fora"], [".git"], ["/"], ["./"], ["/abs"], ["feito.txt"], ["sub/../x"]]) {
+    const r = run(["plan", "--repo", repo, "--task", task(repo, { id: "tol-bad", guard_tolerate: bad })]);
+    assert(r.status === 2 && /guard_tolerate/.test(r.body.error), JSON.stringify([bad, r.body]));
+  }
+  const ok = run(["plan", "--repo", repo, "--task", task(repo, { id: "tol-ok", guard_tolerate: ["notas"] })]);
+  assert(ok.status === 0, JSON.stringify(ok.body));
+  assert(JSON.stringify(ok.body.plan.guard_tolerate) === JSON.stringify([".kondo/cards/", ".kondo/refs/", ".kondo/.cache/", "notas/"]), JSON.stringify(ok.body.plan.guard_tolerate));
+  const kondo = run(["plan", "--repo", repo, "--task", task(repo, { id: "tol-kondo", allowed_paths: [".kondo/cards/"] })]);
+  assert(kondo.status === 0 && JSON.stringify(kondo.body.plan.guard_tolerate) === JSON.stringify([".kondo/refs/", ".kondo/.cache/"]), JSON.stringify(kondo.body));
 });
 
 test("recusa segredo, inplace sem confirmação e setup destrutivo", () => {
@@ -673,6 +820,71 @@ test("log de ferramenta no checkout principal não reprova, e a guarda volta qua
   assert(ok.status === 0 && ok.body.ok_to_merge, JSON.stringify(ok.body));
 });
 
+test("guarda tolera o .kondo do coordenador, lista o que tolerou e mantém a verificação; escrita em código continua reprovando", () => {
+  const repo = makeRepo("tolera");
+  fs.mkdirSync(path.join(repo, ".kondo", "cards", "x"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "cards", "x", "x.md"), "card\n");
+  git(repo, ["add", ".kondo"]);
+  git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "kondo"]);
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "tol-run", executor: "claude", model: "sonnet" })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  const wt = prepared.body.run.worktree;
+  assert(run(["note-write", "--repo", repo, "--run", "tol-run"]).status === 0, "note-write");
+  fs.writeFileSync(path.join(wt, "feito.txt"), "ok\n");
+  const verified = run(["verify", "--repo", repo, "--run", "tol-run"]);
+  assert(verified.status === 0, JSON.stringify(verified.body));
+  // O coordenador grava uma nota no cartão e uma ref nova enquanto revisa.
+  fs.appendFileSync(path.join(repo, ".kondo", "cards", "x", "x.md"), "- nota\n");
+  fs.mkdirSync(path.join(repo, ".kondo", "refs"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "refs", "pesquisa.md"), "x\n");
+  const collected = run(["collect", "--repo", repo, "--run", "tol-run"]);
+  assert(collected.status === 0 && collected.body.guard_ok === true, JSON.stringify(collected.body));
+  assert(JSON.stringify(collected.body.main_tolerated.sort()) === JSON.stringify([".kondo/cards/x/x.md", ".kondo/refs/pesquisa.md"]), JSON.stringify(collected.body.main_tolerated));
+  assert(collected.body.run.verification?.passed, "a verificação foi zerada");
+  assert(collected.body.run.main_tolerated?.length === 2, "run sem main_tolerated");
+  const verdict = run(["verdict", "--repo", repo, "--run", "tol-run", "--accepted", "yes"]);
+  assert(verdict.status === 0, JSON.stringify(verdict.body));
+  // Escrita do executor em código do principal, dentro e fora do escopo, continua reprovando.
+  for (const file of ["feito.txt", "outro.js"]) {
+    fs.writeFileSync(path.join(repo, file), "escrita no main\n");
+    const failed = run(["collect", "--repo", repo, "--run", "tol-run"]);
+    assert(failed.status === 5 && failed.body.error === "guard_failed" && failed.body.guard.main.added.includes(file), JSON.stringify([file, failed.body.guard?.main]));
+    fs.rmSync(path.join(repo, file));
+  }
+  // Regras do projeto no .kondo continuam vigiadas, e um prefixo parecido não é tolerado.
+  for (const file of [".kondo/project/rules.md", ".kondo/README.md", ".kondox/cards/x.md", ".KONDO-novo/cards/x.md"]) {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), "regra nova\n");
+    const failed = run(["collect", "--repo", repo, "--run", "tol-run"]);
+    assert(failed.status === 5 && failed.body.error === "guard_failed", JSON.stringify([file, failed.body.guard?.main]));
+    fs.rmSync(path.join(repo, file));
+  }
+  // Um rename de código versionado para dentro de uma pasta tolerada não esconde a remoção.
+  git(repo, ["mv", "README.md", ".kondo/cards/x/README.md"]);
+  const renamed = run(["collect", "--repo", repo, "--run", "tol-run"]);
+  assert(renamed.status === 5 && JSON.stringify(renamed.body.guard.main).includes('"README.md"'), JSON.stringify(renamed.body.guard?.main));
+  git(repo, ["mv", ".kondo/cards/x/README.md", "README.md"]);
+  const back = run(["collect", "--repo", repo, "--run", "tol-run"]);
+  assert(back.status === 0, JSON.stringify(back.body));
+});
+
+test("amend refaz a tolerância da guarda para o escopo novo", () => {
+  const repo = makeRepo("tol-amend");
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, { id: "tolam-run", executor: "claude", model: "sonnet", guard_tolerate: ["notas/"] })]);
+  assert(prepared.status === 0, JSON.stringify(prepared.body));
+  run(["note-write", "--repo", repo, "--run", "tolam-run"]);
+  const refused = run(["amend", "--repo", repo, "--run", "tolam-run", "--allow-path", "notas/"]);
+  assert(refused.status === 2 && /guard_tolerate cruza/.test(refused.body.error), JSON.stringify(refused.body));
+  const proposal = run(["amend", "--repo", repo, "--run", "tolam-run", "--allow-path", ".kondo/cards/"]);
+  assert(proposal.status === 0 && !proposal.body.proposal.guard_tolerate.includes(".kondo/cards/"), JSON.stringify(proposal.body));
+  const applied = run(["amend", "--repo", repo, "--run", "tolam-run", "--allow-path", ".kondo/cards/", "--approved", proposal.body.approval]);
+  assert(applied.status === 0, JSON.stringify(applied.body));
+  fs.mkdirSync(path.join(repo, ".kondo", "cards"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "cards", "y.md"), "x\n");
+  const failed = run(["collect", "--repo", repo, "--run", "tolam-run"]);
+  assert(failed.status === 5 && failed.body.guard.main.added.includes(".kondo/cards/y.md"), JSON.stringify(failed.body.guard?.main));
+});
+
 test("guarda que falhou no start volta ao estado da execução depois da limpeza", () => {
   const repo = makeRepo("volta-start");
   const fake = writeFake("ok");
@@ -811,6 +1023,21 @@ test("ask roda só leitura numa worktree descartável e não toca o checkout pri
   assert(args[args.indexOf("--sandbox") + 1] === "read-only" && args.includes("-i") && !args.includes("--approve-for-me"), JSON.stringify(args));
   assert(git(repo, ["status", "--porcelain=v1"]) === before, "checkout principal mudou");
   assert(git(repo, ["worktree", "list"]).split("\n").length === 1, "worktree do ask ficou");
+});
+
+test("ask separa a resposta da guarda: mudança no principal dá guard_failed com answer_ok, e .kondo só é listado", () => {
+  const codex = writeFake("ok");
+  const repo = makeRepo("ask-guarda");
+  fs.mkdirSync(path.join(repo, ".kondo", "cards"), { recursive: true });
+  const out = path.join(scratch, "resposta-guarda.md");
+  const base = ["ask", "--repo", repo, "--executor", "codex", "--model", "gpt-6.2-sol", "--question", "-", "--out", out];
+  const tolerated = run(base, { ORCHESTRATOR_CODEX_BIN: codex, FAKE_MODE: "ok", FAKE_MAIN_WRITE: path.join(repo, ".kondo", "cards", "nota.md") }, "Qual?");
+  assert(tolerated.status === 0 && tolerated.body.answer_ok && tolerated.body.guard_ok === true, JSON.stringify(tolerated.body));
+  assert(JSON.stringify(tolerated.body.main_tolerated) === JSON.stringify([".kondo/cards/nota.md"]), JSON.stringify(tolerated.body));
+  const failed = run(base, { ORCHESTRATOR_CODEX_BIN: codex, FAKE_MODE: "ok", FAKE_MAIN_WRITE: path.join(repo, "codigo.js") }, "Qual?");
+  assert(failed.status === 5 && failed.body.ok === false && failed.body.error === "guard_failed", JSON.stringify(failed.body));
+  assert(failed.body.answer_ok === true && fs.existsSync(failed.body.answer_file) && failed.body.main.added.includes("codigo.js"), JSON.stringify(failed.body));
+  assert(failed.body.next_action.includes(out), failed.body.next_action);
 });
 
 test("carbon tem teto high no id do agy", () => {
@@ -1438,7 +1665,7 @@ test("PID inacessível preserva execução e atividade dos arquivos mesmo com lo
 test("amend vincula aprovação ao diff, preserva o id e finish exige decisão e commit", () => {
   const repo = makeRepo("amend");
   const args = ["--repo", repo, "--run", "expand"];
-  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, {id:"expand", executor:"claude", risk:"medium"})]);
+  const prepared = run(["prepare", "--repo", repo, "--task", task(repo, {id:"expand", executor:"claude", risk:"normal"})]);
   assert(prepared.body.run.risk === "normal");
   const wt = prepared.body.run.worktree;
   for (let i = 0; i < 4; i++) assert(run(["note-write", ...args]).status === 0);
