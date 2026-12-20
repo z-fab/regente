@@ -3604,7 +3604,7 @@ function models() {
   const entries = catalog(currentBins());
   const defaults = { ask: ASK_EFFORT, review: "high", build: "medium", ui: "high", polish: "high", explore: "low" };
   return { code: 0, body: { models: entries, effort_defaults: defaults,
-    note: "Use o apelido (astra, grok) em --panel, em --model sem --executor ou no contrato. Codex sem catálogo: a lista é a conhecida pelo Regente; o padrão do Codex é o da config dele.",
+    note: "Use o apelido (astra, grok) em --panel, em --model sem --executor ou no contrato. O apelido aponta para o modelo mais novo da família (latest: true); os outros, pelo id completo. O Codex vem do catálogo dele (~/.codex/models_cache.json; source mostra a origem).",
     next_action: "Escolha pelo apelido ou por executor:modelo." } };
 }
 

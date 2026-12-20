@@ -12,7 +12,7 @@ Resolva a raiz do plugin com `realpath "<diretório deste SKILL.md>/../.."` ou `
 
 ## Delegação
 
-1. Confira `doctor` quando precisar diagnosticar provedores. Para achar o modelo que o usuário citou, rode `models`: ele lista executores e modelos com apelido (astra, sol, grok, composer, neon...), e o apelido vale em `--panel astra,grok`, em `--model astra` sem `--executor` e no `model` do contrato. Respeite as permissões do projeto para compartilhar código com cada destino. Não autorize créditos extras, chaves ou troca para um destino não autorizado. Sem executor compatível, informe a limitação.
+1. Confira `doctor` quando precisar diagnosticar provedores. Para achar o modelo que o usuário citou, rode `models`: ele lista executores e modelos com apelido (astra, sol, grok, composer, neon...), e o apelido (o modelo mais novo da família; versões anteriores pelo id completo) vale em `--panel astra,grok`, em `--model astra` sem `--executor` e no `model` do contrato. Respeite as permissões do projeto para compartilhar código com cada destino. Não autorize créditos extras, chaves ou troca para um destino não autorizado. Sem executor compatível, informe a limitação.
 2. Envie o contrato por stdin para `plan --task -`. Um exemplo de entrada é:
    ```json
    {"id":"corrigir-login","brief":"Corrigir o retorno após login e testar o redirecionamento","allowed_paths":["src/auth/","tests/login.test.js"],"acceptance":[["node","--test","tests/login.test.js"]],"risk":"high"}

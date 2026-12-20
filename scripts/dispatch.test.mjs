@@ -327,25 +327,37 @@ test("ask --panel com --out grava uma resposta por modelo na pasta", () => {
 });
 
 test("models lista apelidos e o painel e --model resolvem astra e grok", () => {
-  const env = { ORCHESTRATOR_CURSOR_BIN: writeFake("ok"), ORCHESTRATOR_AGY_BIN: writeFake("agy"), ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const codexHome = path.join(scratch, "codex-home");
+  fs.mkdirSync(codexHome, { recursive: true });
+  fs.writeFileSync(path.join(codexHome, "models_cache.json"), JSON.stringify({ models: [
+    { slug: "gpt-6.2-astra", visibility: "list" }, { slug: "gpt-6.3-astra", visibility: "list" }, { slug: "gpt-6-astra", visibility: "list" },
+    { slug: "gpt-6.2-sol", visibility: "list" }, { slug: "gpt-reserve", visibility: "hide" },
+  ] }));
+  const env = { ORCHESTRATOR_CURSOR_BIN: writeFake("ok"), ORCHESTRATOR_AGY_BIN: writeFake("agy"), ORCHESTRATOR_CODEX_BIN: writeFake("ok"), CODEX_HOME: codexHome };
   const listed = run(["models"], env);
   assert(listed.status === 0, JSON.stringify(listed.body));
   const find = (executor, alias) => listed.body.models.find((m) => m.executor === executor && m.alias === alias);
-  assert(find("codex", "astra")?.model === "gpt-6.2-astra" && find("codex", "sol"), JSON.stringify(listed.body.models));
+  const astras = listed.body.models.filter((m) => m.executor === "codex" && m.alias === "astra");
+  assert(astras.length === 3 && astras.filter((m) => m.latest).map((m) => m.model).join() === "gpt-6.3-astra" && astras[0].source === "codex_cache", JSON.stringify(astras));
+  assert(find("codex", "sol") && !listed.body.models.some((m) => m.model === "gpt-reserve"), JSON.stringify(listed.body.models));
   assert(find("cursor", "grok")?.model === "grok-4.7" && find("cursor", "composer")?.model === "composer-2.5", JSON.stringify(listed.body.models));
   assert(find("antigravity", "neon")?.model === "gemini-4-neon" && find("claude", "opus") && listed.body.effort_defaults.ask === "high", JSON.stringify(listed.body));
   const repo = makeRepo("alias");
   const panel = run(["ask", "--repo", repo, "--panel", "astra,grok", "--question", "-", "--check"], env, "Qual?");
   assert(panel.status === 0, JSON.stringify(panel.body));
-  strict.deepEqual(panel.body.entries.map((e) => `${e.executor}:${e.model}:${e.effort}`), ["codex:gpt-6.2-astra:high", "cursor:grok-4.7:high"]);
+  strict.deepEqual(panel.body.entries.map((e) => `${e.executor}:${e.model}:${e.effort}`), ["codex:gpt-6.3-astra:high", "cursor:grok-4.7:high"]);
   const single = run(["ask", "--repo", repo, "--model", "astra", "--effort", "low", "--question", "-", "--check"], env, "Qual?");
-  assert(single.status === 0 && single.body.entries[0].executor === "codex" && single.body.entries[0].model === "gpt-6.2-astra" && single.body.entries[0].effort === "low", JSON.stringify(single.body));
+  assert(single.status === 0 && single.body.entries[0].executor === "codex" && single.body.entries[0].model === "gpt-6.3-astra" && single.body.entries[0].effort === "low", JSON.stringify(single.body));
   const scoped = run(["ask", "--repo", repo, "--executor", "codex", "--model", "astra", "--question", "-", "--check"], env, "Qual?");
-  assert(scoped.status === 0 && scoped.body.entries[0].model === "gpt-6.2-astra", JSON.stringify(scoped.body));
+  assert(scoped.status === 0 && scoped.body.entries[0].model === "gpt-6.3-astra", JSON.stringify(scoped.body));
   const unknown = run(["ask", "--repo", repo, "--panel", "astra,zeta", "--question", "-", "--check"], env, "Qual?");
   assert(unknown.status === 2 && /desconhecido/.test(unknown.body.error) && /grok/.test(unknown.body.error), JSON.stringify(unknown.body));
+  const older = run(["ask", "--repo", repo, "--executor", "codex", "--model", "gpt-6.2-astra", "--question", "-", "--check"], env, "Qual?");
+  assert(older.status === 0 && older.body.entries[0].model === "gpt-6.2-astra", JSON.stringify(older.body));
+  const fallback = run(["models"], { ...env, CODEX_HOME: path.join(scratch, "sem-codex") });
+  assert(fallback.body.models.some((m) => m.executor === "codex" && m.model === "gpt-6.3-astra" && m.source === "known"), JSON.stringify(fallback.body.models));
   const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "alias-plan", executor: undefined, model: "astra" })], env);
-  assert(planned.status === 0 && planned.body.plan.executor === "codex" && planned.body.plan.model === "gpt-6.2-astra", JSON.stringify(planned.body));
+  assert(planned.status === 0 && planned.body.plan.executor === "codex" && planned.body.plan.model === "gpt-6.3-astra", JSON.stringify(planned.body));
 });
 
 test("context_files vai como cópia somente leitura fora da worktree, citada no prompt e fora do diff", () => {

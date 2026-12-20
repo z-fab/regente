@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.1 — 2026-12-20
+
+- Os modelos do Codex vêm do catálogo da conta (`~/.codex/models_cache.json`, ou `$CODEX_HOME`), sem os ocultos, em vez de uma lista fixa. A lista fixa da 0.11.0 levava `astra` ao `gpt-6.2-astra` mesmo com o 6.3 disponível. Sem o catálogo, a reserva já traz o `gpt-6.3-astra`.
+- O apelido aponta para o modelo mais novo da família em cada executor (`latest: true` no `models`). Os anteriores seguem disponíveis pelo id completo, como `--executor codex --model gpt-6.2-astra`.
+
 ## 0.11.0 — 2026-12-16
 
 ### Aceite e guarda

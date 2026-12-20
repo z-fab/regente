@@ -1,5 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 const visual = ["antigravity", "codex", "claude", "cursor"];
 const routes = {
@@ -107,10 +110,41 @@ export function resolveModel(task, bin) {
   return { model, effort };
 }
 
-// Modelos que o Regente conhece sem perguntar à CLI. O Codex não tem catálogo: estes são os ids
-// usados até aqui (o padrão do Codex é o da config dele). Atualize ao surgir um modelo novo.
+// Claude não tem catálogo na CLI: os apelidos dela são estáveis.
 export const CLAUDE_MODELS = ["haiku", "sonnet", "opus", "fable"];
-export const CODEX_KNOWN = ["gpt-6.2-sol", "gpt-6.2-astra"];
+// Reserva do Codex, só quando o catálogo dele não existe ou não abre.
+export const CODEX_KNOWN = ["gpt-6.3-astra", "gpt-6.2-sol"];
+
+// O Codex guarda o catálogo da conta em $CODEX_HOME/models_cache.json (padrão ~/.codex). Lê os
+// modelos visíveis; sem o arquivo, usa a reserva.
+export function codexModels(env = process.env) {
+  const home = env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(home, "models_cache.json"), "utf8"));
+    const ids = (Array.isArray(data.models) ? data.models : [])
+      .filter((m) => m && typeof m.slug === "string" && m.visibility !== "hide" && /^[a-z0-9][a-z0-9._-]*$/.test(m.slug))
+      .map((m) => m.slug);
+    if (ids.length) return { ids, source: "codex_cache" };
+  } catch {
+    // Sem catálogo legível: reserva.
+  }
+  return { ids: CODEX_KNOWN, source: "known" };
+}
+
+// Versão numérica do id (gpt-6.3-astra -> [6, 3]; gpt-6-astra -> [6]), para achar o mais novo.
+function versionOf(id) {
+  const match = String(id).match(/-(\d+(?:\.\d+)*)(?:-|$)/);
+  return match ? match[1].split(".").map(Number) : [];
+}
+
+function newer(a, b) {
+  const va = versionOf(a), vb = versionOf(b);
+  for (let i = 0; i < Math.max(va.length, vb.length); i++) {
+    const d = (va[i] ?? 0) - (vb[i] ?? 0);
+    if (d) return d > 0;
+  }
+  return false;
+}
 const VENDOR = new Set(["gpt", "gemini", "claude", "codex"]);
 
 // Id sem o sufixo de esforço do Cursor e do Antigravity (grok-4.7-high -> grok-4.7).
@@ -134,8 +168,14 @@ export function catalog(bins) {
     entries.push({ executor, model, alias: aliasOf(model), family: familyOf(executor, model), available: Boolean(bins[executor]) });
   };
   for (const id of CLAUDE_MODELS) add("claude", id);
-  for (const id of CODEX_KNOWN) add("codex", id);
+  const codex = codexModels();
+  for (const id of codex.ids) add("codex", id);
   for (const executor of ["cursor", "antigravity"]) for (const id of discover(executor, bins[executor])) add(executor, id);
+  // O apelido aponta para o modelo mais novo da família em cada executor; os outros só pelo id.
+  for (const entry of entries) {
+    entry.latest = !entries.some((other) => other !== entry && other.executor === entry.executor && other.alias === entry.alias && newer(other.model, entry.model));
+    if (entry.executor === "codex") entry.source = codex.source;
+  }
   return entries;
 }
 
@@ -144,7 +184,7 @@ export function catalog(bins) {
 export function resolveAlias(name, entries, executor) {
   const pool = executor ? entries.filter((e) => e.executor === executor) : entries;
   const exact = pool.filter((e) => e.model === name);
-  const found = exact.length ? exact : pool.filter((e) => e.alias === name);
+  const found = exact.length ? exact : pool.filter((e) => e.alias === name && e.latest !== false);
   if (found.length === 1) return found[0];
   const options = (found.length ? found : pool).map((e) => `${e.alias} (${e.executor}:${e.model})`).join(", ");
   if (found.length > 1) throw new Error(`"${name}" é ambíguo: ${options}. Use executor:modelo.`);
