@@ -58,7 +58,7 @@ test("o repositório só restringe: não libera o que o global proíbe", t => {
   assert.equal(sources["defaults.implement"], "global");
   // review: o do repositório é proibido pelo never global e o global (claude) é proibido pelo never do repositório.
   assert.equal(config.defaults.review, undefined);
-  assert.ok(warnings.some((w) => /defaults.implement do repositório ignorado/.test(w)), warnings.join("\n"));
+  assert.ok(warnings.some((w) => /defaults.implement do repositório ignorado/.test(w.message)), warnings.join("\n"));
   assert.match(forbidden(config, "cursor", "grok-4.7"), /fora de harnesses/);
 });
 

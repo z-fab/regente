@@ -2,6 +2,17 @@
 
 ## Não lançado
 
+### Testes do coordenador e best-of-n
+- Contrato ganha `tests.visible` (na base, só leitura: diff que os toca reprova com `tests_tampered`) e `tests.hidden` (copiados para o estado no `plan`, com hash). O executor não recebe os ocultos na worktree, no prompt nem no feedback. Com `tests`, `verify` e `deliver` rodam os critérios numa cópia descartável, com os testes por cima; o patch nunca os leva. Diff com cópia de um oculto reprova com `hidden_test_leaked`.
+- Diff que toca um arquivo citado num critério reprova com `acceptance_tampered`, a menos que `allowed_paths` o liste pelo caminho exato; o `plan` avisa com `acceptance_file_not_listed`.
+- Linha de base: antes do executor, os critérios rodam sobre a base (`baseline`), e os que já passam saem em `acceptance_passes_on_base`.
+- `verify --with-tests-from <run>` usa como ocultos os testes escritos por outra execução verificada.
+- Best-of-n: `candidates` (2 ou 3) no lugar de `executor` e `model` sobe uma execução por candidato, no mesmo `task_key`. `status --group` e `wait --group` acompanham e devolvem o `ranking`; aceitar um candidato recusa os demais.
+- O feedback da nova tentativa leva também a nota da recusa, o diff que mexeu no que não podia e a falha do `deliver` (`deliver_conflict`, `deliver_acceptance_failed`).
+- O Claude executor fora do Claude Code não lê a pasta de estado do repositório.
+- `warnings` é sempre uma lista de objetos `{code, message, ...}`.
+- Guia novo em `references/property-testing.md`.
+
 ### Execução destacada, repetição com feedback e escopo cruzado
 - `run` devolve `{ run: <id>, status: "running" }` na hora. Um supervisor destacado prepara a worktree, executa com o prazo `timeout_sec`, coleta e verifica; encerrar o processo do coordenador não o encerra. `run --wait` espera o fim.
 - Novos `wait --run <id> [--timeout-sec N]` (devolve o resultado da execução com o mesmo código de saída; código 9 e `wait_timeout` se só o prazo do wait acabou) e `cancel --run <id>` (encerra executor e supervisor, marca `cancelled` e preserva o diff; no preparo, remove a worktree).

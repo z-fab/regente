@@ -335,7 +335,7 @@ test("deliver aplica o patch aceito com remoção, renome, arquivo novo e binár
   git(repo, ["add", "."]);
   git(repo, ["commit", "-m", "arquivos"]);
   const prepared = prepare(repo, task(repo, { id: "dl-run", executor: "claude", model: "sonnet",
-    allowed_paths: ["apagar.txt", "velho.txt", "novo/", "imagem.bin"], acceptance: [["test", "-f", "novo/n.txt"]] }));
+    allowed_paths: ["apagar.txt", "velho.txt", "novo/", "novo/n.txt", "imagem.bin"], acceptance: [["test", "-f", "novo/n.txt"]] }));
   assert(prepared.status === 0, JSON.stringify(prepared.body));
   const wt = prepared.body.run.worktree;
   run(["run", "--repo", repo, "--run", "dl-run"], { CLAUDECODE: "1" });
@@ -729,7 +729,7 @@ test("guarda única: mudança fora do escopo no principal não bloqueia e o acei
   fs.writeFileSync(path.join(repo, "src", "base.txt"), "base\n");
   git(repo, ["add", "src"]);
   git(repo, ["commit", "-m", "src"]);
-  const prepared = prepare(repo, task(repo, { id: "ack-run", executor: "claude", model: "sonnet", allowed_paths: ["src/"], acceptance: [["test", "-f", "src/a.txt"]] }));
+  const prepared = prepare(repo, task(repo, { id: "ack-run", executor: "claude", model: "sonnet", allowed_paths: ["src/", "src/a.txt"], acceptance: [["test", "-f", "src/a.txt"]] }));
   assert(prepared.status === 0, JSON.stringify(prepared.body));
   const wt = prepared.body.run.worktree;
   run(["run", "--repo", repo, "--run", "ack-run"], { CLAUDECODE: "1" });
@@ -1798,9 +1798,9 @@ test("repositório com submódulo: plan e run avisam que a worktree vem sem ele"
   git(repo, commitAs(["commit", "-q", "-m", "submódulo"]));
   const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
   const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "subm" })], env);
-  assert(planned.status === 0 && planned.body.warnings?.some((item) => item.includes("lib")), JSON.stringify(planned.body).slice(0, 600));
+  assert(planned.status === 0 && planned.body.warnings?.some((item) => item.code === "submodules_missing" && item.message.includes("lib")), JSON.stringify(planned.body).slice(0, 600));
   const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
-  assert(result.status === 0 && result.body.warnings?.some((item) => /Submódulos vazios.*lib/.test(item)), JSON.stringify(result.body).slice(0, 600));
+  assert(result.status === 0 && result.body.warnings?.some((item) => item.code === "submodules_empty" && item.paths.includes("lib")), JSON.stringify(result.body).slice(0, 600));
 });
 
 test("brief_path saiu do contrato e critério lento vira acceptance_timeout", () => {
@@ -1964,7 +1964,7 @@ test("init sem flags devolve o que achou e as perguntas; com flags grava; --show
   const shown = run(["init", "--repo", repo, "--show"], env);
   assert(shown.body.sources.never === "global+repo" && shown.body.sources["defaults.review"] === "global", JSON.stringify(shown.body));
   // O padrão implement (codex) ficou proibido pelo repositório: some da config efetiva, com aviso.
-  assert(!shown.body.config.defaults.implement && shown.body.warnings.some((w) => /implement/.test(w)), JSON.stringify(shown.body));
+  assert(!shown.body.config.defaults.implement && shown.body.warnings.some((w) => /implement/.test(w.message)), JSON.stringify(shown.body));
   const bad = run(["init", "--repo", repo, "--implement", "openai:gpt"], env);
   assert(bad.status === 2 && /inválido/.test(bad.body.error), JSON.stringify(bad.body));
   clearConfig();
@@ -2029,7 +2029,7 @@ test("harness único: o mesmo executor revisa com outro modelo; risk high recusa
   const other = run(["review", "--repo", repo, "--run", "unico", "--executor", "codex", "--model", "gpt-6.2-astra"], { ...env, FAKE_REVIEW: review });
   assert(other.status === 0 && other.body.review.independence === "same_family_other_model" && other.body.warnings?.length, JSON.stringify(other.body));
   const accepted = run(["finish", "--repo", repo, "--run", "unico", "--accepted", "yes", "--notes", "conferido"]);
-  assert(accepted.status === 0 && accepted.body.warnings.some((w) => /same_family_other_model/.test(w)), JSON.stringify(accepted.body));
+  assert(accepted.status === 0 && accepted.body.warnings.some((w) => w.code === "review_independence" && w.independence === "same_family_other_model"), JSON.stringify(accepted.body));
   assert(run(["status", "--repo", repo, "--run", "unico"]).body.run.verdict.accepted, "veredito não gravado");
 });
 
@@ -2185,7 +2185,7 @@ test("supervisor na fase de verificação conta como execução ativa, e o cance
   const gate = gateFile("fase-verify");
   const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake() };
   const opts = ["--repo", repo, "--run", "fsv-run"];
-  const acceptance = [["sh", "-c", `while [ ! -f '${gate}' ]; do sleep 0.05; done`]];
+  const acceptance = [["sh", "-c", `test -f feito.txt || exit 1; while [ ! -f '${gate}' ]; do sleep 0.05; done`]];
   cli(["run", "--repo", repo, "--approved", approve(repo, { id: "fsv-run", acceptance }, env)], env);
   const live = await until(() => {
     const { body } = cli(["status", ...opts]);
@@ -2344,7 +2344,7 @@ test("plan avisa scope_overlap com execução aberta do mesmo repositório, sem 
   const overlaps = (allowed_paths) => {
     const planned = cli(["plan", "--repo", repo, "--task", task(repo, { id: "crz-novo", allowed_paths })], env);
     assert(planned.status === 0, JSON.stringify(planned.body));
-    return (planned.body.warnings || []).filter((item) => item.code === "scope_overlap");
+    return (planned.body.warnings || []).filter((item) => item.code === "scope_overlap").map(({ message, ...item }) => (assert(message.includes(item.run), message), item));
   };
   const allowed_paths = ["src/auth/", "feito.txt", "parcial.txt"];
   cli(["run", "--repo", repo, "--approved", approve(repo, { id: "crz-a", allowed_paths, setup: { command: `while [ ! -f '${gate}' ]; do sleep 0.05; done` } }, env)], env);
@@ -2384,6 +2384,342 @@ test("deliver roda o setup.command do plano na worktree descartável, fora do pa
   const delivered = cli(["deliver", ...opts, "--yes"]);
   assert(delivered.status === 0 && delivered.body.applied, JSON.stringify(delivered.body));
   assert(fs.existsSync(path.join(repo, "feito.txt")) && !fs.existsSync(path.join(repo, "gerado.txt")) && !fs.existsSync(path.join(repo, "deps")), "o que o setup gerou entrou na entrega");
+});
+
+// Testes do coordenador. O executor falso escreve FAKE_FILES ({caminho: conteúdo}) na worktree e registra
+// em FAKE_CALLS o que recebeu e todos os arquivos que viu.
+function writeScriptFake(name = "roteiro") {
+  const file = path.join(scratch, `fake-${name}.mjs`);
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+if (args[0] === "models") { console.log("composer-2.5"); process.exit(0); }
+if (args.includes("--version")) { console.log("fake-roteiro"); process.exit(0); }
+const flag = args.includes("-C") ? "-C" : args.includes("--workspace") ? "--workspace" : null;
+const cwd = flag ? args[args.indexOf(flag) + 1] : process.cwd();
+const input = fs.readFileSync(0, "utf8");
+const seen = fs.readdirSync(cwd, { recursive: true }).map(String);
+if (process.env.FAKE_CALLS) fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ args, input, seen }) + "\\n");
+if (process.env.FAKE_GATE) while (!fs.existsSync(process.env.FAKE_GATE)) await new Promise((r) => setTimeout(r, 30));
+const files = JSON.parse(process.env[flag === "-C" ? "FAKE_FILES" : "FAKE_FILES_CURSOR"] || process.env.FAKE_FILES);
+for (const [name, text] of Object.entries(files)) {
+  fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
+  fs.writeFileSync(path.join(cwd, name), text);
+}
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thr_roteiro" }));
+`, { mode: 0o755 });
+  return file;
+}
+
+const readCalls = (file) => fs.readFileSync(file, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+
+// Repositório com um teste visível versionado e um arquivo de teste oculto fora do checkout.
+function testedRepo(name) {
+  const repo = makeRepo(name);
+  fs.mkdirSync(path.join(repo, "tests"));
+  fs.writeFileSync(path.join(repo, "tests", "visivel.sh"), "grep -q ok soma.txt || { echo visivel-falhou >&2; exit 5; }\n");
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-m", "teste"]);
+  const source = path.join(scratch, `${name}-fonte`, "borda.oculto.sh");
+  fs.mkdirSync(path.dirname(source), { recursive: true });
+  fs.writeFileSync(source, "echo SEGREDO-DO-TESTE-OCULTO >&2\ngrep -q borda soma.txt\n");
+  return { repo, source, tests: { visible: ["tests/visivel.sh"], hidden: [{ source, target: "tests/borda.oculto.sh" }] } };
+}
+
+const LEAKS = /borda\.oculto|SEGREDO-DO-TESTE-OCULTO|grep -q borda/;
+// O critério que não cita o oculto (roda tudo da pasta) e o que o cita.
+const RUN_ALL = ["sh", "-c", "for t in tests/*.sh; do sh $t || exit 1; done"];
+const RUN_HIDDEN = ["sh", "tests/borda.oculto.sh"];
+
+test("teste oculto: o executor nunca o vê na worktree, no prompt nem no feedback; o verify roda com ele numa cópia", () => {
+  for (const [name, acceptance] of [["oculto-todos", [["sh", "tests/visivel.sh"], RUN_ALL]], ["oculto-citado", [["sh", "tests/visivel.sh"], RUN_HIDDEN]]]) {
+    const { repo, tests } = testedRepo(name);
+    const calls = path.join(scratch, `${name}.jsonl`);
+    fs.rmSync(calls, { force: true });
+    const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }) };
+    const opts = ["--repo", repo, "--run", name];
+    const first = run(["run", "--repo", repo, "--approved", approve(repo, { id: name, allowed_paths: ["soma.txt"], acceptance, tests }, env)], env);
+    assert(first.body.error === "checks_failed" && first.body.run.status === "failed", JSON.stringify(first.body));
+    const failed = first.body.run.verification.checks.at(-1);
+    // O coordenador vê tudo.
+    assert(failed.hidden === true && /SEGREDO-DO-TESTE-OCULTO/.test(failed.detail), JSON.stringify(failed));
+    const wt = first.body.run.worktree;
+    assert(!fs.existsSync(path.join(wt, "tests", "borda.oculto.sh")), "o oculto ficou na worktree");
+    assert(!fs.existsSync(path.join(path.dirname(path.dirname(first.body.run.log_stdout)), "boxes", name)) || !fs.readdirSync(path.join(path.dirname(path.dirname(first.body.run.log_stdout)), "boxes", name)).length, "sobrou cópia");
+    // A nota da recusa também passa pelo filtro.
+    assert(decide([...opts, "--accepted", "no", "--notes", "Falta a borda: veja tests/borda.oculto.sh, que faz grep -q borda soma.txt"]).status === 0);
+    const second = run(["run", ...opts], { ...env, FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n" }) });
+    assert(second.status === 0 && second.body.run.status === "verified", JSON.stringify(second.body));
+    const [a, b] = readCalls(calls);
+    for (const call of [a, b]) {
+      assert(!LEAKS.test(JSON.stringify(call.args) + call.input), call.input);
+      assert(call.seen.includes("tests/visivel.sh") && !call.seen.some((file) => LEAKS.test(file)), call.seen.join());
+    }
+    assert(b.input.includes("um teste do coordenador") && b.input.includes("O coordenador recusou a entrega: Falta a borda"), b.input);
+    assert(name === "oculto-citado" ? a.input.includes("- critério 2:") && b.input.includes("- critério 2:") : a.input.includes("for t in tests"), a.input);
+    // Nem no banco de objetos do git, que as worktrees compartilham.
+    const blob = first.body.run.tests.hidden[0].blob;
+    assert(spawnSync("git", ["cat-file", "-e", blob], { cwd: repo }).status !== 0, "o oculto entrou no banco de objetos");
+    const planned = cli(["review", ...opts, "--executor", "claude"], { CLAUDECODE: "1" });
+    assert(!LEAKS.test(fs.readFileSync(planned.body.handoff.prompt_file, "utf8")), "o revisor recebeu o nome do oculto");
+  }
+});
+
+test("com testes ocultos, a falha que também acontece sem eles chega ao executor com a saída limpa", () => {
+  const { repo, tests } = testedRepo("visivel-falha");
+  const calls = path.join(scratch, "visivel-falha.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "soma.txt": "nada\n" }) };
+  const first = run(["run", "--repo", repo, "--approved", approve(repo, { id: "vfl", allowed_paths: ["soma.txt"], acceptance: [RUN_ALL], tests }, env)], env);
+  assert(/SEGREDO/.test(first.body.run.verification.checks[0].detail) && !first.body.run.verification.checks[0].hidden, JSON.stringify(first.body));
+  run(["run", "--repo", repo, "--run", "vfl"], env);
+  const { input } = readCalls(calls)[1];
+  assert(input.includes("visivel-falhou") && !LEAKS.test(input), input);
+});
+
+test("deliver roda os critérios com os ocultos, que nunca entram no patch, e a falha dele volta ao executor", () => {
+  const { repo, tests } = testedRepo("oculto-entrega");
+  const calls = path.join(scratch, "oculto-entrega.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n" }) };
+  const opts = ["--repo", repo, "--run", "oen"];
+  // Quando a pasta de testes tem o oculto e o HEAD tem quebra.txt, o critério falha: só o deliver vê isso.
+  const acceptance = [RUN_ALL, ["sh", "-c", "[ ! -f quebra.txt ] || [ ! -f \"$(ls tests/bord* 2>/dev/null)\" ] || { echo so-com-o-oculto >&2; exit 6; }"]];
+  const done = run(["run", "--repo", repo, "--approved", approve(repo, { id: "oen", allowed_paths: ["soma.txt"], acceptance, tests }, env)], env);
+  assert(done.status === 0, JSON.stringify(done.body));
+  fs.writeFileSync(path.join(repo, "quebra.txt"), "x\n");
+  git(repo, ["add", "quebra.txt"]);
+  git(repo, ["commit", "-m", "quebra"]);
+  const accept = () => {
+    const asked = decide([...opts, "--accepted", "yes"]);
+    return asked.body.ack_hash ? decide([...opts, "--accepted", "yes", "--ack", asked.body.ack_hash]) : asked;
+  };
+  assert(accept().status === 0);
+  const broken = cli(["deliver", ...opts, "--yes"]);
+  assert(broken.body.error === "deliver_acceptance_failed" && broken.body.failed[0].hidden && /so-com-o-oculto/.test(broken.body.failed[0].detail), JSON.stringify(broken.body));
+  strict.equal(git(repo, ["status", "--porcelain"]), "");
+  assert(run(["run", ...opts], env).status === 0);
+  const { input } = readCalls(calls)[1];
+  assert(/falhou na entrega/.test(input) && /um teste do coordenador/.test(input) && !LEAKS.test(input) && !/: so-com-o-oculto/.test(input), input);
+  fs.rmSync(path.join(repo, "quebra.txt"));
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-m", "conserta"]);
+  assert(accept().status === 0);
+  const delivered = cli(["deliver", ...opts, "--yes"]);
+  assert(delivered.status === 0, JSON.stringify(delivered.body));
+  strict.equal(git(repo, ["status", "--porcelain", "--untracked-files=all"]), "?? soma.txt");
+  assert(!fs.readdirSync(path.join(repo, "tests")).includes("borda.oculto.sh"), "o oculto foi entregue");
+});
+
+test("deliver_conflict entra no feedback da próxima tentativa", () => {
+  const repo = makeRepo("conflito-feedback");
+  const calls = path.join(scratch, "conflito-feedback.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "README.md": "do executor\n" }) };
+  const opts = ["--repo", repo, "--run", "cfb"];
+  assert(run(["run", "--repo", repo, "--approved", approve(repo, { id: "cfb", allowed_paths: ["README.md"], acceptance: [["grep", "-q", "executor", "README.md"]] }, env)], env).status === 0);
+  assert(decide([...opts, "--accepted", "yes"]).status === 0);
+  fs.writeFileSync(path.join(repo, "README.md"), "outra coisa\n");
+  git(repo, ["commit", "-am", "outra"]);
+  assert(cli(["deliver", ...opts, "--yes"]).body.error === "deliver_conflict");
+  run(["run", ...opts], env);
+  assert(/não aplica limpo sobre o HEAD atual[^]*README\.md/.test(readCalls(calls)[1].input), readCalls(calls)[1].input);
+});
+
+test("diff que toca teste visível ou arquivo citado num critério reprova, e o executor recebe a lista", () => {
+  const { repo, tests } = testedRepo("mexido");
+  const calls = path.join(scratch, "mexido.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls };
+  const files = (value) => ({ ...env, FAKE_FILES: JSON.stringify(value) });
+  const plan = approve(repo, { id: "mex", allowed_paths: ["soma.txt"], acceptance: [["sh", "tests/visivel.sh"]], tests: { visible: tests.visible } }, env);
+  const first = run(["run", "--repo", repo, "--approved", plan], files({ "soma.txt": "errado\n", "tests/visivel.sh": "exit 0\n" }));
+  assert(first.body.error === "tests_tampered" && first.body.run.status === "failed", JSON.stringify(first.body));
+  strict.deepEqual(first.body.files, ["tests/visivel.sh"]);
+  const second = run(["run", "--repo", repo, "--run", "mex"], files({ "soma.txt": "ok\n", "tests/visivel.sh": fs.readFileSync(path.join(repo, "tests", "visivel.sh"), "utf8") }));
+  assert(second.status === 0, JSON.stringify(second.body));
+  const [a, b] = readCalls(calls);
+  assert(a.input.includes('só para ler e rodar') && /Desfaça a mudança em: tests\/visivel\.sh/.test(b.input), b.input);
+  // Sem tests: o arquivo do critério está numa pasta do escopo, mas não pelo caminho exato.
+  const cited = { acceptance: [["sh", "./tests/visivel.sh"]] };
+  const both = files({ "soma.txt": "errado\n", "tests/visivel.sh": "exit 0\n", "tests/novo.sh": "exit 0\n" });
+  const planned = cli(["plan", "--repo", repo, "--task", task(repo, { id: "mex-pasta", allowed_paths: ["soma.txt", "tests/"], ...cited })], env);
+  strict.deepEqual(planned.body.warnings.find((item) => item.code === "acceptance_file_not_listed")?.paths, ["tests/visivel.sh"]);
+  const folder = run(["run", "--repo", repo, "--approved", planned.body.plan_id], both);
+  assert(folder.body.error === "acceptance_tampered", JSON.stringify(folder.body));
+  strict.deepEqual(folder.body.files, ["tests/visivel.sh"]);
+  const exact = run(["run", "--repo", repo, "--approved", approve(repo, { id: "mex-exato", allowed_paths: ["soma.txt", "tests/", "tests/visivel.sh"], ...cited }, env)], both);
+  assert(exact.status === 0, JSON.stringify(exact.body));
+});
+
+test("cópia do teste oculto no diff reprova com hidden_test_leaked, e link no caminho do target não é seguido", () => {
+  const { repo, source, tests } = testedRepo("vazou");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake() };
+  const leaked = run(["run", "--repo", repo, "--approved", approve(repo, { id: "vaz", allowed_paths: ["soma.txt", "copia.sh"], acceptance: [RUN_ALL], tests }, env)],
+    { ...env, FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n", "copia.sh": fs.readFileSync(source, "utf8") }) });
+  assert(leaked.body.error === "hidden_test_leaked" && leaked.body.files.join() === "copia.sh", JSON.stringify(leaked.body));
+  const outside = path.join(scratch, "vazou-fora");
+  fs.mkdirSync(outside, { recursive: true });
+  const linked = run(["run", "--repo", repo, "--approved", approve(repo, { id: "vaz-link", allowed_paths: ["soma.txt", "tests/novos/"], acceptance: [["sh", "tests/novos/b.oculto.sh"]],
+    tests: { hidden: [{ source, target: "tests/novos/b.oculto.sh" }] } }, env)], { ...env, FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n" }) });
+  assert(linked.status === 0, JSON.stringify(linked.body));
+  const wt = linked.body.run.worktree;
+  fs.symlinkSync(outside, path.join(wt, "tests", "novos"));
+  cli(["verify", "--repo", repo, "--run", "vaz-link"]);
+  strict.deepEqual(fs.readdirSync(outside), []);
+});
+
+test("critério que já passa na base gera acceptance_passes_on_base, com e sem tests; o que falha não", () => {
+  const { repo, tests } = testedRepo("linha-de-base");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n" }) };
+  const warned = (extra) => {
+    const done = run(["run", "--repo", repo, "--approved", approve(repo, { allowed_paths: ["soma.txt"], ...extra }, env)], env);
+    assert(done.status === 0 && done.body.run.baseline.checks.length === extra.acceptance.length, JSON.stringify(done.body));
+    return (done.body.warnings || []).filter((item) => item.code === "acceptance_passes_on_base").flatMap((item) => item.criteria);
+  };
+  strict.deepEqual(warned({ id: "ldb-a", acceptance: [["sh", "tests/visivel.sh"], ["test", "-f", "README.md"]] }), [["test", "-f", "README.md"]]);
+  strict.deepEqual(warned({ id: "ldb-b", acceptance: [["sh", "tests/visivel.sh"], RUN_HIDDEN], tests }), []);
+  const easy = path.join(scratch, "facil.sh");
+  fs.writeFileSync(easy, "true\n");
+  strict.deepEqual(warned({ id: "ldb-c", acceptance: [["sh", "tests/facil.sh"]], tests: { hidden: [{ source: easy, target: "tests/facil.sh" }] } }), [["sh", "tests/facil.sh"]]);
+});
+
+test("plan recusa testes que o executor poderia ver ou alterar", () => {
+  const { repo, source, tests } = testedRepo("recusas");
+  const plan = (extra) => cli(["plan", "--repo", repo, "--task", task(repo, { id: "rec", allowed_paths: ["soma.txt"], ...extra })]);
+  const hidden = (value) => ({ tests: { hidden: [{ source, target: "tests/borda.oculto.sh", ...value }] } });
+  fs.writeFileSync(path.join(repo, "solto.sh"), "exit 0 # solto\n");
+  const cases = [
+    [{ allowed_paths: ["tests/"], tests: { visible: tests.visible } }, /cruza allowed_paths/],
+    [{ tests: { visible: ["tests/nao-existe.sh"] } }, /não existe na base/],
+    [hidden({ target: "../fora.sh" }), /tests\.hidden exige/],
+    [hidden({ source: path.join(repo, "tests", "visivel.sh") }), /já está na base/],
+    [{ ...hidden({}), brief: "Faça passar o borda.oculto.sh" }, /cita um teste oculto/],
+    [{ ...hidden({}), allowed_paths: ["soma.txt", "tests/borda.oculto.sh"] }, /caminho exato/],
+    [{ ...hidden({ source: path.join(repo, "solto.sh") }), context_files: ["solto.sh"] }, /também vai ao executor/],
+    [{ tests: { ocultos: [] } }, /visible e hidden/],
+  ];
+  for (const [extra, why] of cases) {
+    const refused = plan(extra);
+    assert(refused.status === 2 && why.test(refused.body.error), `${why}: ${JSON.stringify(refused.body)}`);
+  }
+  const inside = plan(hidden({ source: path.join(repo, "solto.sh") }));
+  assert(inside.status === 0 && inside.body.warnings.some((item) => item.code === "hidden_test_in_checkout"), JSON.stringify(inside.body));
+  assert(/^[a-f0-9]{64}$/.test(inside.body.plan.tests.hidden[0].sha256));
+});
+
+test("o Claude executor não lê o estado do repositório, onde ficam os testes ocultos", () => {
+  const { repo, tests } = testedRepo("claude-nega");
+  const out = path.join(scratch, "claude-nega-args.json");
+  const env = { ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake(), FAKE_ARGS_OUT: out };
+  const done = run(["run", "--repo", repo, "--approved", approve(repo, { id: "cng", executor: "claude", allowed_paths: ["from-claude.txt"], acceptance: [["test", "-f", "from-claude.txt"]], tests }, env)], env);
+  assert(done.status === 0, JSON.stringify(done.body));
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
+  const state = path.dirname(path.dirname(fs.realpathSync(done.body.run.log_stdout)));
+  strict.deepEqual(settings.sandbox.filesystem.denyRead, [state]);
+  strict.deepEqual(settings.permissions.deny, [`Read(/${state}/**)`]);
+  assert(!LEAKS.test(JSON.stringify(args)), "os argumentos citam o oculto");
+});
+
+test("verify --with-tests-from usa como ocultos os testes escritos por outra execução", () => {
+  const { repo } = testedRepo("paralelo");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake() };
+  const acceptance = [["sh", "tests/visivel.sh"], ["sh", "-c", "for t in tests/novos/*.sh; do [ ! -f $t ] || sh $t || exit 1; done"]];
+  const impl = run(["run", "--repo", repo, "--approved", approve(repo, { id: "par-impl", allowed_paths: ["soma.txt"], acceptance }, env)], { ...env, FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }) });
+  assert(impl.status === 0, JSON.stringify(impl.body));
+  const written = run(["run", "--repo", repo, "--approved", approve(repo, { id: "par-testes", allowed_paths: ["tests/novos/"], acceptance: [["sh", "-n", "tests/novos/limite.sh"]] }, env)],
+    { ...env, FAKE_FILES: JSON.stringify({ "tests/novos/limite.sh": "grep -q borda soma.txt\n" }) });
+  // O próprio critério cita o arquivo criado: nesta execução ele precisa estar em allowed_paths.
+  assert(written.body.error === "acceptance_tampered", JSON.stringify(written.body));
+  const opts = ["--repo", repo, "--run", "par-impl", "--with-tests-from", "par-testes"];
+  assert(cli(["verify", ...opts]).body.error === "tests_run_not_verified");
+  const amend = ["amend", "--repo", repo, "--run", "par-testes", "--allow-path", "tests/novos/limite.sh"];
+  assert(cli([...amend, "--approved", cli(amend).body.approval]).status === 0);
+  assert(cli(["verify", "--repo", repo, "--run", "par-testes"]).status === 0);
+  const checked = cli(["verify", ...opts]);
+  assert(checked.body.error === "checks_failed" && checked.body.run.verification.checks.at(-1).hidden, JSON.stringify(checked.body));
+  assert(!fs.existsSync(path.join(checked.body.run.worktree, "tests", "novos")), "os testes foram para a worktree");
+  strict.equal(checked.body.run.tests.hidden[0].from, "par-testes");
+  // O escopo aparece no prompt: ampliá-lo com o caminho do oculto o denunciaria.
+  assert(/teste oculto/.test(cli(["amend", "--repo", repo, "--run", "par-impl", "--allow-path", "tests/novos/limite.sh"]).body.error));
+  // Ficam no run: a verificação seguinte continua com eles.
+  fs.writeFileSync(path.join(checked.body.run.worktree, "soma.txt"), "ok borda\n");
+  const again = cli(["verify", "--repo", repo, "--run", "par-impl"]);
+  assert(again.status === 0 && again.body.run.files_changed.join() === "A\tsoma.txt", JSON.stringify(again.body));
+});
+
+test("best-of-n: um candidato passa no oculto e o outro não; o ranking diz por quê e aceitar um recusa o outro", async () => {
+  const { repo, tests } = testedRepo("melhor");
+  const gate = gateFile("melhor");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), ORCHESTRATOR_CURSOR_BIN: writeScriptFake(), FAKE_GATE: gate,
+    FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }), FAKE_FILES_CURSOR: JSON.stringify({ "soma.txt": "ok borda\n" }) };
+  const contract = { id: "mlh", executor: undefined, candidates: ["codex:gpt-6.2-sol", "cursor:composer-2.5"], allowed_paths: ["soma.txt"], acceptance: [RUN_ALL], tests };
+  const planned = cli(["plan", "--repo", repo, "--task", task(repo, contract)], env);
+  assert(planned.status === 0 && planned.body.choice.candidates.map((item) => item.run).join() === "mlh-a,mlh-b" && planned.body.warnings.some((item) => item.code === "candidates_cost"), JSON.stringify(planned.body));
+  const started = cli(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(started.status === 0 && started.body.group === "mlh" && started.body.runs.length === 2 && started.body.runs.every((item) => item.status === "running"), JSON.stringify(started.body));
+  assert(cli(["run", "--repo", repo, "--approved", planned.body.plan_id], env).body.error === "already_running");
+  const group = ["--repo", repo, "--group", "mlh"];
+  // As duas execuções da mesma task_key ficam ativas ao mesmo tempo.
+  await until(() => cli(["status", ...group]).body.runs.every((item) => item.phase === "execute"), "os dois candidatos em execução");
+  const live = cli(["status", ...group]).body;
+  assert(live.done === false && !live.ranking, JSON.stringify(live));
+  const expired = cli(["wait", ...group, "--timeout-sec", "0.2"]);
+  assert(expired.status === 9 && expired.body.error === "wait_timeout" && expired.body.group === "mlh", JSON.stringify(expired.body));
+  fs.writeFileSync(gate, "");
+  const done = cli(["wait", ...group]);
+  assert(done.status === 0 && done.body.done, JSON.stringify(done.body));
+  strict.deepEqual(done.body.ranking.map((item) => [item.position, item.run, item.eligible]), [[1, "mlh-b", true], [2, "mlh-a", false]]);
+  assert(/teste oculto/.test(done.body.ranking[1].reason) && /finish --run mlh-b/.test(done.body.next_action), JSON.stringify(done.body));
+  const [a, b] = ["mlh-a", "mlh-b"].map((id) => cli(["status", "--repo", repo, "--run", id]).body.run);
+  assert(a.task_key === "mlh" && b.task_key === "mlh" && a.group === "mlh" && a.worktree !== b.worktree && a.base_sha === b.base_sha);
+  const accepted = decide(["--repo", repo, "--run", "mlh-b", "--accepted", "yes"]);
+  assert(accepted.status === 0 && accepted.body.refused.join() === "mlh-a", JSON.stringify(accepted.body));
+  const refused = cli(["status", "--repo", repo, "--run", "mlh-a"]).body.run;
+  assert(refused.verdict.accepted === false && /mlh-b foi aceita/.test(refused.verdict.notes), JSON.stringify(refused.verdict));
+  assert(cli(["deliver", "--repo", repo, "--run", "mlh-b", "--yes"]).status === 0);
+  strict.equal(fs.readFileSync(path.join(repo, "soma.txt"), "utf8"), "ok borda\n");
+  strict.deepEqual(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned.map((item) => [item.id, item.state]).sort(), [["mlh-a", "refused"], ["mlh-b", "delivered"]]);
+});
+
+test("best-of-n: com dois aprovados, o menor diff vem antes e o desempate é a revisão; sem nenhum, no_eligible_candidate", async () => {
+  const { repo } = testedRepo("empate");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), ORCHESTRATOR_CURSOR_BIN: writeScriptFake(),
+    FAKE_FILES: JSON.stringify({ "soma.txt": "ok\num\ndois\n" }), FAKE_FILES_CURSOR: JSON.stringify({ "soma.txt": "ok\n" }) };
+  const contract = (id) => ({ id, executor: undefined, candidates: ["codex:gpt-6.2-sol", "cursor:composer-2.5"], allowed_paths: ["soma.txt"], acceptance: [["sh", "tests/visivel.sh"]] });
+  const done = run(["run", "--repo", repo, "--approved", approve(repo, contract("emp"), env)], env);
+  strict.deepEqual(done.body.ranking.map((item) => [item.run, item.lines]), [["emp-b", 1], ["emp-a", 3]]);
+  assert(/review --run emp-b e review --run emp-a/.test(done.body.next_action), done.body.next_action);
+  const gate = gateFile("empate");
+  const none = { ...env, FAKE_FILES: JSON.stringify({ "soma.txt": "x\n" }), FAKE_FILES_CURSOR: "" , FAKE_GATE: gate };
+  cli(["run", "--repo", repo, "--approved", approve(repo, contract("nen"), none)], none);
+  await until(() => cli(["status", "--repo", repo, "--group", "nen"]).body.runs.every((item) => item.phase === "execute"), "execução");
+  cli(["cancel", "--repo", repo, "--run", "nen-a"]);
+  fs.writeFileSync(gate, "");
+  const failed = cli(["wait", "--repo", repo, "--group", "nen"]);
+  assert(failed.status === 8 && failed.body.error === "no_eligible_candidate" && /cancelled/.test(failed.body.ranking[0].reason), JSON.stringify(failed.body));
+});
+
+test("best-of-n: não aceita com outro candidato rodando, e o plan recusa candidates inválido ou sem saldo", async () => {
+  const { repo } = testedRepo("grupo-regras");
+  const gate = gateFile("grupo-regras");
+  const slow = path.join(scratch, "fake-cursor-lento.mjs");
+  fs.writeFileSync(slow, fs.readFileSync(writeScriptFake(), "utf8").replaceAll("FAKE_GATE", "FAKE_GATE_CURSOR"), { mode: 0o755 });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), ORCHESTRATOR_CURSOR_BIN: slow, FAKE_GATE_CURSOR: gate, FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }) };
+  const base = { id: "grr", executor: undefined, candidates: ["codex", "cursor"], allowed_paths: ["soma.txt"], acceptance: [["sh", "tests/visivel.sh"]] };
+  const refused = (extra) => cli(["plan", "--repo", repo, "--task", task(repo, { ...base, ...extra })], env);
+  assert(/2 ou 3/.test(refused({ candidates: ["codex"] }).body.error) && /2 ou 3/.test(refused({ candidates: ["codex", "codex"] }).body.error));
+  assert(/substitui/.test(refused({ executor: "codex" }).body.error));
+  assert(refused({ max_attempts: 1 }).body.error === "cap_reached");
+  cli(["run", "--repo", repo, "--approved", approve(repo, base, env)], env);
+  assert(cli(["wait", "--repo", repo, "--run", "grr-a"]).status === 0);
+  const early = decide(["--repo", repo, "--run", "grr-a", "--accepted", "yes"]);
+  assert(early.body.error === "group_still_running" && /grr-b/.test(early.body.next_action), JSON.stringify(early.body));
+  fs.writeFileSync(gate, "");
+  assert(cli(["wait", "--repo", repo, "--group", "grr"]).status === 0);
+  assert(decide(["--repo", repo, "--run", "grr-a", "--accepted", "yes"]).status === 0);
 });
 
 test("nenhum supervisor fica vivo depois dos testes", () => {

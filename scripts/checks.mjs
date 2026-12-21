@@ -4,11 +4,49 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
-const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup".split(" "));
+const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
 const REMOVED = { role: "papel saiu: o executor e o modelo vêm do contrato ou da config", profile: "perfil saiu: informe executor e model",
   isolation: "toda execução roda em worktree", confirm_inplace: "inplace saiu", base_sha: "o plano parte sempre do HEAD", repo: "use --repo na linha de comando", brief_path: "ponha o pedido em brief",
   guard_ignore: "a guarda tem uma regra só: mudança fora de allowed_paths não bloqueia e o aceite pede --ack",
   guard_tolerate: "a guarda tem uma regra só: mudança fora de allowed_paths não bloqueia e o aceite pede --ack" };
+
+// O caminho está dentro de allowed_paths (pasta com / no fim, ou o próprio arquivo), sem
+// distinguir caixa nem forma Unicode: num disco sem distinção de caixa, SRC/x é src/x.
+export function inScope(file, allowed = []) {
+  const norm = (value) => value.normalize("NFC").toLowerCase();
+  const f = norm(file);
+  return allowed.some((item) => {
+    const a = norm(item);
+    return a.endsWith("/") ? f.startsWith(a) || f === a.slice(0, -1) : f === a || f.startsWith(a + "/");
+  });
+}
+
+export function overlapsScope(a, b) {
+  return inScope(a, [b]) || inScope(b, [a]);
+}
+
+const relative = p => text(p) && !p.startsWith("/") && !/[\\*?]/.test(p) &&
+  !p.replace(/\/$/, "").split("/").some(part => ["", ".", "..", ".git"].includes(part));
+
+function checkTests(tests, allowed) {
+  if (!tests || typeof tests !== "object" || Array.isArray(tests) || Object.keys(tests).some(key => !["visible", "hidden"].includes(key))) {
+    throw new Error("tests aceita visible e hidden.");
+  }
+  const { visible = [], hidden = [] } = tests;
+  if (!Array.isArray(visible) || !visible.every(relative)) throw new Error("tests.visible exige caminhos relativos do repositório.");
+  if (!Array.isArray(hidden) || hidden.some(item => !item || Object.keys(item).sort().join() !== "source,target" || !text(item.source) || !relative(item.target) || item.target.endsWith("/"))) {
+    throw new Error('tests.hidden exige uma lista de {"source": "<arquivo>", "target": "<caminho relativo no repositório>"}.');
+  }
+  if (!visible.length && !hidden.length) throw new Error("tests está vazio.");
+  const open = visible.find(p => allowed.some(item => overlapsScope(p, item)));
+  if (open) throw new Error(`tests.visible: ${open} cruza allowed_paths. O executor não pode alterar os testes do coordenador.`);
+  const targets = hidden.map(item => item.target);
+  for (const target of targets) {
+    if (targets.filter(other => overlapsScope(target, other)).length > 1) throw new Error(`tests.hidden: target repetido ou dentro de outro: ${target}.`);
+    if (visible.some(p => overlapsScope(target, p))) throw new Error(`tests.hidden: ${target} cruza tests.visible.`);
+    if (allowed.some(p => !p.endsWith("/") && overlapsScope(target, p))) throw new Error(`tests.hidden: ${target} está em allowed_paths pelo caminho exato, e o executor leria esse caminho.`);
+  }
+}
 
 export function checkTask(task) {
   for (const key of Object.keys(task)) {
@@ -24,13 +62,19 @@ export function checkTask(task) {
     throw new Error("max_attempts deve ser um inteiro entre 1 e 20.");
   }
   const paths = task.allowed_paths;
-  if (!Array.isArray(paths) || !paths.length || paths.some(p => !text(p) || p.startsWith("/") ||
-      /[\\*?]/.test(p) || p.replace(/\/$/, "").split("/").some(part => ["", ".", "..", ".git"].includes(part)))) {
+  if (!Array.isArray(paths) || !paths.length || !paths.every(relative)) {
     throw new Error("allowed_paths exige arquivos ou pastas relativas, com / no fim das pastas.");
   }
   if (!Array.isArray(task.acceptance) || !task.acceptance.length ||
       task.acceptance.some(argv => !Array.isArray(argv) || !argv.length || !argv.every(text))) {
     throw new Error('acceptance exige comandos em listas de argumentos, por exemplo [["npm","test"]].');
+  }
+  if (task.tests !== undefined) checkTests(task.tests, paths);
+  if (task.candidates !== undefined) {
+    if (task.executor !== undefined || task.model !== undefined) throw new Error("candidates substitui executor e model: informe só candidates.");
+    if (!Array.isArray(task.candidates) || ![2, 3].includes(task.candidates.length) || !task.candidates.every(text) || new Set(task.candidates.map(item => item.trim())).size !== task.candidates.length) {
+      throw new Error('candidates exige 2 ou 3 executor:modelo distintos, como ["codex:<m>", "cursor:<m>"].');
+    }
   }
 }
 
@@ -65,7 +109,11 @@ export function checkTimeoutSec(env = process.env) {
   return Number.isFinite(value) && value > 0 ? value : 300;
 }
 
-export function runChecks(run) {
+// O critério não chegou a rodar por falha da sandbox.
+export const sandboxFailed = check => !check.timed_out && (check.exit_code === null || /sandbox-exec:|sandbox_apply:|^bwrap:/m.test(check.detail || ""));
+
+// Para no primeiro critério que falha; com `all`, roda todos.
+export function runChecks(run, { all = false } = {}) {
   const cwd = fs.realpathSync(run.worktree);
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "regente-check-")));
   const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, CI: "true", LANG: process.env.LANG };
@@ -80,7 +128,7 @@ export function runChecks(run) {
       const timedOut = result.error?.code === "ETIMEDOUT";
       const detail = timedOut ? `Passou do prazo de ${timeout / 1000} s e foi encerrado.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);
       checks.push({ argv, exit_code: result.status, duration_ms: Date.now() - start, ...(timedOut && { timed_out: true }), ...(result.status !== 0 && { detail }) });
-      if (result.status !== 0) break;
+      if (result.status !== 0 && !all) break;
     }
     return checks;
   } finally {

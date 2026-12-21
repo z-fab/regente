@@ -110,7 +110,7 @@ export function loadConfig(repo, env = process.env) {
     const repoOk = fromRepo !== undefined && [].concat(fromRepo).every((item) => {
       const spec = parseSpec(item);
       const reason = forbidden(config, spec.executor, spec.model);
-      if (reason) warnings.push(`defaults.${key} do repositório ignorado: ${reason}`);
+      if (reason) warnings.push({ code: "default_ignored", message: `defaults.${key} do repositório ignorado: ${reason}` });
       return !reason;
     });
     if (repoOk) {
@@ -120,7 +120,7 @@ export function loadConfig(repo, env = process.env) {
       const ok = [].concat(global.defaults[key]).every((item) => {
         const spec = parseSpec(item);
         const reason = forbidden(config, spec.executor, spec.model);
-        if (reason) warnings.push(`defaults.${key} global ignorado: ${reason}`);
+        if (reason) warnings.push({ code: "default_ignored", message: `defaults.${key} global ignorado: ${reason}` });
         return !reason;
       });
       if (ok) {

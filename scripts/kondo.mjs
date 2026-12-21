@@ -28,7 +28,7 @@ export async function suggestKondo(task, result, runsFor, finishing = false) {
       // Um parecer cobre só esta execução. Não confundir uma worktree sem
       // commit com uma entrega que já está no checkout principal.
       if (runsFor(repo).some(r => r.id !== task.id && r.role !== "explore" &&
-          r.status !== "cleaned" && (r.task_key === card || r.id === card))) {
+          r.status !== "cleaned" && !(task.group && r.group === task.group) && (r.task_key === card || r.id === card))) {
         hint.message = "Há outras execuções do cartão. Confira a entrega conjunta e suas evidências.";
         return;
       }
