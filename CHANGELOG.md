@@ -1,6 +1,7 @@
 # Changelog
 
 ## Não lançado
+- Kondo opcional: o Regente não importa mais o plugin vizinho; com `.kondo/` presente, só sugere o comando do cartão (`references/kondo.md`).
 
 ### Correções de aceite e isolamento
 - `cleanup --run <id> --delete-branch` só apaga branch integrada no HEAD (ou sem commits próprios). Com commits fora dele, recusa com `branch_unmerged` sem remover nada; `--discard` confirma o descarte.

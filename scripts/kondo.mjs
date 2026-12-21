@@ -32,19 +32,7 @@ export async function suggestKondo(task, result, runsFor, finishing = false) {
         hint.message = "Há outras execuções do cartão. Confira a entrega conjunta e suas evidências.";
         return;
       }
-      if (!result.body.ok_to_merge && task.isolation !== "inplace") {
-        hint.message = "Alterações na worktree isolada. Confira onde a entrega ficará disponível antes de registrar a referência.";
-        return;
-      }
-      // Só o Kondo avalia os critérios do cartão. Instalações isoladas do
-      // Regente sem o plugin irmão mantêm apenas o lembrete de leitura.
-      const kondo = await import("../../kondo/scripts/core.mjs");
-      const item = kondo.readItem(repo, card);
-      const ref = result.body.ok_to_merge ? "commit:" + result.body.result_sha : "checkout";
-      if (item.status !== status || item.hold || item.blocked || item.openQuestions.length || !item.progress.total ||
-          kondo.evaluateTransition(repo, item, "review", { ref, note: "preview" }).problems.length) return;
-      hint.message = "Se esta é a entrega completa, registre a revisão com o que foi verificado. A aprovação final continua com o usuário.";
-      hint.suggested_command = 'kondo move ' + card + ' review --ref ' + ref + ' --note "<verificações da entrega>"';
+      hint.message = "Quando a entrega estiver completa e conferida, registre-a no cartão com o que foi verificado. A aprovação final continua com o usuário.";
       return;
     }
   } catch {

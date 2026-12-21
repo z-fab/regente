@@ -67,3 +67,18 @@ test("suggestKondo: run com cartão ready repete o lembrete de building", async 
   assert.equal(body.kondo?.status, "ready");
   assert.match(body.kondo.suggested_command, /move feat building/);
 });
+test("o Regente não importa nada fora da própria pasta (kondo é opcional)", () => {
+  const dir = path.dirname(new URL(import.meta.url).pathname);
+  for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".mjs") && !f.endsWith(".test.mjs"))) {
+    const src = fs.readFileSync(path.join(dir, file), "utf8");
+    assert.doesNotMatch(src, /import\(?\s*["']\.\.\//, file + " importa algo fora de scripts/");
+  }
+});
+
+test("suggestKondo: building sem o plugin kondo dá só o lembrete de leitura", async () => {
+  const repo = makeRepo("sem-plugin");
+  writeCard(repo, "card", "building");
+  const body = {};
+  await suggestKondo({ id: "card", repo }, { body }, () => [], true);
+  assert.equal(body.kondo?.suggested_command, "kondo brief card");
+});

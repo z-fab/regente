@@ -1980,29 +1980,23 @@ test("Kondo: plan e run lembram a abertura sem mover o cartão", () => {
   assert(fs.readFileSync(card, "utf8") === original);
 });
 
-test("Kondo: finish preserva os critérios e limita o lembrete ao cartão completo", async () => {
+test("Kondo: em building o lembrete é só de leitura, sem mexer no cartão", async () => {
   const repo = makeRepo("kondo-building");
   const dir = path.join(repo, ".kondo/cards/origem");
   fs.mkdirSync(dir, {recursive:true});
   fs.writeFileSync(path.join(dir, "origem.md"), "---\nid: origem\nstatus: building\n---\n");
-  fs.writeFileSync(path.join(dir, "design.md"), "---\ncard: origem\ndesign_seq: 1\n---\nUma ideia.\n");
-  fs.writeFileSync(path.join(dir, "plan.md"), "---\ncard: origem\nplan_seq: 1\n---\n## Goal\nCorrigir.\n\n## Approach\nTeste.\n\n## Tasks\n- [x] Ajustar\n\n## Tests\n- [x] Validar — evidence: test -f README.md → ok\n");
   git(repo, ["add", ".kondo"]);
   git(repo, ["commit", "-m", "building"]);
   const first = {id:"origem", repo, isolation:"worktree"};
   const second = {id:"parte2", task_key:"origem", status:"running"};
-  const sha = git(repo, ["rev-parse","HEAD"]);
   const hint = async (body, runs = [first]) => {
     await suggestKondo(first, {body}, () => runs, true);
-    return body.kondo.suggested_command;
+    return body.kondo;
   };
-  assert(await hint({error:"uncommitted"}) === "kondo brief origem");
-  const accepted = () => ({ok_to_merge:true, result_sha:sha});
-  assert((await hint(accepted())).startsWith("kondo move origem review --ref commit:" + sha));
-  assert(await hint(accepted(), [first,second]) === "kondo brief origem");
+  const alone = await hint({ok_to_merge:true});
+  assert(alone.suggested_command === "kondo brief origem" && /entrega/.test(alone.message));
+  assert(/outras execuções/.test((await hint({}, [first, second])).message));
   assert(git(repo,["status","--porcelain"]) === "");
-  fs.appendFileSync(path.join(dir, "plan.md"), "- [ ] Sem evidência\n");
-  assert(await hint(accepted()) === "kondo brief origem");
 });
 
 test("cleanup --list, --merged e stale_worktrees removem só o que já foi integrado ou sumiu", () => {
