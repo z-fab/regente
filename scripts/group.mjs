@@ -3,5 +3,5 @@
 export function rankCandidates(results) {
   const order = (a, b) => Number(b.eligible) - Number(a.eligible) || (a.eligible ? a.lines - b.lines || a.files - b.files : 0) || a.run.localeCompare(b.run);
   return [...results].sort(order).map((item, i) => ({ position: i + 1, ...item,
-    ...(item.eligible ? { reason: `passou nos critérios com ${item.lines} linha(s) em ${item.files} arquivo(s)` } : {}) }));
+    ...(item.eligible ? { message: `Passou nos critérios com ${item.lines} linha(s) em ${item.files} arquivo(s).` } : {}) }));
 }

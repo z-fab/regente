@@ -24,24 +24,24 @@ test("pasta da config: variável de teste, XDG e padrão", () => {
 
 test("never aceita executor ou executor:glob, e harnesses restringe", () => {
   const config = { harnesses: ["claude", "cursor"], never: ["cursor:claude-*", "antigravity"] };
-  assert.match(forbidden(config, "codex", "gpt-9"), /fora de harnesses/);
-  assert.match(forbidden(config, "cursor", "claude-opus-5"), /never/);
+  assert.equal(forbidden(config, "codex", "gpt-9").reason, "not_in_harnesses");
+  assert.equal(forbidden(config, "cursor", "claude-opus-5").rule, "cursor:claude-*");
   assert.equal(forbidden(config, "cursor", "grok-4.7"), null);
   // O padrão da CLI (sem modelo) não casa com um glob de modelo.
   assert.equal(forbidden(config, "cursor", null), null);
-  assert.match(forbidden({ never: ["antigravity"] }, "antigravity", null), /never/);
+  assert.equal(forbidden({ never: ["antigravity"] }, "antigravity", null).reason, "never");
   assert.deepEqual(parseSpec("codex:gpt-9"), { executor: "codex", model: "gpt-9" });
   assert.deepEqual(parseSpec("claude"), { executor: "claude", model: null });
-  assert.throws(() => parseSpec("openai:gpt"), /inválido/);
+  assert.throws(() => parseSpec("openai:gpt"), { code: "invalid_executor" });
 });
 
 test("sem arquivo, config vazia; arquivo inválido dá erro claro", t => {
   const { env, repo } = setup(t);
   assert.deepEqual(loadConfig(repo, env).config, {});
   fs.writeFileSync(path.join(repo, ".regente.json"), JSON.stringify({ harnesses: ["openai"] }));
-  assert.throws(() => loadConfig(repo, env), /harnesses aceita/);
+  assert.throws(() => loadConfig(repo, env), { code: "invalid_config", body: { file: path.join(repo, ".regente.json"), field: "harnesses" } });
   fs.writeFileSync(path.join(repo, ".regente.json"), JSON.stringify({ defaults: { build: "codex" } }));
-  assert.throws(() => loadConfig(repo, env), /defaults.build não existe/);
+  assert.throws(() => loadConfig(repo, env), { code: "invalid_config", body: { file: path.join(repo, ".regente.json"), field: "defaults.build" } });
 });
 
 test("o repositório só restringe: não libera o que o global proíbe", t => {
@@ -58,8 +58,8 @@ test("o repositório só restringe: não libera o que o global proíbe", t => {
   assert.equal(sources["defaults.implement"], "global");
   // review: o do repositório é proibido pelo never global e o global (claude) é proibido pelo never do repositório.
   assert.equal(config.defaults.review, undefined);
-  assert.ok(warnings.some((w) => /defaults.implement do repositório ignorado/.test(w.message)), warnings.join("\n"));
-  assert.match(forbidden(config, "cursor", "grok-4.7"), /fora de harnesses/);
+  assert.ok(warnings.some((w) => w.code === "default_ignored" && w.source === "repo" && w.activity === "implement"), warnings.join("\n"));
+  assert.equal(forbidden(config, "cursor", "grok-4.7").reason, "not_in_harnesses");
 });
 
 test("padrão do repositório permitido vale no lugar do global", t => {

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { inScope, overlapsScope, runChecks, sandboxFailed } from "./checks.mjs";
 import { MAX_BUFFER, gitEnv, gitFailure, runGit } from "./git.mjs";
+import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
 import { ensureDir, repoKey } from "./state.mjs";
 
@@ -83,7 +84,7 @@ export function storeTests(repo, base, task, { exposed = [], attached = false } 
   const files = [...tree.keys()];
   for (const item of visible) {
     const found = files.filter((file) => (item.endsWith("/") ? file.startsWith(item) : file === item));
-    if (!found.length) throw new Error(`tests.visible: ${item} não existe na base (${base.slice(0, 12)}). Commite o teste ou passe-o em tests.hidden.`);
+    if (!found.length) fail("invalid_contract", `tests.visible: ${item} não existe na base (${base.slice(0, 12)}). Commite o teste ou passe-o em tests.hidden.`, { field: "tests.visible" });
   }
   const blobs = new Set([...tree.values()].map((item) => item.blob));
   const realRepo = fs.realpathSync(repo);
@@ -91,24 +92,24 @@ export function storeTests(repo, base, task, { exposed = [], attached = false } 
   const warnings = [];
   const stored = hidden.map(({ source, target }) => {
     const given = path.resolve(repo, source);
-    if (!fs.existsSync(given) || !fs.statSync(given).isFile()) throw new Error(`tests.hidden: ${source} não é um arquivo.`);
+    if (!fs.existsSync(given) || !fs.statSync(given).isFile()) fail("invalid_contract", `tests.hidden: ${source} não é um arquivo.`, { field: "tests.hidden" });
     const real = fs.realpathSync(given);
-    if ([given, real].some((file) => isSecret(file))) throw new Error(`tests.hidden recusa arquivo sensível: ${source}`);
+    if ([given, real].some((file) => isSecret(file))) fail("sensitive_file", `tests.hidden recusa arquivo sensível: ${source}`, { field: "tests.hidden" });
     const data = fs.readFileSync(real);
-    if (!data.length || data.length > LIMIT) throw new Error(`tests.hidden: ${source} está vazio ou passa de ${LIMIT / 1024 / 1024} MB.`);
+    if (!data.length || data.length > LIMIT) fail("invalid_contract", `tests.hidden: ${source} está vazio ou passa de ${LIMIT / 1024 / 1024} MB.`, { field: "tests.hidden" });
     const rel = path.relative(realRepo, real);
     const inside = !rel.startsWith("..") && !path.isAbsolute(rel);
-    if (inside && inScope(rel, task.allowed_paths)) throw new Error(`tests.hidden: ${source} está dentro de allowed_paths.`);
+    if (inside && inScope(rel, task.allowed_paths)) fail("hidden_test_exposed", `tests.hidden: ${source} está dentro de allowed_paths.`, { field: "tests.hidden" });
     const blob = runGit(repo, ["hash-object", "--no-filters", "--", real]).trim();
-    if ((inside && tree.has(rel)) || blobs.has(blob)) throw new Error(`tests.hidden: ${source} já está na base, e o executor o veria na worktree.`);
+    if ((inside && tree.has(rel)) || blobs.has(blob)) fail("hidden_test_exposed", `tests.hidden: ${source} já está na base, e o executor o veria na worktree.`, { field: "tests.hidden" });
     if (exposed.some((item) => real === item || real.startsWith(item + path.sep) || (fs.statSync(item).isFile() && sha256(fs.readFileSync(item)) === sha256(data)))) {
-      throw new Error(`tests.hidden: ${source} também vai ao executor por context_files ou setup.`);
+      fail("hidden_test_exposed", `tests.hidden: ${source} também vai ao executor por context_files ou setup.`, { field: "tests.hidden" });
     }
     if (inside) warnings.push({ code: "hidden_test_in_checkout", source, message: `${source} está no checkout principal, que o executor pode ler. O Regente já guardou uma cópia: tire o arquivo de lá antes do run.` });
     for (let parent = path.posix.dirname(target); parent !== "."; parent = path.posix.dirname(parent)) {
-      if (tree.has(parent)) throw new Error(`tests.hidden: ${parent} é um link ou arquivo na base; use o caminho real em target.`);
+      if (tree.has(parent)) fail("invalid_contract", `tests.hidden: ${parent} é um link ou arquivo na base; use o caminho real em target.`, { field: "tests.hidden" });
     }
-    if (files.some((file) => file.startsWith(`${target}/`))) throw new Error(`tests.hidden: target ${target} é uma pasta na base.`);
+    if (files.some((file) => file.startsWith(`${target}/`))) fail("invalid_contract", `tests.hidden: target ${target} é uma pasta na base.`, { field: "tests.hidden" });
     const sha = sha256(data);
     const file = path.join(dir, sha);
     if (!fs.existsSync(file)) {
@@ -123,14 +124,14 @@ export function storeTests(repo, base, task, { exposed = [], attached = false } 
   if (!attached) {
     const shown = [task.brief, task.setup?.command || "", ...task.allowed_paths].join("\n");
     const named = stored.flatMap((item) => item.names).find((name) => distinctive(name) && mentions(shown, name));
-    if (named) throw new Error(`O brief, o allowed_paths ou o setup cita um teste oculto (${named}), e o executor leria. Tire a menção.`);
+    if (named) fail("hidden_test_exposed", `O brief, o allowed_paths ou o setup cita um teste oculto (${named}), e o executor leria. Tire a menção.`, { field: "brief" });
   }
   return { tests: { visible, hidden: stored }, warnings };
 }
 
 function readHidden(repo, item) {
   const data = fs.readFileSync(path.join(repoKey(repo).dir, "hidden", item.sha256));
-  if (sha256(data) !== item.sha256) throw new Error(`O teste oculto de ${item.target} mudou no estado. Gere um novo plano.`);
+  if (sha256(data) !== item.sha256) fail("hidden_test_changed", `O teste oculto de ${item.target} mudou no estado. Gere um novo plano.`);
   return data;
 }
 
@@ -173,19 +174,29 @@ export function feedbackChecks(run, checks) {
 
 const cites = (arg, file) => new RegExp(`(^|[^\\w./-])(\\./)?${escapeRe(file)}(?![\\w/-]|\\.\\w)`, "i").test(arg);
 
-// Diff que mexe no que o julga: teste visível, arquivo citado num critério (fora de allowed_paths
-// como caminho exato) ou uma cópia de teste oculto.
+const same = (a, b) => inScope(a, [b]) && inScope(b, [a]);
+
+// Arquivos que já estão na base, são citados num critério e não aparecem em allowed_paths pelo caminho
+// exato: o executor não pode alterá-los nem removê-los. O que ele cria numa pasta permitida não entra.
+// Sem `paths`, confere todos os da base que o escopo cobre.
+export function protectedCriteria(repo, base, { allowed_paths, acceptance = [] }, paths) {
+  const key = (file) => file.normalize("NFC").toLowerCase();
+  const inBase = () => [...baseTree(repo, base).keys()];
+  const cited = (paths ?? inBase().filter((file) => inScope(file, allowed_paths))).filter((file) =>
+    !allowed_paths.some((item) => !item.endsWith("/") && same(file, item)) && acceptance.some((argv) => argv.some((arg) => cites(arg, file))));
+  if (!paths || !cited.length) return cited;
+  const known = new Set(inBase().map(key));
+  return cited.filter((file) => known.has(key(file)));
+}
+
+// Diff que mexe no que o julga: teste visível, arquivo da base citado num critério ou uma cópia de
+// teste oculto.
 export function tamperError(run, diff) {
   const hidden = hiddenOf(run);
-  const same = (a, b) => inScope(a, [b]) && inScope(b, [a]);
-  const found = (error, files, detail) => (files.length ? { error, files, detail } : null);
-  return found("hidden_test_leaked", diff.paths.filter((file) => hidden.some((item) => diff.blobs[file]?.endsWith(` ${item.blob}`))),
-    "O diff tem uma cópia de um teste oculto: o executor o leu. Mostre ao usuário e descarte a execução.")
-    || found("tests_tampered", diff.paths.filter((file) => inScope(file, run.tests?.visible)),
-      "O diff mexe em testes do coordenador (tests.visible), que são só leitura.")
-    || found("acceptance_tampered", diff.paths.filter((file) => !run.allowed_paths.some((item) => !item.endsWith("/") && same(file, item)) &&
-      !hidden.some((item) => same(file, item.target)) && (run.acceptance || []).some((argv) => argv.some((arg) => cites(arg, file)))),
-      "O diff mexe em arquivos citados nos critérios sem que estejam em allowed_paths pelo caminho exato.");
+  const found = (error, files) => (files.length ? { error, message: MESSAGES[error], files } : null);
+  return found("hidden_test_leaked", diff.paths.filter((file) => hidden.some((item) => diff.blobs[file]?.endsWith(` ${item.blob}`))))
+    || found("tests_tampered", diff.paths.filter((file) => inScope(file, run.tests?.visible)))
+    || found("acceptance_tampered", protectedCriteria(run.repo, run.base_sha, run, diff.paths).filter((file) => !hidden.some((item) => same(file, item.target))));
 }
 
 export function boxesDir(repo, id) {
@@ -234,7 +245,7 @@ function makeBox(run, source, ref, withHidden) {
       for (const [file, { mode, blob }] of baseTree(run.repo, ref)) {
         if (!mode.startsWith("100") || !run.tests.visible.some((item) => (item.endsWith("/") ? file.startsWith(item) : file === item))) continue;
         const show = spawnSync("git", ["cat-file", "blob", blob], { cwd: run.repo, env: gitEnv(), maxBuffer: MAX_BUFFER });
-        if (show.status !== 0) throw new Error(gitFailure(["cat-file", "blob", blob], show));
+        if (show.status !== 0) fail("git_failed", gitFailure(["cat-file", "blob", blob], show));
         place(box, file, show.stdout, mode === "100755");
       }
     }
@@ -251,7 +262,7 @@ function makeBox(run, source, ref, withHidden) {
 function fingerprint(run, box, gitDir) {
   const args = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--git-dir", gitDir, "--work-tree", box, "ls-files", "-z", "-co", "--exclude-standard"];
   const result = spawnSync("git", args, { cwd: box, env: gitEnv(), encoding: "utf8", maxBuffer: MAX_BUFFER });
-  if (result.status !== 0) throw new Error(gitFailure(args, result));
+  if (result.status !== 0) fail("git_failed", gitFailure(args, result));
   const files = new Set([...result.stdout.split("\0").filter(Boolean), ...hiddenOf(run).map((item) => item.target)]);
   return new Map([...files].map((file) => [file, contentHash(box, file)]));
 }

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { errorResult, fail } from "./output.mjs";
 
 export async function observe(root, cmd, opts, stamp, action) {
   const id = opts.job ?? crypto.randomUUID();
@@ -12,7 +13,12 @@ export async function observe(root, cmd, opts, stamp, action) {
     fs.writeFileSync(file + ".tmp", JSON.stringify(job), {mode: 0o600});
     fs.renameSync(file + ".tmp", file);
   };
-  fs.writeFileSync(file, JSON.stringify(job), {flag: "wx", mode: 0o600});
+  try {
+    fs.writeFileSync(file, JSON.stringify(job), {flag: "wx", mode: 0o600});
+  } catch (error) {
+    if (error.code === "EEXIST") fail("job_exists", undefined, { job: id });
+    throw error;
+  }
   process.stderr.write(JSON.stringify({job_id: id}) + "\n");
   opts.progress = (index, fields) => {
     job.participants[index] = {...job.participants[index], ...fields, updated_at: Date.now()};
@@ -27,6 +33,7 @@ export async function observe(root, cmd, opts, stamp, action) {
     return result;
   } catch (error) {
     job.state = "failed";
+    job.error = errorResult(error).body.error;
     throw error;
   } finally {
     job.finished_at = Date.now();
@@ -35,12 +42,14 @@ export async function observe(root, cmd, opts, stamp, action) {
 }
 
 function jobFile(root, id) {
-  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) throw new Error("--job inválido.");
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) fail("invalid_arguments", "--job inválido.", { flag: "--job" });
   return path.join(root, "jobs", id + ".json");
 }
 
 export function activity(root, id, pidAlive) {
-  const job = JSON.parse(fs.readFileSync(jobFile(root, id), "utf8"));
+  const file = jobFile(root, id);
+  if (!fs.existsSync(file)) fail("job_not_found", undefined, { job: id });
+  const job = JSON.parse(fs.readFileSync(file, "utf8"));
   if (job.state === "running") {
     const live = pidAlive(job.pid, job.stamp);
     if (live !== true) {

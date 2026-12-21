@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { EXECUTORS, validModel } from "./models.mjs";
+import { fail } from "./output.mjs";
 
 // Preferências do usuário: harnesses permitidos, proibidos e padrões por atividade. O arquivo
 // global vale para todos os repositórios; o .regente.json na raiz do repositório só restringe.
@@ -19,10 +20,10 @@ export function globalFile(env = process.env) {
 
 // "executor" ou "executor:modelo" (o modelo é opcional: sem ele vale o padrão da CLI).
 export function parseSpec(text, what = "executor:modelo") {
-  if (typeof text !== "string" || !text.trim()) throw new Error(`${what} vazio.`);
+  if (typeof text !== "string" || !text.trim()) fail("invalid_executor", `${what} vazio.`, { value: text });
   const [executor, model, extra] = text.trim().split(":");
   if (extra !== undefined || !EXECUTORS.includes(executor) || (model !== undefined && !validModel(model))) {
-    throw new Error(`${what} inválido: "${text}". Use executor ou executor:modelo, com executor ${EXECUTORS.join(", ")}.`);
+    fail("invalid_executor", `${what} inválido: "${text}". Use executor ou executor:modelo, com executor ${EXECUTORS.join(", ")}.`, { value: text });
   }
   return { executor, model: model ?? null };
 }
@@ -34,23 +35,23 @@ function validRule(rule) {
 }
 
 export function validate(config, file) {
-  const fail = (detail) => { throw new Error(`Configuração inválida em ${file}: ${detail}`); };
-  if (!config || typeof config !== "object" || Array.isArray(config)) fail("esperado um objeto JSON.");
-  for (const key of Object.keys(config)) if (!["harnesses", "never", "defaults"].includes(key)) fail(`campo desconhecido ${key}.`);
+  const bad = (detail, field) => fail("invalid_config", `Configuração inválida em ${file}: ${detail}`, { file, field });
+  if (!config || typeof config !== "object" || Array.isArray(config)) bad("esperado um objeto JSON.");
+  for (const key of Object.keys(config)) if (!["harnesses", "never", "defaults"].includes(key)) bad(`campo desconhecido ${key}.`, key);
   if (config.harnesses !== undefined && (!Array.isArray(config.harnesses) || config.harnesses.some((h) => !EXECUTORS.includes(h)))) {
-    fail(`harnesses aceita ${EXECUTORS.join(", ")}.`);
+    bad(`harnesses aceita ${EXECUTORS.join(", ")}.`, "harnesses");
   }
   if (config.never !== undefined && (!Array.isArray(config.never) || !config.never.every(validRule))) {
-    fail('never aceita "executor" ou "executor:glob-de-modelo", como "cursor:claude-*".');
+    bad('never aceita "executor" ou "executor:glob-de-modelo", como "cursor:claude-*".', "never");
   }
   const defaults = config.defaults ?? {};
-  if (typeof defaults !== "object" || Array.isArray(defaults)) fail("defaults deve ser um objeto.");
+  if (typeof defaults !== "object" || Array.isArray(defaults)) bad("defaults deve ser um objeto.", "defaults");
   for (const [key, value] of Object.entries(defaults)) {
-    if (!ACTIVITIES.includes(key)) fail(`defaults.${key} não existe: use ${ACTIVITIES.join(", ")}.`);
+    if (!ACTIVITIES.includes(key)) bad(`defaults.${key} não existe: use ${ACTIVITIES.join(", ")}.`, `defaults.${key}`);
     const list = key === "ask" ? value : [value];
-    if (!Array.isArray(list) || !list.length || list.length > 3) fail(`defaults.${key} inválido.`);
+    if (!Array.isArray(list) || !list.length || list.length > 3) bad(`defaults.${key} inválido.`, `defaults.${key}`);
     for (const item of list) {
-      try { parseSpec(item, `defaults.${key}`); } catch (error) { fail(error.message); }
+      try { parseSpec(item, `defaults.${key}`); } catch (error) { bad(error.message, `defaults.${key}`); }
     }
   }
   return config;
@@ -65,22 +66,22 @@ function readConfig(file) {
     throw error;
   }
   let config;
-  try { config = JSON.parse(text); } catch (error) { throw new Error(`Configuração ilegível em ${file}: ${error.message}`); }
+  try { config = JSON.parse(text); } catch (error) { fail("invalid_config", `Configuração ilegível em ${file}: ${error.message}`, { file }); }
   return validate(config, file);
 }
 
 const globRe = (glob) => new RegExp("^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
 
-// Motivo da recusa, ou null. Um padrão de modelo não alcança o padrão da CLI (modelo ausente).
+// Regra que recusa ({ reason, message }), ou null. Um padrão de modelo não alcança o padrão da CLI (modelo ausente).
 export function forbidden(config, executor, model) {
   if (config.harnesses && !config.harnesses.includes(executor)) {
-    return `${executor} está fora de harnesses (${config.harnesses.join(", ")}).`;
+    return { reason: "not_in_harnesses", message: `${executor} está fora de harnesses (${config.harnesses.join(", ")}).` };
   }
   for (const rule of config.never || []) {
     const [ruleExecutor, glob] = rule.split(":");
     if (ruleExecutor !== executor) continue;
-    if (glob === undefined) return `${executor} está em never.`;
-    if (model && globRe(glob).test(model)) return `${executor}:${model} casa com a regra never "${rule}".`;
+    if (glob === undefined) return { reason: "never", rule, message: `${executor} está em never.` };
+    if (model && globRe(glob).test(model)) return { reason: "never", rule, message: `${executor}:${model} casa com a regra never "${rule}".` };
   }
   return null;
 }
@@ -109,9 +110,9 @@ export function loadConfig(repo, env = process.env) {
     const fromRepo = local?.defaults?.[key];
     const repoOk = fromRepo !== undefined && [].concat(fromRepo).every((item) => {
       const spec = parseSpec(item);
-      const reason = forbidden(config, spec.executor, spec.model);
-      if (reason) warnings.push({ code: "default_ignored", message: `defaults.${key} do repositório ignorado: ${reason}` });
-      return !reason;
+      const refusal = forbidden(config, spec.executor, spec.model);
+      if (refusal) warnings.push({ code: "default_ignored", source: "repo", activity: key, message: `defaults.${key} do repositório ignorado: ${refusal.message}` });
+      return !refusal;
     });
     if (repoOk) {
       defaults[key] = fromRepo;
@@ -119,9 +120,9 @@ export function loadConfig(repo, env = process.env) {
     } else if (global?.defaults?.[key] !== undefined) {
       const ok = [].concat(global.defaults[key]).every((item) => {
         const spec = parseSpec(item);
-        const reason = forbidden(config, spec.executor, spec.model);
-        if (reason) warnings.push({ code: "default_ignored", message: `defaults.${key} global ignorado: ${reason}` });
-        return !reason;
+        const refusal = forbidden(config, spec.executor, spec.model);
+        if (refusal) warnings.push({ code: "default_ignored", source: "global", activity: key, message: `defaults.${key} global ignorado: ${refusal.message}` });
+        return !refusal;
       });
       if (ok) {
         defaults[key] = global.defaults[key];

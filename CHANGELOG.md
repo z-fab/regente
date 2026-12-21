@@ -2,9 +2,18 @@
 
 ## Não lançado
 
+### Contrato de saída
+- Todo erro traz `error` (código estável em `snake_case`) e `message` (o texto). Saíram `hint`, `fix` e o texto livre em `error`; `detail` fica só para a saída crua do git e do setup. Os códigos estão em `references/errors.md`.
+- `next_action` é sempre `{command, why}` ou uma lista deles, com o comando completo e o `--repo` da chamada. Quando não há comando a sugerir, o campo não vem.
+- Erros de uso e de contrato dizem onde: `flag`, `field`, `paths`, `value`. Arquivo de entrada ausente, contrato que não é JSON, pasta fora do git e job desconhecido ganharam código próprio.
+- O `ranking` do best-of-n traz `error` e `message` por candidato no lugar de `reason`, e o painel com falha sai com `panel_failed`.
+- O handoff do `run` traz `handoff.prompt_file` e `handoff.subagent_type` no lugar de `handoff_file`; o do `review` traz `record_file`, e o comando de registro fica em `next_action`, no lugar de `record_command`.
+- `acceptance_tampered` só reprova quando o diff altera ou remove um arquivo da base citado num critério. Arquivo novo numa pasta permitida passa, e o `acceptance_file_not_listed` do `plan` segue a mesma regra.
+- `cancel --group <id>` encerra todos os candidatos que ainda rodam.
+
 ### Testes do coordenador e best-of-n
 - Contrato ganha `tests.visible` (na base, só leitura: diff que os toca reprova com `tests_tampered`) e `tests.hidden` (copiados para o estado no `plan`, com hash). O executor não recebe os ocultos na worktree, no prompt nem no feedback. Com `tests`, `verify` e `deliver` rodam os critérios numa cópia descartável, com os testes por cima; o patch nunca os leva. Diff com cópia de um oculto reprova com `hidden_test_leaked`.
-- Diff que toca um arquivo citado num critério reprova com `acceptance_tampered`, a menos que `allowed_paths` o liste pelo caminho exato; o `plan` avisa com `acceptance_file_not_listed`.
+- Diff que altera ou remove um arquivo da base citado num critério reprova com `acceptance_tampered`, a menos que `allowed_paths` o liste pelo caminho exato; o `plan` avisa com `acceptance_file_not_listed`.
 - Linha de base: antes do executor, os critérios rodam sobre a base (`baseline`), e os que já passam saem em `acceptance_passes_on_base`.
 - `verify --with-tests-from <run>` usa como ocultos os testes escritos por outra execução verificada.
 - Best-of-n: `candidates` (2 ou 3) no lugar de `executor` e `model` sobe uma execução por candidato, no mesmo `task_key`. `status --group` e `wait --group` acompanham e devolvem o `ranking`; aceitar um candidato recusa os demais.

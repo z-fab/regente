@@ -2,12 +2,13 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fail } from "./output.mjs";
 import { dispatcherStamp, ensureDir, pidAlive, processStamp, repoKey, sleepMs, validId, withLock } from "./state.mjs";
 
 // Registro do processo supervisor de cada execução (supervisors/<id>.json no estado): quem é, em que
 // fase está e o resultado final, que o wait devolve. Existe antes do run, durante o preparo da worktree.
 function jobPath(repo, id) {
-  if (!validId(id)) throw new Error("--run exige um id válido.");
+  if (!validId(id)) fail("invalid_arguments", "--run exige um id válido.", { flag: "--run" });
   return path.join(repoKey(repo).dir, "supervisors", `${id}.json`);
 }
 
@@ -64,7 +65,7 @@ export function spawnSupervisor(repo, script, fields) {
     const child = spawn(process.execPath, [script, "supervise", "--repo", repo, "--run", fields.id, "--token", token],
       { cwd: repo, detached: true, stdio: ["ignore", fd, fd] });
     child.on("error", () => {});
-    if (!child.pid) throw new Error("Não foi possível iniciar o supervisor.");
+    if (!child.pid) fail("supervisor_failed", "Não foi possível iniciar o supervisor.");
     child.unref();
     return writeJob(repo, { ...fields, token, pid: child.pid, stamp: processStamp(child.pid), state: "running", phase: "start",
       started_at: new Date().toISOString(), log });

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { repoTop } from "./git.mjs";
+import { fail } from "./output.mjs";
 
 export function stateRoot() {
   const legacy = path.join(os.homedir(), ".claude", "orchestrator-state");
@@ -35,14 +36,14 @@ export function sleepMs(ms) {
 }
 
 export function runPath(repo, id) {
-  if (!validId(id)) throw new Error("--run exige um id válido.");
+  if (!validId(id)) fail("invalid_arguments", "--run exige um id válido.", { flag: "--run" });
   return path.join(repoKey(repo).dir, "runs", `${id}.json`);
 }
 
 export function readRun(repo, id) {
   const file = runPath(repo, id);
   if (!fs.existsSync(file)) {
-    throw new Error(`Run não encontrado: ${id}`);
+    fail("run_not_found", `Run não encontrado: ${id}`, { run: id });
   }
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
@@ -70,7 +71,7 @@ export function writeRun(repo, run) {
     const current = currentRun(file);
     const actual = current?.rev ?? 0;
     if ((run.rev ?? 0) !== actual) {
-      throw Object.assign(new Error(`O run ${run.id} mudou desde a leitura (versão ${run.rev ?? 0}, atual ${actual}).`), { code: "run_changed_since_snapshot" });
+      fail("run_changed_since_snapshot", `O run ${run.id} mudou desde a leitura (versão ${run.rev ?? 0}, atual ${actual}). Leia o estado de novo e repita.`, { exit: 8 });
     }
     return persistRun(file, run, actual);
   }, runLock(run.id));
@@ -81,7 +82,7 @@ export function updateRun(repo, id, change) {
   const file = runPath(repo, id);
   return withLock(repo, () => {
     const current = currentRun(file);
-    if (!current) throw new Error(`Run não encontrado: ${id}`);
+    if (!current) fail("run_not_found", `Run não encontrado: ${id}`, { run: id });
     const next = change(current);
     return next ? persistRun(file, next, current.rev ?? 0) : current;
   }, runLock(id));
@@ -162,7 +163,7 @@ export function acquireLock(repo, lockName = "prepare.lock") {
     }
     release();
     if (Date.now() >= deadline) {
-      throw Object.assign(new Error(`Operação em andamento (${lockName}, PID ${owner}). Tente novamente.`), { code: "repo_locked" });
+      fail("repo_locked", `Operação em andamento (${lockName}, PID ${owner}). Tente novamente.`, { lock: lockName, pid: owner });
     }
     sleepMs(30 + Math.floor(Math.random() * 60));
   }

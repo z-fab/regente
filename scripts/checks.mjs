@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fail } from "./output.mjs";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
 const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
@@ -30,50 +31,50 @@ const relative = p => text(p) && !p.startsWith("/") && !/[\\*?]/.test(p) &&
 
 function checkTests(tests, allowed) {
   if (!tests || typeof tests !== "object" || Array.isArray(tests) || Object.keys(tests).some(key => !["visible", "hidden"].includes(key))) {
-    throw new Error("tests aceita visible e hidden.");
+    fail("invalid_contract", "tests aceita visible e hidden.", { field: "tests" });
   }
   const { visible = [], hidden = [] } = tests;
-  if (!Array.isArray(visible) || !visible.every(relative)) throw new Error("tests.visible exige caminhos relativos do repositório.");
+  if (!Array.isArray(visible) || !visible.every(relative)) fail("invalid_contract", "tests.visible exige caminhos relativos do repositório.", { field: "tests.visible" });
   if (!Array.isArray(hidden) || hidden.some(item => !item || Object.keys(item).sort().join() !== "source,target" || !text(item.source) || !relative(item.target) || item.target.endsWith("/"))) {
-    throw new Error('tests.hidden exige uma lista de {"source": "<arquivo>", "target": "<caminho relativo no repositório>"}.');
+    fail("invalid_contract", 'tests.hidden exige uma lista de {"source": "<arquivo>", "target": "<caminho relativo no repositório>"}.', { field: "tests.hidden" });
   }
-  if (!visible.length && !hidden.length) throw new Error("tests está vazio.");
+  if (!visible.length && !hidden.length) fail("invalid_contract", "tests está vazio.", { field: "tests" });
   const open = visible.find(p => allowed.some(item => overlapsScope(p, item)));
-  if (open) throw new Error(`tests.visible: ${open} cruza allowed_paths. O executor não pode alterar os testes do coordenador.`);
+  if (open) fail("invalid_contract", `tests.visible: ${open} cruza allowed_paths. O executor não pode alterar os testes do coordenador.`, { field: "tests.visible" });
   const targets = hidden.map(item => item.target);
   for (const target of targets) {
-    if (targets.filter(other => overlapsScope(target, other)).length > 1) throw new Error(`tests.hidden: target repetido ou dentro de outro: ${target}.`);
-    if (visible.some(p => overlapsScope(target, p))) throw new Error(`tests.hidden: ${target} cruza tests.visible.`);
-    if (allowed.some(p => !p.endsWith("/") && overlapsScope(target, p))) throw new Error(`tests.hidden: ${target} está em allowed_paths pelo caminho exato, e o executor leria esse caminho.`);
+    if (targets.filter(other => overlapsScope(target, other)).length > 1) fail("invalid_contract", `tests.hidden: target repetido ou dentro de outro: ${target}.`, { field: "tests.hidden" });
+    if (visible.some(p => overlapsScope(target, p))) fail("invalid_contract", `tests.hidden: ${target} cruza tests.visible.`, { field: "tests.hidden" });
+    if (allowed.some(p => !p.endsWith("/") && overlapsScope(target, p))) fail("hidden_test_exposed", `tests.hidden: ${target} está em allowed_paths pelo caminho exato, e o executor leria esse caminho.`, { field: "tests.hidden" });
   }
 }
 
 export function checkTask(task) {
   for (const key of Object.keys(task)) {
-    if (REMOVED[key]) throw Object.assign(new Error(`Campo ${key} não existe mais no contrato: ${REMOVED[key]}.`), { code: "unknown_field" });
-    if (!fields.has(key)) throw Object.assign(new Error("Campo desconhecido: " + key), { code: "unknown_field" });
+    if (REMOVED[key]) fail("unknown_field", `Campo ${key} não existe mais no contrato: ${REMOVED[key]}.`, { field: key, removed: true });
+    if (!fields.has(key)) fail("unknown_field", "Campo desconhecido: " + key, { field: key });
   }
-  if (!text(task.brief)) throw new Error("Informe o objetivo em brief.");
+  if (!text(task.brief)) fail("invalid_contract", "Informe o objetivo em brief.", { field: "brief" });
   if (task.risk !== undefined && !["normal", "high"].includes(task.risk)) {
-    throw new Error(`risk "${task.risk}" não existe: use "normal" (o padrão) ou "high" (segurança, dados reais, migração, concorrência, dinheiro).`);
+    fail("invalid_contract", `risk "${task.risk}" não existe: use "normal" (o padrão) ou "high" (segurança, dados reais, migração, concorrência, dinheiro).`, { field: "risk" });
   }
-  if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) throw new Error("timeout_sec inválido.");
+  if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) fail("invalid_contract", "timeout_sec inválido.", { field: "timeout_sec" });
   if (task.max_attempts !== undefined && (!Number.isSafeInteger(task.max_attempts) || task.max_attempts <= 0 || task.max_attempts > 20)) {
-    throw new Error("max_attempts deve ser um inteiro entre 1 e 20.");
+    fail("invalid_contract", "max_attempts deve ser um inteiro entre 1 e 20.", { field: "max_attempts" });
   }
   const paths = task.allowed_paths;
   if (!Array.isArray(paths) || !paths.length || !paths.every(relative)) {
-    throw new Error("allowed_paths exige arquivos ou pastas relativas, com / no fim das pastas.");
+    fail("invalid_contract", "allowed_paths exige arquivos ou pastas relativas, com / no fim das pastas.", { field: "allowed_paths" });
   }
   if (!Array.isArray(task.acceptance) || !task.acceptance.length ||
       task.acceptance.some(argv => !Array.isArray(argv) || !argv.length || !argv.every(text))) {
-    throw new Error('acceptance exige comandos em listas de argumentos, por exemplo [["npm","test"]].');
+    fail("invalid_contract", 'acceptance exige comandos em listas de argumentos, por exemplo [["npm","test"]].', { field: "acceptance" });
   }
   if (task.tests !== undefined) checkTests(task.tests, paths);
   if (task.candidates !== undefined) {
-    if (task.executor !== undefined || task.model !== undefined) throw new Error("candidates substitui executor e model: informe só candidates.");
+    if (task.executor !== undefined || task.model !== undefined) fail("invalid_contract", "candidates substitui executor e model: informe só candidates.", { field: "candidates" });
     if (!Array.isArray(task.candidates) || ![2, 3].includes(task.candidates.length) || !task.candidates.every(text) || new Set(task.candidates.map(item => item.trim())).size !== task.candidates.length) {
-      throw new Error('candidates exige 2 ou 3 executor:modelo distintos, como ["codex:<m>", "cursor:<m>"].');
+      fail("invalid_contract", 'candidates exige 2 ou 3 executor:modelo distintos, como ["codex:<m>", "cursor:<m>"].', { field: "candidates" });
     }
   }
 }
@@ -100,7 +101,7 @@ function isolated(argv, cwd, tmp) {
     return ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
       "--bind", cwd, cwd, "--ro-bind", path.join(cwd, ".git"), path.join(cwd, ".git"), "--bind", tmp, tmp, "--chdir", cwd, "--", ...argv];
   }
-  throw new Error("Verificação isolada indisponível neste sistema.");
+  fail("verification_unavailable", "Verificação isolada indisponível neste sistema.", { exit: 8 });
 }
 
 // Prazo de cada critério (ORCHESTRATOR_CHECK_TIMEOUT_SEC muda; o padrão é 300 s).

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { fail } from "./output.mjs";
 
 // Diff com imagem passa fácil de 1 MB, o limite padrão do spawnSync, e aí o git sai sem mensagem.
 export const MAX_BUFFER = 1024 * 1024 * 1024;
@@ -19,7 +20,7 @@ export function gitEnv(extra = process.env) {
 
 export function runGit(cwd, args, env = process.env) {
   const result = spawnSync("git", args, { cwd, env: gitEnv(env), encoding: "utf8", maxBuffer: MAX_BUFFER });
-  if (result.status !== 0) throw new Error(gitFailure(args, result));
+  if (result.status !== 0) fail("git_failed", gitFailure(args, result));
   return result.stdout;
 }
 
@@ -29,5 +30,8 @@ export function gitOk(cwd, args) {
 }
 
 export function repoTop(repo) {
-  return runGit(repo, ["rev-parse", "--show-toplevel"]).trim();
+  const args = ["rev-parse", "--show-toplevel"];
+  const result = spawnSync("git", args, { cwd: repo, env: gitEnv(), encoding: "utf8" });
+  if (result.status !== 0) fail("not_a_repository", gitFailure(args, result), { path: repo });
+  return result.stdout.trim();
 }
