@@ -9,8 +9,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-const dispatch = path.join(root, "plugins", "regente", "scripts", "dispatch.mjs");
+const dispatch = path.join(path.dirname(fileURLToPath(import.meta.url)), "dispatch.mjs");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "regente-dispatch-"));
 
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
