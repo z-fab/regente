@@ -1,5 +1,30 @@
 # Changelog
 
+## Não lançado
+
+### Correções de aceite e isolamento
+- `cleanup --run <id> --delete-branch` só apaga branch integrada no HEAD (ou sem commits próprios). Com commits fora dele, recusa com `branch_unmerged` sem remover nada; `--discard` confirma o descarte.
+- Diff que mexe em configuração de agente (`.claude/`, `AGENTS.md`...) não trava mais o aceite com `risk: high`: o `review` roda o revisor numa pasta neutra, só com o diff e o contrato, e registra `context: "neutral"`.
+- Dentro do Claude Code, `review --executor claude` devolve o prompt do subagente (`handoff.prompt_file`, com o diff em arquivo) e `review --run <id> --record <arquivo.json> --model <m> [--diff-hash <h>]` registra o parecer: o JSON passa pelo schema de revisão e fica preso ao diff e à base.
+- A execução pelo Claude dentro do Claude Code fica em `handoff`, com o prompt do subagente em `handoffs/<id>.md` no estado (worktree absoluta, escopo, critérios, modelo); `run`, `start` e `note-write` gravam o mesmo prompt, e o `verify` fecha o ciclo.
+- Verificação, revisão e veredito ficam presos ao plano, à base e ao diff: depois de um rebase, mesmo com o diff igual, deixam de valer.
+- A guarda do checkout principal vê mudança só no índice (o blob preparado de cada caminho) e troca de branch no mesmo commit (`branch_changed`).
+- Toda gravação de execução passa por uma trava do run e confere a versão (`rev`): uma gravação sobre uma leitura velha é recusada com `run_changed_since_snapshot`, em vez de apagar a outra.
+- `setup.link` só copia arquivo ignorado pelo Git, sem `..` nem `.git`, e não sobrescreve nada na worktree.
+
+### Outras correções
+- `cleanup --list` volta a achar worktrees órfãs (a pasta das worktrees leva o hash do repositório).
+- `merge-check` e `deliver` aceitam `--tolerated`.
+- `ask` com resposta vazia sai com `empty_answer`; `ask --check --job <id>` não reserva o id; um SIGINT no meio do `ask` remove a worktree da consulta.
+- `plan` e `run` avisam (`warnings`) quando o repositório tem submódulos, que a worktree não traz.
+- O modelo efetivo do Codex e do Antigravity sai dos eventos JSONL.
+- O parecer é o último objeto JSON válido da resposta, sem regex gulosa.
+- Arquivo sensível é reconhecido pelo nome (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `secrets*`), não por trecho no meio do caminho.
+- `brief_path` saiu do contrato.
+- O id de modelo só perde o sufixo de esforço no executor que o põe no nome; `-max` nunca é esforço.
+- Critério que passa do prazo (`ORCHESTRATOR_CHECK_TIMEOUT_SEC`, padrão 300 s) sai como `acceptance_timeout`, e `verification_mutated` lista os arquivos mudados (`mutated`).
+- A aprovação do `amend` vale para a execução, o escopo novo e o diff, e não cai com uma coleta no meio.
+
 ## 0.11.1 — 2026-12-20
 
 - Os modelos do Codex vêm do catálogo da conta (`~/.codex/models_cache.json`, ou `$CODEX_HOME`), sem os ocultos, em vez de uma lista fixa. A lista fixa da 0.11.0 levava `astra` ao `gpt-6.2-astra` mesmo com o 6.3 disponível. Sem o catálogo, a reserva já traz o `gpt-6.3-astra`.

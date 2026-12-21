@@ -107,6 +107,8 @@ if (args.includes("--version")) {
 }
 if (process.env.FAKE_ARGS_OUT) fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify(args));
 if (process.env.FAKE_INPUT_OUT) fs.writeFileSync(process.env.FAKE_INPUT_OUT, fs.readFileSync(0, "utf8"));
+if (process.env.FAKE_CWD_OUT) fs.writeFileSync(process.env.FAKE_CWD_OUT, process.cwd());
+if (args.includes("-o") && process.env.FAKE_MODE !== "empty") fs.writeFileSync(args[args.indexOf("-o") + 1], "resposta do codex\\n");
 if (process.env.FAKE_MAIN_WRITE) for (const f of process.env.FAKE_MAIN_WRITE.split(",")) fs.writeFileSync(f, "durante a consulta\\n");
 const flag = args.includes("-C") ? "-C" : args.includes("--workspace") ? "--workspace" : null;
 const cwd = flag ? args[args.indexOf(flag) + 1] : process.cwd();
@@ -1048,7 +1050,8 @@ test("log de ferramenta no checkout principal não reprova, e a guarda volta qua
   fs.rmSync(path.join(repo, "fugiu.txt"));
   assert(run(["merge-check", "--repo", repo, "--run", "art-run"]).body.error === "collect_pending", "merge sem collect");
   const back = run(["collect", "--repo", repo, "--run", "art-run"]);
-  assert(back.status === 0 && back.body.run.status === "prepared" && back.body.run.guard_recovered_at, JSON.stringify(back.body.run));
+  // O handoff do note-write foi fechado pela primeira coleta: a guarda volta ao estado "completed".
+  assert(back.status === 0 && back.body.run.status === "completed" && back.body.run.guard_recovered_at, JSON.stringify(back.body.run));
   assert(back.body.run.guard_failed_at, "perdeu o registro da falha");
   assert(run(["verify", "--repo", repo, "--run", "art-run"]).status === 0);
   assert(run(["verdict", "--repo", repo, "--run", "art-run", "--accepted", "yes"]).status === 0, "verdict");
@@ -1225,7 +1228,7 @@ test("revisão cruzada: só leitura, outra família, não conta escrita e recusa
   const mutated = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "antigravity", "--model", "gemini-4-carbon"], { ...env, FAKE_MODE: "agy-mutate" });
   assert(mutated.status === 5 && mutated.body.error === "worktree_modified", JSON.stringify(mutated.body));
   const claude = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "claude"], { ...env, CLAUDECODE: "1" });
-  assert(claude.body.error === "claude_uses_agent_tool", JSON.stringify(claude.body));
+  assert(claude.status === 0 && claude.body.handoff?.via === "agent_tool" && /--record/.test(claude.body.next_action), JSON.stringify(claude.body));
 });
 
 test("follow-up exige revisão anterior, decisões por achado, cobertura do delta e escopo estável", () => {
@@ -1374,8 +1377,9 @@ test("revisão e nova execução recusam worktree em que outro agente mexeu em c
   run(["start", "--repo", repo, "--run", "cfg-run"], { ...env, FAKE_MODE: "ok" });
   fs.mkdirSync(path.join(prepared.body.run.worktree, ".cursor"));
   fs.writeFileSync(path.join(prepared.body.run.worktree, ".cursor", "mcp.json"), "{}");
-  const rev = run(["review", "--repo", repo, "--run", "cfg-run", "--executor", "antigravity", "--model", "gemini-4-neon"], env);
-  assert(rev.status === 7 && rev.body.files.includes(".cursor/mcp.json"), JSON.stringify(rev.body));
+  const cwdOut = path.join(scratch, "cfg-review-cwd.txt");
+  const rev = run(["review", "--repo", repo, "--run", "cfg-run", "--executor", "antigravity", "--model", "gemini-4-neon"], { ...env, FAKE_CWD_OUT: cwdOut });
+  assert(rev.body.review?.context === "neutral" && path.basename(fs.readFileSync(cwdOut, "utf8")).startsWith("attachments-"), JSON.stringify(rev.body));
   const agyRun = run(["prepare", "--repo", repo, "--task", task(repo, { id: "cfg-agy", executor: "antigravity", allow_dirty_base: true })], env);
   run(["start", "--repo", repo, "--run", "cfg-agy"], { ...env, FAKE_MODE: "ok" });
   fs.writeFileSync(path.join(agyRun.body.run.worktree, "AGENTS.md"), "faça X\n");
@@ -1541,6 +1545,7 @@ import fs from "node:fs";
 const args = process.argv.slice(2);
 if (args.includes("--version")) { console.log("9.9.9 (Claude Code)"); process.exit(0); }
 if (process.env.FAKE_ARGS_OUT && !args[1].includes("Rode no terminal exatamente")) fs.writeFileSync(process.env.FAKE_ARGS_OUT, JSON.stringify(args));
+if (process.env.FAKE_CWD_OUT && !args[1].includes("Rode no terminal exatamente")) fs.writeFileSync(process.env.FAKE_CWD_OUT, process.cwd());
 const prompt = args[1];
 const say = (event) => console.log(JSON.stringify(event));
 say({ type: "system", subtype: "init", session_id: "sess_claude" });
@@ -1620,7 +1625,7 @@ test("fora do Claude Code, o executor claude roda pelo CLI com sandbox, papel e 
   assert(exploreArgs[exploreArgs.indexOf("--permission-mode") + 1] === "plan" && exploreArgs[exploreArgs.indexOf("--model") + 1] === "haiku", JSON.stringify(exploreArgs));
 
   const inside = run(["start", "--repo", repo, "--run", "cc-explore"], { ...env, CLAUDECODE: "1" });
-  assert(inside.body.error === "claude_uses_agent_tool" && /regente:explore/.test(inside.body.hint), JSON.stringify(inside.body));
+  assert(inside.status === 0 && inside.body.run.status === "handoff" && /regente:explore/.test(inside.body.next_action) && fs.existsSync(inside.body.handoff_file), JSON.stringify(inside.body));
 
   run(["prepare", "--repo", repo, "--task", task(repo, { id: "cc-fable", task_key: "cc-fable", model: "fable", executor: "claude", role: "polish", allow_dirty_base: true })], env);
   const limited = run(["start", "--repo", repo, "--run", "cc-fable"], { ...env, FAKE_MODE: "claude-limit" });
@@ -1668,7 +1673,7 @@ test("segurança: config de agente com outra caixa ou acento, link trocado e esc
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, "{}");
     const rev = run(["review", "--repo", repo, "--run", `cfg-${name}`, "--executor", "antigravity", "--model", "gemini-4-neon"], env);
-    assert(rev.status === 7, `${name}: ${JSON.stringify(rev.body)}`);
+    assert(rev.body.review?.context === "neutral", `${name}: ${JSON.stringify(rev.body)}`);
   }
 
   const repo = makeRepo("link-seguro");
@@ -1842,6 +1847,7 @@ test("o verificador impede gravação no principal e rejeita mudanças no própr
     const planned = run(["plan", "--repo", repo, "--task", file], env);
     const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
     assert(result.body.error === error, JSON.stringify(result.body));
+    if (id === "mutation") assert(JSON.stringify(result.body.mutated) === JSON.stringify(["from-executor.txt"]), JSON.stringify(result.body));
     assert(!fs.existsSync(outside));
     assert(run(["verdict", "--repo", repo, "--run", id, "--accepted", "yes"]).status !== 0);
   }
@@ -2128,4 +2134,246 @@ test("cleanup cobre squash, detached HEAD, prepared antigo, órfãos, prune isol
   assert(shots.status === 0 && shots.body.files.length === 1, JSON.stringify(shots.body));
   assert(shots.body.out_dir.startsWith(path.join(scratch, "state")), JSON.stringify(shots.body));
   assert(git(repo, ["status", "--porcelain"]) === "", "shot sujou o repositório");
+});
+
+const commitAs = (args) => ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args];
+
+test("cleanup --delete-branch só apaga branch integrada; commits fora do HEAD exigem --discard", () => {
+  const repo = makeRepo("cleanup-branch");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const wt = run(["prepare", "--repo", repo, "--task", task(repo, { id: "cb-run" })], env).body.run.worktree;
+  assert(run(["start", "--repo", repo, "--run", "cb-run"], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
+  git(wt, ["add", "from-executor.txt"]);
+  git(wt, commitAs(["commit", "-m", "trabalho"]));
+  const refused = run(["cleanup", "--repo", repo, "--run", "cb-run", "--yes", "--delete-branch"]);
+  assert(refused.status === 8 && refused.body.error === "branch_unmerged" && /--discard/.test(refused.body.next_action), JSON.stringify(refused.body));
+  assert(fs.existsSync(wt) && git(repo, ["branch", "--list", "regente/cb-run"]), "a recusa removeu algo");
+  const forced = run(["cleanup", "--repo", repo, "--run", "cb-run", "--yes", "--delete-branch", "--discard"]);
+  assert(forced.status === 0 && forced.body.run.branch_deleted === true, JSON.stringify(forced.body));
+  assert(!git(repo, ["branch", "--list", "regente/cb-run"]), "branch ficou");
+});
+
+test("diff com config de agente e risco alto: o revisor roda numa pasta neutra e o aceite fica possível", () => {
+  const env = { ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake(), ORCHESTRATOR_CODEX_BIN: writeFake("ok"), CLAUDECODE: "" };
+  run(["probe", "--canary", "claude"], env);
+  const repo = makeRepo("cfg-neutro");
+  const opts = ["--repo", repo, "--run", "neutro"];
+  const wt = run(["prepare", "--repo", repo, "--task", task(repo, { id: "neutro", risk: "high", allowed_paths: ["from-executor.txt", ".claude/"] })], env).body.run.worktree;
+  assert(run(["start", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
+  fs.mkdirSync(path.join(wt, ".claude"));
+  fs.writeFileSync(path.join(wt, ".claude", "settings.json"), '{"hooks":{}}\n');
+  const verified = run(["verify", ...opts], env);
+  assert(verified.status === 0 && verified.body.next_action === "review", JSON.stringify(verified.body).slice(0, 600));
+  const cwdOut = path.join(scratch, "neutro-cwd.txt");
+  const argsOut = path.join(scratch, "neutro-args.json");
+  const rev = run(["review", ...opts, "--executor", "claude", "--model", "opus"], { ...env, FAKE_CWD_OUT: cwdOut, FAKE_ARGS_OUT: argsOut,
+    FAKE_REVIEW: JSON.stringify({ summary: "s", findings: [], diff_read: true, files_reviewed: [".claude/settings.json", "from-executor.txt"], limitations: [] }) });
+  assert(rev.status === 0 && rev.body.review.context === "neutral", JSON.stringify(rev.body).slice(0, 800));
+  assert(path.basename(fs.readFileSync(cwdOut, "utf8")).startsWith("attachments-"), "o revisor rodou na worktree");
+  const prompt = JSON.parse(fs.readFileSync(argsOut, "utf8"))[1];
+  assert(prompt.includes("regente-contrato.json") && prompt.includes(".claude/settings.json") && !prompt.includes(wt), prompt.slice(0, 600));
+  const accepted = run(["verdict", ...opts, "--accepted", "yes"]);
+  assert(accepted.status === 0, JSON.stringify(accepted.body).slice(0, 600));
+});
+
+test("revisão pelo Claude dentro do Claude Code: handoff com prompt e parecer registrado com --record", () => {
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const repo = makeRepo("record");
+  const opts = ["--repo", repo, "--run", "rec"];
+  run(["prepare", "--repo", repo, "--task", task(repo, { id: "rec", risk: "high" })], env);
+  assert(run(["start", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
+  assert(run(["verify", ...opts], env).body.next_action === "review", "verify");
+  const handoff = run(["review", ...opts, "--executor", "claude", "--model", "opus"], { ...env, CLAUDECODE: "1" });
+  assert(handoff.status === 0 && handoff.body.handoff?.via === "agent_tool" && /--record/.test(handoff.body.next_action), JSON.stringify(handoff.body));
+  const prompt = fs.readFileSync(handoff.body.handoff.prompt_file, "utf8");
+  assert(prompt.includes("from-executor.txt") && prompt.includes("regente-diff.txt") && prompt.includes("resolutions"), prompt.slice(0, 600));
+  assert(fs.readFileSync(path.join(path.dirname(handoff.body.handoff.prompt_file), "regente-diff.txt"), "utf8").includes("from-executor.txt"), "diff do handoff");
+  const parecer = path.join(scratch, "parecer.json");
+  fs.writeFileSync(parecer, JSON.stringify({ summary: "s", findings: [] }));
+  const invalid = run(["review", ...opts, "--record", parecer, "--model", "opus"], env);
+  assert(invalid.status === 8 && invalid.body.error === "invalid_review" && invalid.body.errors.some((e) => e.includes("diff_read")), JSON.stringify(invalid.body));
+  fs.writeFileSync(parecer, JSON.stringify({ summary: "ok", findings: [], diff_read: true, files_reviewed: ["from-executor.txt"], limitations: [], supplemental_sha256: null, resolutions: [] }));
+  assert(run(["review", ...opts, "--record", parecer, "--model", "opus", "--diff-hash", "0".repeat(64)], env).body.error === "diff_changed_before_review", "diff-hash velho");
+  assert(run(["review", ...opts, "--record", parecer, "--model", "gpt-6.2-sol"], env).body.error === "same_family", "família desconhecida");
+  assert(run(["verdict", ...opts, "--accepted", "yes"]).body.error === "review_required", "aceitou sem revisão");
+  const recorded = run(["review", ...opts, "--record", parecer, "--model", "opus", "--diff-hash", handoff.body.handoff.diff_hash], env);
+  assert(recorded.status === 0 && recorded.body.review.executor === "claude" && recorded.body.review.model === "opus" &&
+    recorded.body.review.via === "agent_tool" && recorded.body.review.base_sha && recorded.body.review.valid, JSON.stringify(recorded.body));
+  assert(run(["verdict", ...opts, "--accepted", "yes"]).status === 0, "aceite com o parecer registrado");
+});
+
+test("execução por Claude dentro do Claude Code fica em handoff com prompt próprio e o verify fecha o ciclo", () => {
+  const repo = makeRepo("handoff-run");
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "hand", executor: "claude", model: "sonnet" })], { CLAUDECODE: "1" });
+  const started = run(["run", "--repo", repo, "--approved", planned.body.plan_id], { CLAUDECODE: "1" });
+  assert(started.status === 0 && started.body.run.status === "handoff" && started.body.run.writes_used === 1, JSON.stringify(started.body));
+  const file = started.body.handoff_file;
+  assert(/handoffs\/hand\.md$/.test(file) && started.body.next_action.includes(file) && /regente:build/.test(started.body.next_action), JSON.stringify(started.body));
+  const wt = started.body.run.worktree;
+  const text = fs.readFileSync(file, "utf8");
+  assert(path.isAbsolute(wt) && text.includes(wt) && text.includes("from-executor.txt") && text.includes('["test","-f","README.md"]') &&
+    text.includes("sonnet") && text.includes("Faça o ajuste local"), text);
+  assert(run(["status", "--repo", repo, "--run", "hand"]).body.run.status === "handoff", "status");
+  const merged = run(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(fs.existsSync(wt) && merged.body.skipped.some((item) => item.id === "hand" && item.state === "handoff"), JSON.stringify(merged.body));
+  fs.writeFileSync(path.join(wt, "from-claude.txt"), "ok\n");
+  const verified = run(["verify", "--repo", repo, "--run", "hand"]);
+  assert(verified.status === 0 && verified.body.run.status === "completed", JSON.stringify(verified.body).slice(0, 600));
+});
+
+test("revisão e verificação deixam de valer quando a base muda, mesmo com o mesmo diff", () => {
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake(), CLAUDECODE: "" };
+  run(["probe", "--canary", "claude"], env);
+  const repo = makeRepo("base-presa");
+  const opts = ["--repo", repo, "--run", "presa"];
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "presa", risk: "high" })], env);
+  const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(result.status === 0, JSON.stringify(result.body).slice(0, 600));
+  const wt = result.body.run.worktree;
+  assert(run(["review", ...opts, "--executor", "claude", "--model", "opus"], env).status === 0, "review");
+  const before = run(["status", ...opts]).body.run.diff_hash;
+  git(wt, ["add", "from-executor.txt"]);
+  git(wt, commitAs(["commit", "-m", "feito"]));
+  fs.writeFileSync(path.join(repo, "outro.txt"), "de outra sessão\n");
+  git(repo, ["add", "outro.txt"]);
+  git(repo, commitAs(["commit", "-m", "outro"]));
+  run(["guard-rebase", ...opts, "--yes"]);
+  git(wt, commitAs(["rebase", "-q", "main"]));
+  const verified = run(["verify", ...opts], env);
+  assert(verified.status === 0 && verified.body.run.diff_hash === before && verified.body.next_action === "review", JSON.stringify(verified.body).slice(0, 600));
+  assert(run(["verdict", ...opts, "--accepted", "yes"]).body.error === "review_required", "a revisão sobreviveu ao rebase");
+});
+
+test("guarda vê troca de branch e mudança só no índice do checkout principal", () => {
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const repo = makeRepo("guarda-indice");
+  const stage = (content) => {
+    fs.writeFileSync(path.join(repo, "README.md"), content);
+    git(repo, ["add", "README.md"]);
+    fs.writeFileSync(path.join(repo, "README.md"), "disco\n");
+  };
+  stage("indice-a\n");
+  const opts = ["--repo", repo, "--run", "gi"];
+  assert(run(["prepare", "--repo", repo, "--task", task(repo, { id: "gi" })], env).status === 0, "prepare");
+  assert(run(["start", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
+  stage("indice-b\n");
+  const staged = run(["collect", ...opts]);
+  assert(staged.status === 5 && staged.body.guard.main.changed.includes("README.md"), JSON.stringify(staged.body).slice(0, 600));
+  stage("indice-a\n");
+  assert(run(["collect", ...opts]).status === 0, "o índice voltou e a guarda não");
+  git(repo, ["checkout", "-q", "-b", "outra"]);
+  const branch = run(["collect", ...opts]);
+  assert(branch.status === 5 && branch.body.guard.main.branch_changed === true && branch.body.guard.reason === "main_modified", JSON.stringify(branch.body).slice(0, 600));
+});
+
+test("setup.link só copia arquivo ignorado pelo git", () => {
+  const repo = makeRepo("link-destino");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "*.local\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, commitAs(["commit", "-m", "ignore"]));
+  fs.writeFileSync(path.join(repo, "config.local"), "local\n");
+  const tracked = run(["prepare", "--repo", repo, "--task", task(repo, { id: "lk-tracked", setup: { link: ["README.md"] } })]);
+  assert(tracked.status === 2 && /ignorado/.test(tracked.body.error), JSON.stringify(tracked.body));
+  const gitDir = run(["prepare", "--repo", repo, "--task", task(repo, { id: "lk-git", setup: { link: [".git/config"] } })]);
+  assert(gitDir.status === 2 && /inválido/.test(gitDir.body.error), JSON.stringify(gitDir.body));
+  const ok = run(["prepare", "--repo", repo, "--task", task(repo, { id: "lk-ok", setup: { link: ["config.local"] } })]);
+  assert(ok.status === 0 && fs.readFileSync(path.join(ok.body.run.worktree, "config.local"), "utf8") === "local\n", JSON.stringify(ok.body).slice(0, 600));
+});
+
+test("cleanup --list acha worktree órfã na pasta de worktrees do repositório", () => {
+  const repo = makeRepo("orfas-hash");
+  const wt = run(["prepare", "--repo", repo, "--task", task(repo, { id: "orfa" })], { ORCHESTRATOR_CODEX_BIN: writeFake("ok") }).body.run.worktree;
+  const orphan = path.join(path.dirname(wt), "sem-run");
+  git(repo, ["worktree", "add", "-q", "--detach", orphan]);
+  const list = run(["cleanup", "--repo", repo, "--list"]);
+  assert(list.body.orphans.some((item) => item.kind === "worktree" && item.path === fs.realpathSync(orphan)), JSON.stringify(list.body.orphans));
+  assert(!list.body.orphans.some((item) => item.path === fs.realpathSync(wt)), "a worktree da execução virou órfã");
+});
+
+test("merge-check aceita --tolerated depois do veredito", () => {
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const repo = makeRepo("merge-tolerado");
+  const opts = ["--repo", repo, "--run", "mt"];
+  const wt = run(["prepare", "--repo", repo, "--task", task(repo, { id: "mt" })], env).body.run.worktree;
+  assert(run(["start", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
+  git(wt, ["add", "from-executor.txt"]);
+  git(wt, commitAs(["commit", "-m", "feito"]));
+  assert(run(["verify", ...opts]).status === 0, "verify");
+  assert(run(["verdict", ...opts, "--accepted", "yes"]).status === 0, "verdict");
+  fs.mkdirSync(path.join(repo, ".kondo", "cards"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".kondo", "cards", "nota.md"), "do coordenador\n");
+  const asked = run(["merge-check", ...opts]);
+  assert(asked.body.error === "tolerated_ack_required" && asked.body.tolerated_hash, JSON.stringify(asked.body));
+  const merged = run(["merge-check", ...opts, "--tolerated", asked.body.tolerated_hash]);
+  assert(merged.status === 0 && merged.body.ok_to_merge, JSON.stringify(merged.body));
+});
+
+test("ask: resposta vazia é erro, --check não reserva o job e o modelo efetivo sai do JSONL", () => {
+  const codex = writeFake("ok");
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy };
+  run(["probe", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("ask-vazio");
+  const base = ["ask", "--repo", repo, "--executor", "codex", "--model", "gpt-6.2-sol", "--question", "-"];
+  const empty = run(base, { ...env, FAKE_MODE: "empty" }, "Qual?");
+  assert(empty.status === 1 && empty.body.error === "empty_answer" && !empty.body.answer_ok, JSON.stringify(empty.body));
+  const checked = run([...base, "--check", "--job", "job-livre"], env, "Qual?");
+  assert(checked.status === 0 && checked.body.check, JSON.stringify(checked.body));
+  const real = run([...base, "--job", "job-livre"], { ...env, FAKE_MODE: "ok" }, "Qual?");
+  assert(real.status === 0 && real.body.answer_ok && real.body.job_id === "job-livre", JSON.stringify(real.body));
+  const agyAsk = run(["ask", "--repo", repo, "--executor", "antigravity", "--model", "gemini-4-neon", "--question", "-", "--job", "modelo-efetivo"], env, "Qual?");
+  assert(agyAsk.status === 0, JSON.stringify(agyAsk.body));
+  const job = run(["status", "--job", "modelo-efetivo"]).body.job;
+  assert(job.participants[0].effective_model === "gemini-4-neon-high", JSON.stringify(job.participants));
+});
+
+test("repositório com submódulo: plan e run avisam que a worktree vem sem ele", () => {
+  const sub = makeRepo("sub-lib");
+  const repo = makeRepo("com-sub");
+  git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "lib"]);
+  git(repo, commitAs(["commit", "-q", "-m", "submódulo"]));
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "subm" })], env);
+  assert(planned.status === 0 && planned.body.warnings?.some((item) => item.includes("lib")), JSON.stringify(planned.body).slice(0, 600));
+  const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(result.status === 0 && result.body.warnings?.some((item) => /Submódulos vazios.*lib/.test(item)), JSON.stringify(result.body).slice(0, 600));
+});
+
+test("brief_path saiu do contrato e critério lento vira acceptance_timeout", () => {
+  const repo = makeRepo("contrato-p1");
+  const briefPath = run(["plan", "--repo", repo, "--task", task(repo, { id: "bp", brief: undefined, brief_path: "/etc/hosts" })]);
+  assert(briefPath.status === 2 && /brief_path/.test(briefPath.body.error), JSON.stringify(briefPath.body));
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_CHECK_TIMEOUT_SEC: "1" };
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "lento", acceptance: [["sleep", "5"]] })], env);
+  const result = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(result.body.error === "acceptance_timeout" && /sleep/.test(result.body.next_action) && result.body.run.verification.checks[0].timed_out, JSON.stringify(result.body).slice(0, 800));
+});
+
+test("aprovação do amend sobrevive a uma coleta no meio", () => {
+  const repo = makeRepo("amend-coleta");
+  const args = ["--repo", repo, "--run", "amc"];
+  const wt = run(["prepare", "--repo", repo, "--task", task(repo, { id: "amc", executor: "claude" })]).body.run.worktree;
+  assert(run(["note-write", ...args]).status === 0, "note-write");
+  fs.writeFileSync(path.join(wt, "extra.txt"), "x");
+  const cmd = ["amend", ...args, "--allow-path", "extra.txt"];
+  const approval = run(cmd).body.approval;
+  assert(run(["collect", ...args]).status === 0, "collect");
+  const granted = run([...cmd, "--approved", approval]);
+  assert(granted.status === 0 && granted.body.amendment, JSON.stringify(granted.body).slice(0, 600));
+});
+
+test("SIGINT durante o ask remove a worktree da consulta", async () => {
+  const repo = makeRepo("ask-sigint");
+  const child = spawn(process.execPath, [dispatch, "ask", "--repo", repo, "--executor", "codex", "--model", "gpt-6.2-sol", "--question", "-"], {
+    env: dispatchEnv({ ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "sleep" }), stdio: ["pipe", "ignore", "ignore"],
+  });
+  child.stdin.end("Qual?");
+  const worktrees = () => git(repo, ["worktree", "list"]).split("\n").length;
+  for (let i = 0; i < 100 && worktrees() < 2; i++) await delay(50);
+  assert(worktrees() === 2, "a consulta não abriu worktree");
+  await delay(300);
+  child.kill("SIGINT");
+  const [code] = await once(child, "exit");
+  assert(code === 130, `saiu com ${code}`);
+  assert(worktrees() === 1, "a worktree da consulta vazou");
 });

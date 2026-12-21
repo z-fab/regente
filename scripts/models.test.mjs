@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { origin, choices, resolveModel, familyOf, discover, cursorModelId, agyModelId } from "./models.mjs";
+import { origin, choices, resolveModel, familyOf, discover, cursorModelId, agyModelId, baseModel, aliasOf } from "./models.mjs";
 
 test("defaults sem versão e origem da sessão", () => {
   assert.equal(origin({}), null);
@@ -66,4 +66,16 @@ test("override sem catálogo, sem duplicar sufixo nem aceitar modelo de terceiro
   assert.equal(agyModelId("gemini-8-carbon", "max"), "gemini-8-carbon-high");
   assert.equal(agyModelId(null), null);
   assert.equal(cursorModelId(null), null);
+});
+
+test("baseModel só tira o esforço do nome no executor que o põe ali, e -max nunca é esforço", () => {
+  assert.equal(baseModel("grok-4.7-high", "cursor"), "grok-4.7");
+  assert.equal(baseModel("grok-4.7-high-fast", "cursor"), "grok-4.7");
+  assert.equal(baseModel("gemini-4-neon-xhigh", "antigravity"), "gemini-4-neon");
+  assert.equal(baseModel("gpt-6.3-max", "codex"), "gpt-6.3-max");
+  assert.equal(baseModel("gpt-6.3-high", "codex"), "gpt-6.3-high");
+  assert.equal(baseModel("opus-max", "claude"), "opus-max");
+  assert.equal(baseModel("composer-max", "cursor"), "composer-max");
+  assert.equal(aliasOf("gpt-6.3-max", "codex"), "max");
+  assert.equal(aliasOf("grok-4.7-high", "cursor"), "grok");
 });

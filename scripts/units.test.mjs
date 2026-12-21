@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { isSecret } from "./secrets.mjs";
+import { parseReport, schemaErrors, schemaErrorsFromFile } from "./report.mjs";
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "regente-units-"));
+after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+test("isSecret casa nome de arquivo ou pasta por padrão, não trecho no meio do caminho", () => {
+  for (const file of [".env", ".env.local", "app/.ENV.production", "server.pem", "tls.key", "id_rsa", "id_ed25519.pub",
+    "credentials.json", "credentials", "secrets.yaml", "secrets", "client_secret.json", ".npmrc", "cert.P12"]) {
+    assert.equal(isSecret(file), true, file);
+  }
+  for (const file of [".env.example", "docs/secretary.md", "my-secret-notes.md", "src/my_credentials_guide.md", "keyboard.js",
+    "monkey.ts", "README.md", "secretsauce.txt", "src/env.ts"]) {
+    assert.equal(isSecret(file), false, file);
+  }
+});
+
+test("parseReport pega o último relatório válido, com texto e outros objetos em volta", () => {
+  const report = { summary: "ok", findings: [{ severity: "low", file: "a.js", line: null, summary: "chave { solta", failure_scenario: "}" }] };
+  const text = `Antes {"x": 1} e então ${JSON.stringify(report)} e no fim {não é json`;
+  assert.deepEqual(parseReport(text), report);
+  const two = `${JSON.stringify({ summary: "primeiro", findings: [] })}\n${JSON.stringify({ summary: "último", findings: [] })}`;
+  assert.equal(parseReport(two).summary, "último");
+  assert.equal(parseReport("sem json"), null);
+  assert.equal(parseReport('{"summary": 1, "findings": []}'), null);
+});
+
+test("schemaErrors confere tipo, obrigatório, enum, item e campo não previsto do schema de revisão", () => {
+  const schema = path.join(here, "..", "schemas", "review-report.schema.json");
+  const good = { summary: "s", findings: [], diff_read: true, files_reviewed: ["a"], limitations: [], supplemental_sha256: null, resolutions: [] };
+  assert.deepEqual(schemaErrorsFromFile(schema, good), []);
+  const bad = { ...good, findings: [{ severity: "grave", file: "a", line: 1.5, summary: "x", failure_scenario: "y", extra: 1 }], diff_read: "sim" };
+  delete bad.resolutions;
+  const errors = schemaErrorsFromFile(schema, bad).join("\n");
+  for (const piece of ["$.resolutions: obrigatório", "$.diff_read: esperado boolean", "severity: valor fora", "line: esperado integer ou null", "extra: campo não previsto"]) {
+    assert.ok(errors.includes(piece), `${piece}\n${errors}`);
+  }
+  assert.deepEqual(schemaErrors({ type: "array" }, {}), ["$: esperado array"]);
+});
+
+test("writeRun recusa versão velha e updateRun não perde mutações concorrentes", async () => {
+  const repo = path.join(scratch, "repo");
+  fs.mkdirSync(repo);
+  spawnSync("git", ["init", "-q", repo]);
+  const stateDir = path.join(scratch, "state");
+  const script = path.join(scratch, "mutate.mjs");
+  fs.writeFileSync(script, `
+import { updateRun, writeRun, readRun } from ${JSON.stringify(path.join(here, "state.mjs"))};
+const [repo, field, times] = process.argv.slice(2);
+if (field === "init") writeRun(repo, { id: "corrida", repo, a: 0, b: 0 });
+else for (let i = 0; i < Number(times); i++) updateRun(repo, "corrida", (run) => ({ ...run, [field]: run[field] + 1 }));
+`);
+  const env = { ...process.env, ORCHESTRATOR_STATE_DIR: stateDir };
+  assert.equal(spawnSync(process.execPath, [script, repo, "init"], { env }).status, 0);
+  const workers = ["a", "b"].map((field) => spawn(process.execPath, [script, repo, field, "25"], { env, stdio: "inherit" }));
+  const codes = await Promise.all(workers.map((child) => once(child, "exit").then(([code]) => code)));
+  assert.deepEqual(codes, [0, 0]);
+  const probe = path.join(scratch, "probe.mjs");
+  fs.writeFileSync(probe, `
+import { writeRun, readRun } from ${JSON.stringify(path.join(here, "state.mjs"))};
+const repo = process.argv[2];
+const run = readRun(repo, "corrida");
+let stale = "aceitou";
+try { writeRun(repo, { ...run, rev: run.rev - 1, a: -1 }); } catch (error) { stale = error.code; }
+console.log(JSON.stringify({ run: readRun(repo, "corrida"), stale }));
+`);
+  const out = JSON.parse(spawnSync(process.execPath, [probe, repo], { env, encoding: "utf8" }).stdout);
+  assert.equal(out.run.a, 25);
+  assert.equal(out.run.b, 25);
+  assert.equal(out.run.rev, 51);
+  assert.equal(out.stale, "run_changed_since_snapshot");
+});

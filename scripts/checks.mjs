@@ -57,18 +57,27 @@ function isolated(argv, cwd, tmp) {
   throw new Error("Verificação isolada indisponível neste sistema.");
 }
 
+// Prazo de cada critério (ORCHESTRATOR_CHECK_TIMEOUT_SEC muda; o padrão é 300 s).
+export function checkTimeoutSec(env = process.env) {
+  const value = Number(env.ORCHESTRATOR_CHECK_TIMEOUT_SEC);
+  return Number.isFinite(value) && value > 0 ? value : 300;
+}
+
 export function runChecks(run) {
   const cwd = fs.realpathSync(run.worktree);
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "regente-check-")));
   const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, CI: "true", LANG: process.env.LANG };
+  const timeout = checkTimeoutSec() * 1000;
   const checks = [];
   try {
     for (const argv of run.acceptance) {
       const [bin, ...args] = isolated(argv, cwd, tmp);
       const start = Date.now();
-      const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout: 300000, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 });
-      const detail = result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);
-      checks.push({ argv, exit_code: result.status, duration_ms: Date.now() - start, ...(result.status !== 0 && { detail }) });
+      const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 });
+      // Estourar o prazo é falha do critério, não da sandbox.
+      const timedOut = result.error?.code === "ETIMEDOUT";
+      const detail = timedOut ? `Passou do prazo de ${timeout / 1000} s e foi encerrado.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);
+      checks.push({ argv, exit_code: result.status, duration_ms: Date.now() - start, ...(timedOut && { timed_out: true }), ...(result.status !== 0 && { detail }) });
       if (result.status !== 0) break;
     }
     return checks;

@@ -147,25 +147,31 @@ function newer(a, b) {
 }
 const VENDOR = new Set(["gpt", "gemini", "claude", "codex"]);
 
-// Id sem o sufixo de esforço do Cursor e do Antigravity (grok-4.7-high -> grok-4.7).
-export function baseModel(id) {
-  return String(id).replace(/-fast$/, "").replace(suffix, "");
+// Id sem o sufixo de esforço, só nos executores que põem o esforço no nome (grok-4.7-high -> grok-4.7
+// no Cursor, gemini-4-neon-high -> gemini-4-neon no Antigravity). Nos outros, -max é parte do id.
+// O esforço no nome vai até xhigh (max vira xhigh no id): -max nunca é sufixo de esforço.
+const nameEffort = /-(low|medium|high|xhigh)$/;
+export function baseModel(id, executor) {
+  if (executor === "cursor") return String(id).replace(/-fast$/, "").replace(nameEffort, "");
+  if (executor === "antigravity") return String(id).replace(nameEffort, "");
+  return String(id);
 }
 
 // Apelido: a última palavra do id que não é número nem fabricante (gpt-6.2-astra -> astra,
 // grok-4.7 -> grok, gemini-4-neon -> neon).
-export function aliasOf(id) {
-  const words = baseModel(id).split("-").filter((w) => w && !/^\d/.test(w) && !VENDOR.has(w));
-  return words.length ? words[words.length - 1] : baseModel(id);
+export function aliasOf(id, executor) {
+  const base = baseModel(id, executor);
+  const words = base.split("-").filter((w) => w && !/^\d/.test(w) && !VENDOR.has(w));
+  return words.length ? words[words.length - 1] : base;
 }
 
 // Catálogo atual: Claude e Codex conhecidos, Cursor e Antigravity pela CLI.
 export function catalog(bins) {
   const entries = [];
   const add = (executor, id) => {
-    const model = baseModel(id);
+    const model = baseModel(id, executor);
     if (entries.some((e) => e.executor === executor && e.model === model)) return;
-    entries.push({ executor, model, alias: aliasOf(model), family: familyOf(executor, model), available: Boolean(bins[executor]) });
+    entries.push({ executor, model, alias: aliasOf(model, executor), family: familyOf(executor, model), available: Boolean(bins[executor]) });
   };
   for (const id of CLAUDE_MODELS) add("claude", id);
   const codex = codexModels();

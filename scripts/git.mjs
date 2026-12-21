@@ -1,0 +1,33 @@
+import { spawnSync } from "node:child_process";
+
+// Diff com imagem passa fácil de 1 MB, o limite padrão do spawnSync, e aí o git sai sem mensagem.
+export const MAX_BUFFER = 1024 * 1024 * 1024;
+
+export function gitFailure(args, result) {
+  const text = String(result.stderr || "").trim() || String(result.stdout || "").trim();
+  if (result.error) return `git ${args.join(" ")}: ${result.error.code || result.error.message}${text ? `: ${text}` : ""}`;
+  return text || `git ${args.join(" ")} falhou (código ${result.status})`;
+}
+
+export function gitEnv(extra = process.env) {
+  const clean = { ...extra, GIT_OPTIONAL_LOCKS: "0" };
+  delete clean.GIT_DIR;
+  delete clean.GIT_WORK_TREE;
+  if (extra === process.env) delete clean.GIT_INDEX_FILE;
+  return clean;
+}
+
+export function runGit(cwd, args, env = process.env) {
+  const result = spawnSync("git", args, { cwd, env: gitEnv(env), encoding: "utf8", maxBuffer: MAX_BUFFER });
+  if (result.status !== 0) throw new Error(gitFailure(args, result));
+  return result.stdout;
+}
+
+export function gitOk(cwd, args) {
+  const result = spawnSync("git", args, { cwd, env: gitEnv(), encoding: "utf8" });
+  return result.status === 0;
+}
+
+export function repoTop(repo) {
+  return runGit(repo, ["rev-parse", "--show-toplevel"]).trim();
+}

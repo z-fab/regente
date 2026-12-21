@@ -9,7 +9,7 @@ O [skill](skills/regente/SKILL.md) orienta o agente. A CLI interna recebe JSON p
 ## Como funciona
 
 - A escolha automática consulta os catálogos de Cursor e Antigravity, usa aliases Claude e respeita o padrão da CLI do Codex. Modelos explícitos são validados pelo provedor. Variantes pagas exigem autorização específica. O plano mostra o saldo de quatro tentativas por tarefa. A única tentativa extra por tarefa via `amend` exige nova aprovação no chat.
-- O agente pode reutilizar dependências ignoradas pelo Git com `setup.symlink` ou copiar arquivos locais regulares com `setup.link`. Não inclua segredos. O setup por comando exige aprovação explícita e roda no ambiente do coordenador.
+- O agente pode reutilizar dependências ignoradas pelo Git com `setup.symlink` ou copiar arquivos locais ignorados pelo Git com `setup.link`. Não inclua segredos. O setup por comando exige aprovação explícita e roda no ambiente do coordenador.
 - A verificação executa os comandos aprovados na worktree com ambiente reduzido, rede bloqueada e restrições de escrita. Exige `sandbox-exec` no macOS ou `bwrap` no Linux. Se não puder isolar, o aceite fica bloqueado. Essas restrições não impedem toda leitura do sistema de arquivos. Use apenas projetos e comandos confiáveis.
 - Mudanças de risco exigem revisão de outra família sobre o diff atual. A checagem de caminhos complementa a avaliação do agente. O usuário continua responsável por autorizar o compartilhamento com provedores e a integração.
 - Estado e logs ficam em `~/.local/share/regente/state` ou no diretório anterior `~/.claude/orchestrator-state` quando já existe. Execuções antigas podem ser consultadas. Novas escritas exigem um plano do Regente. As worktrees novas ficam em `~/.local/share/regente/worktrees`.
