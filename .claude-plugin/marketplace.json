@@ -1,0 +1,21 @@
+{
+  "name": "regente",
+  "owner": {
+    "name": "Fabricio Zillig"
+  },
+  "metadata": {
+    "description": "Marketplace do plugin regente.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "regente",
+      "description": "Delega tarefas entre Claude, Cursor, Codex e Antigravity. Verifica o resultado na worktree e resume a entrega no chat.",
+      "version": "0.11.1",
+      "author": {
+        "name": "Fabricio Zillig"
+      },
+      "source": "./"
+    }
+  ]
+}
