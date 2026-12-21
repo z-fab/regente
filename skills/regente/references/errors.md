@@ -153,3 +153,17 @@ Cada comando responde um JSON no stdout.
 | `not_a_repository` | Passe em `--repo` a pasta de um repositório git. |
 | `git_failed` | Leia a mensagem do git. |
 | `command_failed`, `internal_error` | Falha sem código próprio. Leia `message` e o log. |
+
+## Avisos
+
+Vêm em `warnings` e não mudam o resultado.
+
+- `hidden_tests_readable`: a CLI em `executor` não impede a leitura do estado, onde ficam os testes ocultos. Apague os `source` depois do `plan`; se o sigilo for essencial, use o Claude pela CLI.
+- `hidden_test_in_checkout`: o `source` está no checkout principal. Tire-o de lá antes do `run`.
+- `acceptance_file_not_listed`: um critério cita um arquivo da base coberto só pela pasta. Se o executor deve alterá-lo, liste o caminho exato em `allowed_paths`.
+- `acceptance_passes_on_base`: o critério já passa sem a mudança e não prova que a tarefa foi feita.
+- `scope_overlap`: outra execução aberta mexe nos mesmos caminhos.
+- `submodules_missing`, `submodules_empty`: a worktree vem sem os submódulos. Se a tarefa precisar deles, inicialize-os no `setup.command`.
+- `candidates_cost`: o best-of-n gasta a cota de uma execução por candidato. Diga isso ao pedir o ok.
+- `default_ignored`: um padrão da config não pôde ser usado.
+- `review_independence`: a revisão foi feita pela mesma família ou pelo mesmo modelo do autor.

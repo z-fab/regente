@@ -1,8 +1,8 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fail } from "./output.mjs";
+import { boxesDir, dropBox, ensureDir, runWorktreesDir, scratchRoot, stateRoot } from "./state.mjs";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
 const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
@@ -88,20 +88,43 @@ export function reviewRequired(run, paths) {
   return run.risk === "high" || paths.some(p => /(^|[._/-])(auth|security|permissions?|migrations?|payments?|billing|wallet|secrets?|credentials?|prod|production)([._/-]|$)/i.test(p));
 }
 
-// Os comandos vêm do plano aprovado e rodam sem shell implícito. Se o isolamento
-// do sistema não estiver disponível, nenhuma validação ganha um passe livre.
-function isolated(argv, cwd, tmp) {
-  if (process.platform === "darwin") {
-    const allow = [cwd, tmp].map(dir => "(subpath " + JSON.stringify(dir) + ")").join(" ");
-    const policy = "(version 1)(allow default)(deny network*)(deny file-write*)" +
-      "(allow file-write* " + allow + " (literal \"/dev/null\"))(deny file-write* (subpath " + JSON.stringify(path.join(cwd, ".git")) + "))";
+const within = (file, dir) => file === dir || file.startsWith(dir + path.sep);
+
+// Os comandos vêm do plano aprovado e rodam sem shell implícito. Se o isolamento do sistema não estiver
+// disponível, nenhuma validação ganha um passe livre. O código do executor roda aqui: `closed` são as
+// pastas e os arquivos que ele não lê (só `cwd` e `tmp` reabrem dentro deles). Com `hidden`, fecha também
+// o que passaria um teste oculto de uma rodada para a outra: memória compartilhada, preferências, área de
+// transferência e a lista de processos, onde um processo que sobrou poderia expor o conteúdo. No Linux os
+// namespaces já separam isso.
+export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform = process.platform }) {
+  if (platform === "darwin") {
+    const rule = (kind, dirs) => dirs.map((dir) => ` (${kind} ${JSON.stringify(dir)})`).join("");
+    // Resolver o caminho real de cwd exige o stat das pastas acima dele, mas não a listagem.
+    const above = [];
+    for (const open of [cwd, tmp]) {
+      for (let dir = path.dirname(open); closed.some((item) => within(dir, item)); dir = path.dirname(dir)) above.push(dir);
+    }
+    const policy = "(version 1)(allow default)(deny network*)(deny job-creation)(deny lsopen)(deny appleevent-send)" +
+      `(deny file-write*)(allow file-write*${rule("subpath", [cwd, tmp])} (literal "/dev/null"))(deny file-write*${rule("subpath", [path.join(cwd, ".git")])})` +
+      (closed.length ? `(deny file-read*${rule("subpath", closed)})(allow file-read*${rule("subpath", [cwd, tmp])})` : "") +
+      (above.length ? `(allow file-read-metadata${rule("literal", above)})` : "") +
+      (hidden ? "(deny ipc-posix-shm-write*)(deny ipc-sysv*)(deny user-preference-write)(deny mach-lookup (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.sysmond\"))" +
+        "(deny process-info*)(allow process-info* (target self))(deny signal)(allow signal (target same-sandbox))(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))" : "");
     return ["/usr/bin/sandbox-exec", "-p", policy, ...argv];
   }
-  if (process.platform === "linux") {
-    return ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+  if (platform === "linux") {
+    const hide = closed.flatMap((item) => (fs.statSync(item).isDirectory() ? ["--tmpfs", item] : ["--ro-bind", "/dev/null", item]));
+    return ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", ...hide,
       "--bind", cwd, cwd, "--ro-bind", path.join(cwd, ".git"), path.join(cwd, ".git"), "--bind", tmp, tmp, "--chdir", cwd, "--", ...argv];
   }
   fail("verification_unavailable", "Verificação isolada indisponível neste sistema.", { exit: 8 });
+}
+
+// O que os critérios não leem: todo o estado, as cópias e os temporários de outras rodadas, as outras
+// worktrees do repositório e os arquivos de onde vieram os testes ocultos.
+function closedPaths(run) {
+  const sources = (run.tests?.hidden || []).map((item) => path.resolve(run.repo, item.source));
+  return [stateRoot(), scratchRoot(), runWorktreesDir(run.repo), ...sources].filter((item) => fs.existsSync(item)).map((item) => fs.realpathSync(item));
 }
 
 // Prazo de cada critério (ORCHESTRATOR_CHECK_TIMEOUT_SEC muda; o padrão é 300 s).
@@ -116,13 +139,17 @@ export const sandboxFailed = check => !check.timed_out && (check.exit_code === n
 // Para no primeiro critério que falha; com `all`, roda todos.
 export function runChecks(run, { all = false } = {}) {
   const cwd = fs.realpathSync(run.worktree);
-  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "regente-check-")));
+  // Na pasta da execução: se ela morrer no meio, o temporário sai junto com as cópias.
+  const dir = boxesDir(run.repo, run.id);
+  ensureDir(dir);
+  const tmp = fs.mkdtempSync(path.join(dir, "check-"));
   const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, CI: "true", LANG: process.env.LANG };
   const timeout = checkTimeoutSec() * 1000;
   const checks = [];
+  const box = { cwd, tmp, closed: closedPaths(run), hidden: Boolean(run.tests?.hidden?.length) };
   try {
     for (const argv of run.acceptance) {
-      const [bin, ...args] = isolated(argv, cwd, tmp);
+      const [bin, ...args] = isolated(argv, box);
       const start = Date.now();
       const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 });
       // Estourar o prazo é falha do critério, não da sandbox.
@@ -133,6 +160,6 @@ export function runChecks(run, { all = false } = {}) {
     }
     return checks;
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    dropBox(tmp);
   }
 }

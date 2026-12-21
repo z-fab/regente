@@ -6,11 +6,11 @@ import { inScope, overlapsScope, runChecks, sandboxFailed } from "./checks.mjs";
 import { MAX_BUFFER, gitEnv, gitFailure, runGit } from "./git.mjs";
 import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
-import { ensureDir, repoKey } from "./state.mjs";
+import { boxesDir, dropBox, ensureDir, repoKey } from "./state.mjs";
 
 // Testes do coordenador (tests.visible e tests.hidden) e a execução dos critérios com eles. Os ocultos
-// ficam só no estado e em cópias descartáveis, também no estado: nunca na worktree do executor, no
-// prompt, no feedback, no banco de objetos do git nem no patch entregue.
+// ficam só no estado e em cópias descartáveis, numa raiz temporária fora dele: nunca na worktree do
+// executor, no prompt, no feedback, no banco de objetos do git nem no patch entregue.
 
 const LIMIT = 5 * 1024 * 1024;
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
@@ -199,24 +199,6 @@ export function tamperError(run, diff) {
     || found("acceptance_tampered", protectedCriteria(run.repo, run.base_sha, run, diff.paths).filter((file) => !hidden.some((item) => same(file, item.target))));
 }
 
-export function boxesDir(repo, id) {
-  return path.join(repoKey(repo).dir, "boxes", id);
-}
-
-function removeTree(dir) {
-  try {
-    fs.rmSync(dir, { recursive: true, force: true });
-  } catch {
-    // Pasta sem permissão de escrita (cache de módulos, por exemplo).
-    spawnSync("chmod", ["-R", "u+w", dir]);
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-export function dropBoxes(repo, id) {
-  removeTree(boxesDir(repo, id));
-}
-
 // Grava dentro da cópia sem seguir link: um link ou arquivo no meio do caminho dá lugar a uma pasta.
 function place(box, rel, data, executable) {
   const parts = rel.split("/");
@@ -252,7 +234,7 @@ function makeBox(run, source, ref, withHidden) {
     if (withHidden) for (const item of hiddenOf(run)) place(box, item.target, readHidden(run.repo, item), item.executable);
     return box;
   } catch (error) {
-    removeTree(box);
+    dropBox(box);
     throw error;
   }
 }
@@ -279,7 +261,7 @@ export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = fal
     const after = fingerprint(run, box, gitDir);
     mutated = [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).sort();
   } finally {
-    removeTree(box);
+    dropBox(box);
   }
   const index = checks.findIndex((check) => check.exit_code !== 0);
   const failed = checks[index];
@@ -289,12 +271,12 @@ export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = fal
   else {
     const plain = makeBox(run, source, ref, false);
     try {
-      const again = runChecks({ worktree: plain, acceptance: run.acceptance.slice(0, index + 1).filter((argv) => !citesHidden(run, argv)) });
+      const again = runChecks({ ...run, worktree: plain, acceptance: run.acceptance.slice(0, index + 1).filter((argv) => !citesHidden(run, argv)) });
       const visible = again.find((check) => check.exit_code !== 0 && !sandboxFailed(check));
       if (visible) failed.visible = { argv: visible.argv, exit_code: visible.exit_code, detail: visible.detail };
       else failed.hidden = true;
     } finally {
-      removeTree(plain);
+      dropBox(plain);
     }
   }
   return { checks, mutated };

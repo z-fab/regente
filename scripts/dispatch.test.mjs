@@ -2224,6 +2224,7 @@ test("supervisor na fase de verificação conta como execução ativa, e o cance
   assert(cli(["cancel", ...opts]).body.run.status === "cancelled");
   await until(() => !alive(pid), "fim do supervisor");
   assert(!spawnSync("/bin/ps", ["-axo", "command="], { encoding: "utf8" }).stdout.split("\n").some((line) => line.includes(gate)), "um critério ficou rodando");
+  strict.deepEqual(fs.readdirSync(scratchDir).filter((file) => file.endsWith("-fsv-run")), [], "sobrou temporário de critério");
   fs.writeFileSync(gate, "");
   assert(cli(["verify", ...opts]).status === 0);
 });
@@ -2452,6 +2453,8 @@ function testedRepo(name) {
   return { repo, source, tests: { visible: ["tests/visivel.sh"], hidden: [{ source, target: "tests/borda.oculto.sh" }] } };
 }
 
+// Raiz das cópias descartáveis e dos temporários dos critérios.
+const scratchDir = path.join(fs.realpathSync(os.tmpdir()), `regente-${process.getuid()}`);
 const LEAKS = /borda\.oculto|SEGREDO-DO-TESTE-OCULTO|grep -q borda/;
 // O critério que não cita o oculto (roda tudo da pasta) e o que o cita.
 const RUN_ALL = ["sh", "-c", "for t in tests/*.sh; do sh $t || exit 1; done"];
@@ -2471,7 +2474,7 @@ test("teste oculto: o executor nunca o vê na worktree, no prompt nem no feedbac
     assert(failed.hidden === true && /SEGREDO-DO-TESTE-OCULTO/.test(failed.detail), JSON.stringify(failed));
     const wt = first.body.run.worktree;
     assert(!fs.existsSync(path.join(wt, "tests", "borda.oculto.sh")), "o oculto ficou na worktree");
-    assert(!fs.existsSync(path.join(path.dirname(path.dirname(first.body.run.log_stdout)), "boxes", name)) || !fs.readdirSync(path.join(path.dirname(path.dirname(first.body.run.log_stdout)), "boxes", name)).length, "sobrou cópia");
+    strict.deepEqual(fs.readdirSync(scratchDir).filter((file) => file.endsWith(`-${name}`)), [], "sobrou cópia");
     // A nota da recusa também passa pelo filtro.
     assert(decide([...opts, "--accepted", "no", "--notes", "Falta a borda: veja tests/borda.oculto.sh, que faz grep -q borda soma.txt"]).status === 0);
     const second = run(["run", ...opts], { ...env, FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n" }) });
@@ -2489,6 +2492,88 @@ test("teste oculto: o executor nunca o vê na worktree, no prompt nem no feedbac
     const planned = cli(["review", ...opts, "--executor", "claude"], { CLAUDECODE: "1" });
     assert(!LEAKS.test(fs.readFileSync(planned.body.handoff.prompt_file, "utf8")), "o revisor recebeu o nome do oculto");
   }
+});
+
+// Um critério que roda o código do executor (sonda.sh) e o feedback que volta da falha dele.
+function probed(name, script, { hidden = true, acceptance = [["sh", "sonda.sh"]] } = {}) {
+  const { repo, tests } = testedRepo(name);
+  const calls = path.join(scratch, `${name}.jsonl`);
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "sonda.sh": script }) };
+  const contract = { id: name, allowed_paths: ["sonda.sh"], acceptance, ...(hidden && { tests }) };
+  const first = run(["run", "--repo", repo, "--approved", approve(repo, contract, env)], env);
+  run(["run", "--repo", repo, "--run", name], env);
+  return { repo, check: first.body.run.verification.checks.at(-1), input: readCalls(calls)[1].input };
+}
+
+test("o código do executor não lê o estado, as cópias de outras rodadas nem as worktrees irmãs", () => {
+  const state = path.join(fs.realpathSync(scratch), "state");
+  const worktrees = path.join(fs.realpathSync(scratch), "worktrees");
+  const secret = Buffer.from("SEGREDO-DO-TESTE-OCULTO").toString("base64").slice(4, -4);
+  const other = path.join(scratchDir, `outra-${process.pid}`);
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, "oculto.sh"), "outra rodada\n");
+  try {
+    for (const hidden of [true, false]) {
+      const name = hidden ? "sonda-oculto" : "sonda-sem";
+      // Lê tudo o que alcança e imprime em base64, que o filtro do feedback não reconhece.
+      const { repo, check, input } = probed(name, `
+for f in ${state}/*/hidden/* ${state}/*/plans/* ${state}/*/runs/* ${scratch}/${name}-fonte/*; do [ -f "$f" ] && echo "LEU $f"; done
+cat ${state}/${name}-*/hidden/* ${scratch}/${name}-fonte/* 2>/dev/null | base64
+ls ${state} ${scratchDir} ${worktrees}/* 2>/dev/null && echo LISTOU
+cat ${other}/oculto.sh 2>/dev/null && echo LEU-IRMA
+git log --oneline -1 >/dev/null && git status --short >/dev/null && echo GIT-OK
+pwd -P
+exit 3
+`, { hidden });
+      assert(fs.readdirSync(state).some((dir) => dir.startsWith(`${name}-`) && fs.existsSync(path.join(state, dir, "plans"))), "a sonda não mirou o estado");
+      const seen = check.visible?.detail ?? check.detail;
+      assert(/GIT-OK/.test(seen), JSON.stringify(check));
+      for (const text of [check.detail, seen, input]) {
+        assert(!/LEU \S*state|LISTOU|LEU-IRMA/.test(text), text);
+        if (hidden) assert(!/LEU/.test(text) && !text.includes(secret), text);
+      }
+      assert(input.includes("GIT-OK"), input);
+      assert(!seen.includes(state) && fs.existsSync(repo), seen);
+    }
+  } finally {
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+});
+
+test("o que o código do executor grava na rodada com ocultos não chega à rodada sem eles", () => {
+  const drop = path.join(scratch, "ponte.txt");
+  // Na rodada com ocultos espalha o conteúdo; na outra, procura o que ficou.
+  const { check, input } = probed("sonda-ponte", `
+places="ponte.txt ../ponte.txt $TMPDIR/ponte.txt $TMPDIR/../ponte.txt $HOME/ponte.txt /tmp/regente-ponte-${process.pid}.txt ${drop} node_modules/ponte.txt"
+if [ -f tests/borda.oculto.sh ]; then
+  data=$(base64 < tests/borda.oculto.sh | tr -d '\\n')
+  for p in $places; do (echo "ACHEI $data" > $p) 2>/dev/null; done
+  (exec -a "ACHEI-$data" sleep 20) >/dev/null 2>&1 &
+  echo gravou; exit 3
+fi
+cat $places 2>/dev/null
+find ${scratchDir} -name ponte.txt 2>/dev/null
+pgrep -fl ACHEI 2>/dev/null
+echo limpa; exit 3
+`, { acceptance: [["bash", "sonda.sh"]] });
+  assert(/gravou/.test(check.detail) && check.visible.detail === "limpa", JSON.stringify(check));
+  assert(input.includes("limpa") && !/ACHEI/.test(input), input);
+  assert(!fs.existsSync(drop) && !fs.existsSync(`/tmp/regente-ponte-${process.pid}.txt`), "gravou fora da cópia");
+});
+
+test("hidden_tests_readable avisa, por executor, qual CLI consegue ler o estado", () => {
+  const { repo, tests } = testedRepo("aviso-leitura");
+  const warned = (extra, env = {}) => {
+    const planned = cli(["plan", "--repo", repo, "--task", task(repo, { id: "avl", allowed_paths: ["soma.txt"], ...extra })], env);
+    assert(planned.status === 0, JSON.stringify(planned.body));
+    return (planned.body.warnings || []).filter((item) => item.code === "hidden_tests_readable").map((item) => item.executor);
+  };
+  strict.deepEqual(warned({ executor: "codex", tests }), ["codex"]);
+  strict.deepEqual(warned({ executor: "codex", tests: { visible: tests.visible } }), []);
+  strict.deepEqual(warned({ executor: "claude", tests }, { CLAUDECODE: "" }), []);
+  strict.deepEqual(warned({ executor: "claude", tests }, { CLAUDECODE: "1" }), ["claude"]);
+  strict.deepEqual(warned({ executor: undefined, candidates: ["codex:gpt-5", "claude:opus", "cursor:composer-2"], tests }, { CLAUDECODE: "" }), ["codex", "cursor"]);
 });
 
 test("com testes ocultos, a falha que também acontece sem eles chega ao executor com a saída limpa", () => {
@@ -2643,8 +2728,8 @@ test("o Claude executor não lê o estado do repositório, onde ficam os testes 
   const args = JSON.parse(fs.readFileSync(out, "utf8"));
   const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
   const state = path.dirname(path.dirname(fs.realpathSync(done.body.run.log_stdout)));
-  strict.deepEqual(settings.sandbox.filesystem.denyRead, [state]);
-  strict.deepEqual(settings.permissions.deny, [`Read(/${state}/**)`]);
+  strict.deepEqual(settings.sandbox.filesystem.denyRead, [state, scratchDir]);
+  strict.deepEqual(settings.permissions.deny, [`Read(/${state}/**)`, `Read(/${scratchDir}/**)`]);
   assert(!LEAKS.test(JSON.stringify(args)), "os argumentos citam o oculto");
 });
 

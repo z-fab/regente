@@ -11,14 +11,14 @@ import { fileURLToPath } from "node:url";
 import { origin, familyOf, independence, INDEPENDENCE, cursorModelId, agyModelId, modelsOf, validModel, EXECUTORS, LEVELS } from "./models.mjs";
 import { loadConfig, forbidden, parseSpec, globalFile, writeConfig, readConfigFile, REPO_FILE } from "./config.mjs";
 import { checkTask, runChecks, checkTimeoutSec, scopeError, reviewRequired, inScope, overlapsScope, sandboxFailed } from "./checks.mjs";
-import { contentHash, storeTests, runCriteria, tamperError, protectedCriteria, criterionName, criteriaLines, feedbackChecks, redact, dropBoxes } from "./acceptance.mjs";
+import { contentHash, storeTests, runCriteria, tamperError, protectedCriteria, criterionName, criteriaLines, feedbackChecks, redact } from "./acceptance.mjs";
 import { rankCandidates } from "./group.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrorsFromFile } from "./report.mjs";
 import { MAX_BUFFER, gitFailure, gitEnv, runGit, gitOk, repoTop } from "./git.mjs";
 import { MESSAGES, commandsFor, complete, errorResult, fail, next, quote, step } from "./output.mjs";
 import { stateRoot, repoKey, ensureDir, validId, readText, sleepMs, runPath, readRun, writeRun, updateRun, runsFor,
-  processStamp, dispatcherStamp, pidAlive, acquireLock, withLock } from "./state.mjs";
+  processStamp, dispatcherStamp, pidAlive, acquireLock, withLock, runWorktreesDir, scratchRoot, boxesDir, dropBox, dropBoxes } from "./state.mjs";
 import { readJob, writeJob, dropJob, jobsFor, withJobLock, jobActive, jobDead, spawnSupervisor, killSupervised } from "./supervisor.mjs";
 
 const activeChildren = new Set();
@@ -39,19 +39,6 @@ const BINS = { claude: claudeBin, cursor: cursorBin, antigravity: agyBin, codex:
 const REVIEW_SCHEMA = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "schemas", "review-report.schema.json");
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPORT_SCHEMA = path.join(PLUGIN_ROOT, "schemas", "executor-report.schema.json");
-
-// Worktrees fora de ~/.claude: o Claude Code trata essa pasta como configuração protegida e
-// nega edição nela quando não há quem aprove (claude -p como executor).
-function worktreesRoot() {
-  return process.env.ORCHESTRATOR_WORKTREES_DIR
-    ? path.resolve(process.env.ORCHESTRATOR_WORKTREES_DIR)
-    : path.join(os.homedir(), ".local", "share", "regente", "worktrees");
-}
-
-// Pasta das worktrees de execução de um repositório (o nome leva o hash do caminho, como o estado).
-function runWorktreesDir(top) {
-  return path.join(worktreesRoot(), path.basename(repoKey(top).dir));
-}
 
 function emit(code, payload) {
   const { error, message, ...body } = complete({ code, body: payload }).body;
@@ -1087,8 +1074,9 @@ function commandFor(run, session = sessionToResume(run)) {
         schema: REPORT_SCHEMA,
         appendSystem: loadRole("build"),
         addDirs: run.context_dir ? [run.context_dir] : [],
-        // O estado do repositório guarda os testes ocultos, os planos e as saídas dos critérios.
-        denyRead: [fs.realpathSync(repoKey(run.repo).dir)],
+        // O estado do repositório guarda os testes ocultos, os planos e as saídas dos critérios; a raiz
+        // temporária, as cópias com os ocultos (outro candidato pode estar em verificação).
+        denyRead: [fs.realpathSync(repoKey(run.repo).dir), scratchRoot()],
         persist: true,
         resume: session,
       }),
@@ -1358,6 +1346,12 @@ function savePlan(repo, contract) {
   return id;
 }
 
+// Só no Claude pela CLI o Regente nega ao executor a leitura do estado.
+function hiddenReadable(executors) {
+  return [...new Set(executors)].filter((executor) => executor !== "claude" || insideClaudeCode()).map((executor) => ({ code: "hidden_tests_readable", executor,
+    message: `${executor === "claude" ? "O subagente do Claude Code" : `A CLI ${executor}`} não impede a leitura do estado do Regente, onde ficam os testes ocultos. O executor não recebe o caminho, mas pode achá-los se vasculhar o disco. Apague os source depois do plan.` }));
+}
+
 function plan(opts) {
   const { candidates, ...task } = loadTask(opts.task);
   const repo = repoTop(opts.repo || process.cwd());
@@ -1395,6 +1389,7 @@ function plan(opts) {
   const submodules = submodulePaths(repo);
   const warnings = [...configWarnings, ...(tests?.warnings || []),
     ...(submodules.length ? [{ code: "submodules_missing", paths: submodules, message: `O repositório tem submódulos (${submodules.join(", ")}): a worktree vem sem eles. Se a tarefa precisar desse código, use setup.command com git submodule update --init.` }] : []),
+    ...(tests?.tests.hidden.length ? hiddenReadable(choices.map(({ spec }) => spec.executor)) : []),
     ...scopeOverlaps(repo, task.allowed_paths), ...unlistedCriteria(repo, base, task),
     ...(candidates ? [{ code: "candidates_cost", message: `Best-of-n: ${candidates.length} executores fazem a mesma tarefa, com ${candidates.length} vezes a cota de uma execução. Diga isso ao pedir o ok.` }] : [])];
   const describe = ({ spec, why }) => ({ executor: spec.executor, model: spec.model ?? "padrão da CLI", effort: spec.effort ?? "padrão da CLI", why, family: spec.family });
@@ -3648,11 +3643,13 @@ function deliver(opts) {
     const dir = path.join(repoKey(repo).dir, "deliver");
     ensureDir(dir);
     const label = `${run.id}-${crypto.randomBytes(4).toString("hex")}`;
-    const box = path.join(dir, label);
+    const box = path.join(boxesDir(repo, run.id), label);
+    ensureDir(path.dirname(box));
     const accepted = path.join(dir, `${label}.accepted.patch`);
     const tested = path.join(dir, `${label}.tested.patch`);
     const drop = () => {
       spawnSync("git", ["worktree", "remove", "--force", box], { cwd: repo, env: gitEnv(), encoding: "utf8" });
+      dropBox(box);
       for (const file of [accepted, tested]) fs.rmSync(file, { force: true });
     };
     const unregister = onExit(drop);

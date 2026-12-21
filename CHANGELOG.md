@@ -2,6 +2,12 @@
 
 ## Não lançado
 
+### Sigilo dos testes ocultos
+- A sandbox dos critérios nega a leitura de todo o estado do Regente, das outras worktrees do repositório, das cópias de outras rodadas e dos `source` dos ocultos. Antes, o código do executor podia ler o teste oculto ali e imprimi-lo na saída que volta para ele.
+- As cópias descartáveis dos critérios e do `deliver` saem do estado e ficam em `regente-<uid>`, na pasta temporária do sistema.
+- Com ocultos, a sandbox do macOS fecha também memória compartilhada, preferências, área de transferência e a lista de processos entre a rodada com eles e a sem eles. Os critérios não abrem mais apps nem criam jobs do launchd.
+- O `plan` avisa `hidden_tests_readable` quando a CLI do executor não impede a leitura do estado. `references/errors.md` ganhou a lista de avisos.
+
 ### Contrato de saída
 - Todo erro traz `error` (código estável em `snake_case`) e `message` (o texto). Saíram `hint`, `fix` e o texto livre em `error`; `detail` fica só para a saída crua do git e do setup. Os códigos estão em `references/errors.md`.
 - `next_action` é sempre `{command, why}` ou uma lista deles, com o comando completo e o `--repo` da chamada. Quando não há comando a sugerir, o campo não vem.

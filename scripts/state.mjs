@@ -19,6 +19,55 @@ export function repoKey(repo) {
   return { top, dir: path.join(stateRoot(), `${slug}-${hash}`) };
 }
 
+// Worktrees fora de ~/.claude: o Claude Code trata essa pasta como configuração protegida e
+// nega edição nela quando não há quem aprove (claude -p como executor).
+function worktreesRoot() {
+  return process.env.ORCHESTRATOR_WORKTREES_DIR
+    ? path.resolve(process.env.ORCHESTRATOR_WORKTREES_DIR)
+    : path.join(os.homedir(), ".local", "share", "regente", "worktrees");
+}
+
+// Pasta das worktrees de execução de um repositório (o nome leva o hash do caminho, como o estado).
+export function runWorktreesDir(top) {
+  return path.join(worktreesRoot(), path.basename(repoKey(top).dir));
+}
+
+// Raiz das cópias descartáveis e dos temporários dos critérios, fora do estado e só deste usuário.
+export function scratchRoot() {
+  const uid = process.getuid();
+  const dir = path.join(fs.realpathSync(os.tmpdir()), `regente-${uid}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(dir);
+  if (!stat.isDirectory() || stat.uid !== uid) fail("verification_unavailable", `${dir} não é uma pasta deste usuário. Remova-a ou mude o TMPDIR.`, { exit: 8 });
+  if (stat.mode & 0o077) fs.chmodSync(dir, 0o700);
+  return dir;
+}
+
+function removeTree(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Pasta sem permissão de escrita (cache de módulos, por exemplo).
+    spawnSync("chmod", ["-R", "u+w", dir]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Pasta das cópias e dos temporários dos critérios de uma execução.
+export function boxesDir(repo, id) {
+  return path.join(scratchRoot(), `${path.basename(repoKey(repo).dir)}-${id}`);
+}
+
+export function dropBoxes(repo, id) {
+  removeTree(boxesDir(repo, id));
+}
+
+// Apaga uma cópia e, se foi a última, a pasta da execução.
+export function dropBox(box) {
+  removeTree(box);
+  try { fs.rmdirSync(path.dirname(box)); } catch { /* Outra cópia em uso, ou já apagada. */ }
+}
+
 export function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }

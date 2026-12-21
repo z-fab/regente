@@ -6,12 +6,27 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { spawnSync } from "node:child_process";
+import { isolated } from "./checks.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrors, schemaErrorsFromFile } from "./report.mjs";
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "regente-units-"));
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+
+test("no Linux, a sandbox cobre o que está fechado antes de reabrir a cópia e o temporário da rodada", () => {
+  const closed = path.join(scratch, "fechado");
+  const cwd = path.join(closed, "copia");
+  const tmp = path.join(closed, "tmp");
+  const source = path.join(scratch, "oculto.sh");
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.writeFileSync(source, "x");
+  const args = isolated(["true"], { cwd, tmp, closed: [closed, source], platform: "linux" });
+  const at = (...part) => args.findIndex((_, i) => part.every((item, k) => args[i + k] === item));
+  assert(at("--tmpfs", closed) > at("--ro-bind", "/", "/"), args.join(" "));
+  assert(at("--ro-bind", "/dev/null", source) > 0, args.join(" "));
+  assert(at("--bind", cwd, cwd) > at("--tmpfs", closed) && at("--bind", tmp, tmp) > at("--tmpfs", closed), args.join(" "));
+});
 
 test("isSecret casa nome de arquivo ou pasta por padrão, não trecho no meio do caminho", () => {
   for (const file of [".env", ".env.local", "app/.ENV.production", "server.pem", "tls.key", "id_rsa", "id_ed25519.pub",
