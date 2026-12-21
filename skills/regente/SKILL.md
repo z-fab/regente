@@ -26,14 +26,17 @@ Resolva a raiz do plugin com `realpath "<diretório deste SKILL.md>/../.."` ou `
 2. Apresente no chat o `choice` do plano (executor, modelo, `why`, `review_required`), o escopo e os critérios. Mostre literalmente qualquer `setup.command`, que roda fora da sandbox. Só rode `run --approved <plan_id>` depois do ok; plano mudado pede nova aprovação.
 3. `run --approved` prepara a worktree, executa e verifica. Dentro do Claude Code, uma execução pelo Claude fica em `handoff`: chame a ferramenta Agent como diz `next_action` e rode `verify --run <id>` quando o subagente terminar. `run --run <id>` repete a execução na mesma worktree. `status --run <id>` traz o `next_action`; use `extend` antes do prazo se precisar.
 4. Leia o diff completo e confira os critérios. Use `review --run <id>` em mudança de risco ou a pedido; sem `--executor`, vale o padrão `review` da config. A revisão registra a independência: `cross_family`, `same_family_other_model` ou `same_model_clean_context`. `risk: high` exige pelo menos outro modelo e avisa quando não é outra família. Dentro do Claude Code, o revisor Claude volta como `handoff.prompt_file`: chame a ferramenta Agent e registre o JSON com o `record_command`. Após correção, `verify` e `review --follow-up`.
-5. Decida com `finish --run <id> --accepted yes --notes "..."` (ou `no`). Com `main_tolerated`, confira os caminhos e repita com `--tolerated <hash>`.
-6. Resuma no chat o que mudou, por quê, como foi feito, o que foi verificado e o que falta. Commit, merge, push e deploy só com autorização. Depois do commit, `finish` confere o `merge-check`; após integrar, `finish --cleanup`. Entrega sem commit: `deliver --run <id> --copy` (com `--yes` após o ok).
+5. Decida com `finish --run <id> --accepted yes --notes "..."` (ou `no`). Se o checkout principal mudou fora do escopo, a resposta traz `main_changes` e `ack_required`: confira que cada item é seu ou do usuário e repita com `--ack <ack_hash>`.
+6. Resuma no chat o que mudou, por quê, como foi feito, o que foi verificado e o que falta. Com o ok do usuário para integrar, `deliver --run <id> --yes` confere o patch aceito sobre o HEAD atual numa worktree descartável (aplica limpo e passa nos critérios) e o aplica no checkout principal, sem commit nem stage. Sem `--yes` só mostra os arquivos. O commit é seu; push e deploy só com autorização.
+7. Depois de commitar, `finish --run <id> --cleanup` (ou `cleanup --run <id> --yes --delete-branch`) remove a worktree e a branch.
+
+Fluxo: `plan` → `run` → `verify` → `review` → `finish` → `deliver` → `cleanup`.
 
 ## Consultar
 
-- `ask --question -` (pergunta por stdin) usa `--executor <e> [--model <m>]` ou o padrão `ask` da config; duas ou três entradas viram painel. Painel explícito: `--panel e:m,e:m[,e:m]` (o mesmo executor com modelos diferentes vale). `--check` valida sem rodar. Leia `answer_ok` separado de `guard_ok`. Dentro do Claude Code, cada entrada Claude volta como `handoff.prompt_file`.
+- `ask --question -` (pergunta por stdin) usa `--executor <e> [--model <m>]` ou o padrão `ask` da config; duas ou três entradas viram painel. Painel explícito: `--panel e:m,e:m[,e:m]` (o mesmo executor com modelos diferentes vale). `--check` valida sem rodar. Mudança no checkout principal durante a consulta sai em `main_changes`. Dentro do Claude Code, cada entrada Claude volta como `handoff.prompt_file`.
 - Para uma tela, passe prints com `--attach` em `review --only-attachments` ou `ask --only-attachments`. Isso não vale como revisão do código.
 
 ## Faxina
 
-`cleanup --merged --yes` pode rodar sem perguntar: só remove worktrees integradas ou vazias. Descarte de trabalho não integrado (`--discard`), branch não integrada e órfãos pedem confirmação. Guarda, escopo e recuperação: [references/contrato.md](references/contrato.md). Kondo: [references/kondo.md](references/kondo.md).
+`cleanup --merged --yes` pode rodar sem perguntar: só remove worktrees entregues, recusadas, integradas ou vazias. Execução aceita e não entregue, ou com diff, exige `--discard`, e o descarte, a branch não integrada e os órfãos pedem confirmação. Guarda, escopo e recuperação: [references/contrato.md](references/contrato.md). Kondo: [references/kondo.md](references/kondo.md).

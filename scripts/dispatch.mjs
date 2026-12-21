@@ -110,18 +110,6 @@ function activeLimits() {
   return Object.fromEntries(Object.entries(readPools()).filter(([, pool]) => !poolOpen(pool)).map(([key, pool]) => [key, { resets_at: pool.until, at: pool.at }]));
 }
 
-function porcelainEntries(text) {
-  const entries = new Map();
-  for (const line of String(text || "").split("\n")) {
-    if (line.length < 4) continue;
-    let file = line.slice(3);
-    if (file.includes(" -> ")) file = file.split(" -> ").pop();
-    file = file.replace(/^"(.*)"$/, "$1");
-    entries.set(file, line.slice(0, 2));
-  }
-  return entries;
-}
-
 // Hash do conteúdo de cada caminho sujo: sem isso, uma escrita num arquivo que já estava
 // modificado no checkout principal passaria despercebida (o status continua " M").
 function contentHash(top, file) {
@@ -145,21 +133,21 @@ function porcelainZ(text) {
     entries.set(item.slice(3), xy);
     if (xy[0] === "R" || xy[0] === "C") {
       i += 1;
-      // A origem de um rename também mudou (sumiu do lugar): sem ela, um `git mv codigo .kondo/x`
-      // apareceria só como o destino tolerado.
+      // A origem de um rename também mudou (sumiu do lugar): sem ela, um `git mv src/x fora/x`
+      // apareceria só como o destino, fora do escopo.
       if (xy[0] === "R" && parts[i]) entries.set(parts[i], "R<");
     }
   }
   return entries;
 }
 
+// Retrato interno do checkout principal: branch, HEAD, status, conteúdo e índice de cada caminho sujo.
 function snapshot(repo) {
   const top = repoTop(repo);
-  const porcelain = runGit(top, ["status", "--porcelain=v1", "--untracked-files=all"]);
   const entries = porcelainZ(runGit(top, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
   const content = {};
   for (const file of entries.keys()) content[file] = contentHash(top, file);
-  return { branch: runGit(top, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), head: runGit(top, ["rev-parse", "HEAD"]).trim(), porcelain,
+  return { branch: runGit(top, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), head: runGit(top, ["rev-parse", "HEAD"]).trim(),
     entries: Object.fromEntries(entries), content, staged: stagedBlobs(top) };
 }
 
@@ -178,121 +166,42 @@ function stagedBlobs(top) {
 
 // Pastas que ferramentas da própria sessão criam no diretório dela, que é o checkout principal
 // (o Playwright MCP grava page-*.yml e console-*.log em .playwright-mcp/). Arquivo não versionado
-// nelas não conta como escrita do executor. A tarefa pode somar outras em `guard_ignore`.
+// nelas não entra no retrato.
 const TOOL_ARTIFACT_DIRS = [".playwright-mcp/"];
 
-function guardLines(text, extra = []) {
-  const ignored = [...TOOL_ARTIFACT_DIRS, ...extra];
-  return text
-    .split("\n")
-    .filter((line) => {
-      if (!line) return false;
-      if (!line.startsWith("?? ")) return true;
-      const file = line.slice(3).replace(/^"/, "");
-      return !ignored.some((dir) => file.startsWith(dir));
-    })
-    .join("\n");
-}
-
-// O que mudou no checkout principal desde o retrato: caminhos que apareceram, sumiram ou
-// mudaram (status ou conteúdo), e se o HEAD andou.
-function snapshotEntries(snap, extra) {
-  const ignored = [...TOOL_ARTIFACT_DIRS, ...extra];
-  const all = snap.entries ? new Map(Object.entries(snap.entries)) : porcelainEntries(snap.porcelain);
+function snapshotEntries(snap) {
+  const all = new Map(Object.entries(snap.entries || {}));
   for (const [file, xy] of [...all]) {
-    if (xy === "??" && ignored.some((dir) => file.startsWith(dir))) all.delete(file);
+    if (xy === "??" && TOOL_ARTIFACT_DIRS.some((dir) => file.startsWith(dir))) all.delete(file);
   }
   return all;
 }
 
-function guardDiff(left, right, extra = [], tolerate = []) {
-  const before = snapshotEntries(left, extra);
-  const after = snapshotEntries(right, extra);
-  const added = [];
-  const removed = [];
-  const changed = [];
-  const tolerated = [];
-  // Pastas toleradas (o .kondo/ do coordenador e as de guard_tolerate): a mudança não reprova a
-  // guarda, mas fica listada para o coordenador conferir que é dele.
-  const push = (list, file) => (tolerated_(file, tolerate) ? tolerated : list).push(file);
+// Caminhos que apareceram, sumiram ou mudaram (status, conteúdo ou índice) entre dois retratos,
+// e se o HEAD ou a branch mudaram.
+function snapshotDiff(left, right) {
+  const before = snapshotEntries(left);
+  const after = snapshotEntries(right);
+  const paths = new Set();
   for (const [file, xy] of after) {
-    if (!before.has(file)) push(added, file);
-    else if (before.get(file) !== xy) push(changed, file);
-    else if (left.content && right.content && left.content[file] !== right.content[file]) push(changed, file);
-    else if (left.staged && right.staged && (left.staged[file] || "") !== (right.staged[file] || "")) push(changed, file);
+    if (!before.has(file) || before.get(file) !== xy || left.content?.[file] !== right.content?.[file] ||
+        (left.staged?.[file] || "") !== (right.staged?.[file] || "")) paths.add(file);
   }
-  for (const file of before.keys()) if (!after.has(file)) push(removed, file);
-  const headChanged = left.head !== right.head;
+  for (const file of before.keys()) if (!after.has(file)) paths.add(file);
+  const head_changed = left.head !== right.head;
   // Trocar de branch no mesmo commit não move o HEAD, mas muda o que o checkout é.
-  const branchChanged = Boolean(left.branch && right.branch && left.branch !== right.branch);
-  return {
-    clean: !headChanged && !branchChanged && !added.length && !removed.length && !changed.length,
-    head_changed: headChanged,
-    branch_changed: branchChanged,
-    added,
-    removed,
-    changed,
-    tolerated,
-  };
+  const branch_changed = Boolean(left.branch && right.branch && left.branch !== right.branch);
+  return { paths: [...paths].sort(), head_changed, branch_changed, clean: !paths.size && !head_changed && !branch_changed };
 }
 
-function tolerated_(file, tolerate) {
-  return tolerate.some((dir) => file.startsWith(dir));
-}
-
-// Pastas que o coordenador escreve enquanto o executor roda. Saem da tolerância padrão quando a
-// própria tarefa mexe nelas (aí uma escrita no principal é suspeita).
-// Só cartões, refs e cache: .kondo/project/, README.md, config e areas.md trazem regras que o
-// agente lê como instrução e continuam vigiados.
-const COORDINATOR_DIRS = [".kondo/cards/", ".kondo/refs/", ".kondo/.cache/"];
-
-function overlapsScope(dir, allowed = []) {
-  const norm = (value) => value.normalize("NFC").toLowerCase().replace(/\/$/, "");
-  const d = norm(dir);
+// O caminho está dentro de allowed_paths (pasta com / no fim, ou o próprio arquivo), sem
+// distinguir caixa nem forma Unicode: num disco sem distinção de caixa, SRC/x é src/x.
+function inScope(file, allowed = []) {
+  const norm = (value) => value.normalize("NFC").toLowerCase();
+  const f = norm(file);
   return allowed.some((item) => {
     const a = norm(item);
-    return a === d || a.startsWith(d + "/") || d.startsWith(a + "/") || a === "" || a === ".";
-  });
-}
-
-function validGuardTolerate(list, allowed = []) {
-  const extra = list === undefined ? [] : list;
-  if (!Array.isArray(extra)) throw new Error("guard_tolerate deve ser uma lista de pastas.");
-  const dirs = extra.map((dir) => {
-    if (typeof dir !== "string" || !dir.trim() || path.isAbsolute(dir) || dir.includes("\\") ||
-        dir.split("/").some((part) => part === ".." || part === "." || part === ".git") || dir.replace(/\/+$/, "") === "") {
-      throw new Error(`guard_tolerate inválido: ${dir}. Use pastas relativas, sem .., .git ou a raiz.`);
-    }
-    const norm = dir.replace(/\/+$/, "") + "/";
-    if (overlapsScope(norm, allowed)) throw new Error(`guard_tolerate cruza allowed_paths: ${dir}. Uma escrita no principal dentro do escopo não pode ser tolerada.`);
-    return norm;
-  });
-  const defaults = COORDINATOR_DIRS.filter((dir) => !overlapsScope(dir, allowed));
-  return [...new Set([...defaults, ...dirs])];
-}
-
-function runTolerate(run) {
-  return run.guard_tolerate ?? COORDINATOR_DIRS.filter((dir) => !overlapsScope(dir, run.allowed_paths || []));
-}
-
-// Caminhos sujos fora das pastas toleradas, lidos das entradas -z (os dois lados de um rename).
-function porcelainOutside(snap, tolerate) {
-  const entries = snap.entries ? Object.keys(snap.entries) : [...porcelainEntries(snap.porcelain).keys()];
-  return entries.filter((file) => !tolerated_(file, tolerate)).join("\n");
-}
-
-function snapshotsEqual(left, right, extra = []) {
-  return guardDiff(left, right, extra).clean;
-}
-
-function validGuardIgnore(list) {
-  if (list === undefined) return [];
-  if (!Array.isArray(list)) throw new Error("guard_ignore deve ser uma lista de pastas.");
-  return list.map((dir) => {
-    if (typeof dir !== "string" || ![".playwright-mcp", ".kondo/.cache", ".regente/logs"].includes(dir.replace(/\/$/, ""))) {
-      throw new Error(`guard_ignore inválido: ${dir}`);
-    }
-    return dir.endsWith("/") ? dir : `${dir}/`;
+    return a.endsWith("/") ? f.startsWith(a) || f === a.slice(0, -1) : f === a || f.startsWith(a + "/");
   });
 }
 
@@ -490,14 +399,10 @@ function resolveSha(repo, base) {
   return runGit(repo, ["rev-parse", "--verify", base || "HEAD"]).trim();
 }
 
-// Caminhos sujos do checkout principal separados pelo escopo da tarefa. Sem allowed_paths, tudo
-// conta como escopo.
-function dirtySplit(repo, ignored, allowed) {
-  const paths = [...porcelainZ(runGit(repoTop(repo), ["status", "--porcelain=v1", "-z", "--untracked-files=all"]))]
-    .filter(([file, xy]) => !(xy === "??" && [...TOOL_ARTIFACT_DIRS, ...ignored].some((dir) => file.startsWith(dir))))
-    .map(([file]) => file);
-  const scoped = Array.isArray(allowed) && allowed.length;
-  const in_scope = scoped ? paths.filter((file) => overlapsScope(file, allowed)) : paths;
+// Caminhos sujos do checkout principal separados pelo escopo da tarefa.
+function dirtySplit(repo, allowed) {
+  const paths = [...snapshotEntries({ entries: Object.fromEntries(porcelainZ(runGit(repoTop(repo), ["status", "--porcelain=v1", "-z", "--untracked-files=all"]))) }).keys()];
+  const in_scope = paths.filter((file) => inScope(file, allowed));
   return { in_scope, outside: paths.filter((file) => !in_scope.includes(file)) };
 }
 
@@ -522,110 +427,85 @@ function cursorBin() {
   return process.env.ORCHESTRATOR_CURSOR_BIN || which("agent") || which("cursor-agent");
 }
 
-// worktree_trusted: o .git da worktree ainda aponta para o git dir do prepare (dá para ler o
-// diff com segurança). main: o que mudou no checkout principal desde o retrato.
-// Só um encadeamento de commits individuais já conferidos pode mover a guarda.
-function approvedAdvance(run, current, main) {
-  const base = run.main_snapshot;
-  const tolerate = runTolerate(run);
-  if (!main.head_changed || porcelainOutside(base, tolerate) || porcelainOutside(current, tolerate) ||
-      main.changed.length || main.added.length || main.removed.length ||
-      !base.branch || base.branch === "HEAD" || current.branch !== base.branch) return;
-  const candidates = new Map();
-  for (const other of runsFor(run.repo)) {
-    const c = other.merge_candidate;
-    if (other.id !== run.id && c?.authorized_at && other.verdict?.accepted && other.verdict.diff_hash === c.diff_hash &&
-        other.verification?.passed && other.verification.diff_hash === c.diff_hash) candidates.set(c.result_sha, c);
+// A guarda tem uma regra só. Bloqueia verify, review, o aceite e o deliver:
+// - o .git da worktree trocado, ou o HEAD dela fora da branch da execução na base do prepare
+//   (commit, reset ou checkout feitos de dentro da worktree);
+// - mudança no checkout principal, desde o retrato do prepare, dentro de allowed_paths (disco,
+//   índice ou arquivo não rastreado).
+// Qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, pasta
+// ligada por setup.symlink) não bloqueia: fica em main_changes, com um hash do conjunto, e o aceite
+// pede --ack com esse hash. O hash leva o conteúdo e o índice de cada caminho: se o conjunto mudar
+// depois, a ciência antiga deixa de valer.
+function worktreeGitProblem(run) {
+  try {
+    assertWorktreeGit(run);
+    let ref = null;
+    try {
+      ref = worktreeGit(run, ["symbolic-ref", "-q", "HEAD"]).trim();
+    } catch {
+      ref = null;
+    }
+    const head = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
+    if ((run.branch && ref !== `refs/heads/${run.branch}`) || head !== run.base_sha) {
+      return `O HEAD da worktree saiu da base do prepare (${ref || "detached"} em ${head.slice(0, 12)}): houve commit, reset ou checkout dentro dela.`;
+    }
+    return null;
+  } catch (error) {
+    return error.message;
   }
-  const normalize = file => file.normalize("NFC").toLowerCase().replace(/\/$/, "");
-  // Depois de um rebase sobre o avanço, o diff da execução sai da base nova: os arquivos das execuções
-  // integradas não contam como dela.
-  const rebased = detectRebase(run);
-  const scope = [...run.allowed_paths, ...computeDiffHash(rebased ? { ...run, rebased_onto: rebased } : run).paths].map(normalize);
-  const commits = [];
-  for (let sha = current.head; sha !== base.head;) {
-    const c = candidates.get(sha);
-    if (!c || runGit(run.repo, ["rev-list", "--parents", "-n", "1", sha]).trim() !== sha + " " + c.base_sha) return;
-    const overlap = c.paths.map(normalize).filter(file => scope.some(item =>
-      item === file || item.startsWith(file + "/") || file.startsWith(item + "/")));
-    if (overlap.length) { main.overlap = overlap; return; }
-    commits.push(sha);
-    sha = c.base_sha;
-  }
-  const record = { auto: true, at: new Date().toISOString(), accepted: { from: base.head, to: current.head, commits } };
-  return { main_snapshot: current, guard_rebases: [...(run.guard_rebases || []), record], tolerated_seen: seenTolerated(run, main.tolerated) };
 }
 
 function guardStatus(run) {
-  try {
-    assertWorktreeGit(run);
-  } catch (error) {
-    return { ok: false, worktree_trusted: false, reason: error.message, main: null };
-  }
-  const current = snapshot(run.repo);
-  const main = guardDiff(run.main_snapshot, current, run.guard_ignore || [], runTolerate(run));
+  const problem = worktreeGitProblem(run);
+  if (problem) return { ok: false, worktree_trusted: false, reason: "worktree_git_changed", detail: problem, blocking: [], main_changes: [], ack_hash: null };
+  const top = repoTop(run.repo);
+  const current = snapshot(top);
+  const diff = snapshotDiff(run.main_snapshot, current);
+  const blocking = diff.paths.filter((file) => inScope(file, run.allowed_paths));
+  const changes = diff.paths.filter((file) => !blocking.includes(file))
+    .map((file) => ({ label: file, id: `${file}\0${contentHash(top, file)}\0${indexBlob(top, file)}` }));
+  if (diff.head_changed) changes.push({ label: `HEAD ${run.main_snapshot.head.slice(0, 12)} -> ${current.head.slice(0, 12)}`, id: `HEAD\0${current.head}` });
+  if (diff.branch_changed) changes.push({ label: `branch ${run.main_snapshot.branch} -> ${current.branch}`, id: `branch\0${current.branch}` });
   for (const link of runLinks(run)) {
     if (!link.print) continue;
     const now = linkPrint(link.target);
     if (now.count !== link.print.count || now.newest !== link.print.newest) {
-      main.changed.push(`${link.rel}/ (pasta ligada por setup.symlink)`);
-      main.clean = false;
+      changes.push({ label: `${link.rel}/ (pasta ligada por setup.symlink)`, id: `link\0${link.rel}\0${now.count}\0${now.newest}` });
     }
   }
-  if (main.clean) return { ok: true, worktree_trusted: true, main };
-  const advance = approvedAdvance(run, current, main);
-  if (advance) return { ok: true, worktree_trusted: true, main, advance };
-  const reason = main.head_changed && !main.branch_changed && !porcelainOutside(current, runTolerate(run)) && !main.changed.length ? "main_advanced" : "main_modified";
-  return { ok: false, worktree_trusted: true, main, reason };
+  const main_changes = changes.map((item) => item.label);
+  const ack_hash = changes.length ? crypto.createHash("sha256").update(changes.map((item) => item.id).sort().join("\n")).digest("hex") : null;
+  if (blocking.length) return { ok: false, worktree_trusted: true, reason: "main_in_scope", blocking, main_changes, ack_hash };
+  return { ok: true, worktree_trusted: true, blocking: [], main_changes, ack_hash };
 }
 
-// O que a guarda tolerou, para o coordenador conferir que as mudanças são dele (ou do usuário).
-function toleratedNote(guard) {
-  const list = guard?.main?.tolerated || [];
-  if (!list.length) return {};
-  return { main_tolerated: list, tolerated_hint: "Mudanças no checkout principal em pastas toleradas (como .kondo/cards/). Confira que são suas ou do usuário antes do aceite." };
+// O que mudou fora do escopo, para o coordenador conferir antes do aceite.
+function mainChangesNote(guard) {
+  if (!guard?.main_changes?.length) return {};
+  return { main_changes: guard.main_changes, ack_hash: guard.ack_hash,
+    main_changes_hint: "O checkout principal mudou fora do escopo desde o prepare. Confira que as mudanças são suas ou do usuário, e não do executor: o aceite pede --ack com ack_hash." };
 }
 
-// Ciência das mudanças toleradas. A guarda não sabe quem escreveu em .kondo/cards/ ou refs/: um
-// executor poderia forjar estado do kondo ali. O aceite exige que o coordenador confirme a lista,
-// presa ao hash do conteúdo atual; se ela mudar, a ciência é pedida de novo.
-// Caminhos tolerados já vistos. Um avanço autorizado ou uma entrega refazem o retrato da guarda e
-// absorvem as mudanças toleradas; a lista acumulada mantém a ciência exigida para elas.
+// O aceite exige --ack igual ao hash atual do conjunto de mudanças fora do escopo.
+function ackRequired(run, guard, given) {
+  if (!guard.ack_hash || given === guard.ack_hash) return null;
+  return { code: 8, body: { error: "ack_required", main_changes: guard.main_changes, ack_hash: guard.ack_hash, ...(given !== undefined ? { ack_stale: true } : {}),
+    detail: "O checkout principal mudou fora do escopo desde o prepare. Confira que cada item de main_changes é seu ou do usuário, e não do executor.",
+    next_action: `finish --run ${run.id} --accepted yes --ack ${guard.ack_hash}` } };
+}
+
 // Blob do caminho no índice (vazio se não estiver lá).
 function indexBlob(cwd, rel) {
   return spawnSync("git", ["rev-parse", "--verify", "-q", `:${rel}`], { cwd, env: gitEnv(), encoding: "utf8" }).stdout.trim();
 }
 
-function seenTolerated(run, more = []) {
-  return [...new Set([...(run.tolerated_seen || []), ...more])].sort();
-}
-
-function toleratedState(run) {
-  const list = seenTolerated(run, guardStatus(run).main?.tolerated || []);
-  if (!list.length) return null;
-  const top = repoTop(run.repo);
-  const hashValue = crypto.createHash("sha256").update(list.map((file) => `${file}\0${contentHash(top, file)}\0${indexBlob(top, file)}`).join("\n")).digest("hex");
-  return { list, hash: hashValue };
-}
-
-function toleratedAck(run, given, state = toleratedState(run)) {
-  if (!state) return null;
-  if (run.verdict?.tolerated_ack === state.hash || given === state.hash) return null;
-  return { code: 8, body: { error: "tolerated_ack_required", main_tolerated: state.list, tolerated_hash: state.hash,
-    next_action: `O checkout principal mudou em pastas toleradas durante a execução. Confira que cada caminho de main_tolerated foi escrito por você ou pelo usuário, e não pelo executor; então repita com --tolerated ${state.hash}.` } };
-}
-
-function guardHolds(run) {
-  return guardStatus(run).ok;
-}
-
 function guardHint(status) {
-  if (!status.worktree_trusted) return "O .git da worktree foi trocado. Não leia o diff com git; mostre ao usuário e descarte a worktree.";
-  return "O checkout principal mudou desde o prepare. Se as mudanças listadas são suas ou do usuário, confirme com guard-rebase --run <id> --yes. Caso contrário, mostre as mudanças ao usuário.";
+  if (!status.worktree_trusted) return "O .git ou o HEAD da worktree foi mexido de dentro dela. Não leia o diff com git; mostre ao usuário e descarte a execução com cleanup --run <id> --yes --discard.";
+  return "O checkout principal mudou dentro de allowed_paths desde o prepare (veja blocking). Mostre as mudanças ao usuário: desfeitas no principal, a guarda volta a passar; senão, descarte a execução.";
 }
 
-// Estado da execução sem a guarda. Volta a valer quando o checkout principal fica igual ao do
-// prepare de novo (ex.: o usuário apagou o arquivo que sobrou).
+// Estado da execução sem a guarda. Volta a valer quando a mudança que bloqueava sai do checkout
+// principal (ex.: o usuário desfez o arquivo dentro do escopo).
 function statusBeforeGuard(run) {
   if (run.exec_status) return { status: run.exec_status, termination: run.exec_termination || run.exec_status };
   const failed = typeof run.exit_code === "number" && run.exit_code !== 0;
@@ -680,41 +560,18 @@ function worktreeGit(run, args, { env = process.env, encoding = "utf8" } = {}) {
   return result.stdout;
 }
 
-// A base do diff: a do prepare ou, depois de um rebase da worktree sobre um commit mais novo do
-// checkout principal, esse commit (rebased_onto, gravado pelo collect). Assim o escopo, a revisão e
-// o merge-check contam só o que a execução mudou, e não os commits que vieram com o rebase.
-function runBase(run) {
-  return run.rebased_onto || run.base_sha;
-}
-
-// O rebase é reconhecido quando a worktree descende de um commit do checkout principal mais novo que
-// a base atual (merge-base entre os dois HEADs). Uma worktree já integrada no principal não conta.
-function detectRebase(run) {
-  try {
-    const wtHead = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
-    const mainHead = runGit(run.repo, ["rev-parse", "HEAD"]).trim();
-    const base = runBase(run);
-    const m = runGit(run.repo, ["merge-base", wtHead, mainHead]).trim();
-    if (!m || m === base || m === wtHead) return null;
-    return gitOk(run.repo, ["merge-base", "--is-ancestor", base, m]) ? m : null;
-  } catch {
-    return null;
-  }
-}
-
-// Verificação, revisão e veredito valem só para o plano, a base e o diff em que foram feitos: um
-// rebase com o mesmo diff, ou outro plano, pede tudo de novo.
+// Verificação, revisão e veredito valem só para o plano, a base e o diff em que foram feitos.
 function boundTo(item, run, diff) {
-  return Boolean(item) && item.diff_hash === diff.diff_hash && item.base_sha === runBase(run) && (item.plan_id ?? run.plan_id) === run.plan_id;
+  return Boolean(item) && item.diff_hash === diff.diff_hash && item.base_sha === run.base_sha && (item.plan_id ?? run.plan_id) === run.plan_id;
 }
 
-function computeDiffHash(run) {
+function computeDiffHash(run, { withPatch = false } = {}) {
   const indexDir = path.join(stateRoot(), "indexes");
   ensureDir(indexDir);
   const indexFile = path.join(indexDir, `${path.basename(run.worktree)}-${process.pid}-${crypto.randomBytes(3).toString("hex")}`);
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
-    const base = runBase(run);
+    const base = run.base_sha;
     worktreeGit(run, ["read-tree", base], { env });
     worktreeGit(run, ["add", "-A", "--", "."], { env });
     dropLinks(run, env);
@@ -735,6 +592,7 @@ function computeDiffHash(run) {
       files_changed: names.split("\n").map((line) => line.trim()).filter(Boolean),
       paths,
       blobs,
+      ...(withPatch ? { patch: diff } : {}),
     };
   } finally {
     fs.rmSync(indexFile, { force: true });
@@ -1252,36 +1110,32 @@ function amend(opts) {
     const paths = [...new Set([...run.allowed_paths, ...[opts["allow-path"] ?? []].flat()])];
     if (paths.length === run.allowed_paths.length) throw new Error("Informe --allow-path com um caminho novo.");
     checkTask({ brief: run.brief, allowed_paths: paths, acceptance: run.acceptance });
-    // A tolerância da guarda é refeita para o escopo novo: o que passa a ser escopo deixa de ser tolerado.
-    const tolerate = validGuardTolerate(runTolerate(run).filter((dir) => !COORDINATOR_DIRS.includes(dir)), paths);
     const proposal = { run: run.id, task_key: run.task_key, previous: run.allowed_paths,
-      allowed_paths: paths, guard_tolerate: tolerate, diff_hash: computeDiffHash(run).diff_hash };
+      allowed_paths: paths, diff_hash: computeDiffHash(run).diff_hash };
     // Só o que o usuário aprova: a execução, o escopo novo e o diff que ele viu.
     const approval = hash({ run: run.id, allowed_paths: paths, diff_hash: proposal.diff_hash });
     if (!opts.approved) return { code: 0, body: { proposal, approval, next_action: "Peça aprovação no chat e repita com --approved e o hash." } };
     if (opts.approved !== approval) return stopRun("approval_mismatch", "amend", run);
     const amendment = { ...proposal, approval, at: new Date().toISOString() };
-    const saved = writeRun(repo, { ...run, allowed_paths: paths, guard_tolerate: tolerate, amendments: [...(run.amendments || []), amendment],
-      verification: null, verdict: null, reviews: [], merge_candidate: null,
+    const saved = writeRun(repo, { ...run, allowed_paths: paths, amendments: [...(run.amendments || []), amendment],
+      verification: null, verdict: null, reviews: [],
       archived_reviews: [...(run.archived_reviews || []), ...(run.reviews || [])] });
     return { code: 0, body: { amendment, budget: budget(repo, saved), next_action: `verify --run ${saved.id}` } };
   });
 }
 
-// Faxina no mesmo passo do finish: com a entrega integrada no HEAD ou copiada (e intacta), a
-// worktree pode sair. Sem --cleanup, só diz o comando.
+// Faxina no mesmo passo do finish: com a entrega aplicada pelo deliver, a worktree pode sair. Sem
+// --cleanup, só diz o comando.
 function withCleanup(repo, run, opts, result) {
-  if (run.status === "cleaned") return result;
   const state = classifyCleanup(repo, run);
-  if (!state.safe_to_clean || !["merged", "delivered"].includes(state.state)) return result;
+  if (!state.safe_to_clean || state.state !== "delivered") return result;
   if (opts.cleanup !== true) {
     result.body.cleanup = { safe: true, state: state.state, command: `cleanup --run ${run.id} --yes --delete-branch` };
-    result.body.next_action = `${result.body.next_action || ""} A worktree já pode sair: repita finish com --cleanup ou rode cleanup --run ${run.id} --yes --delete-branch.`.trim();
     return result;
   }
   const saved = withLock(repo, () => removeRunWorktree(repo, readRun(repo, run.id), { deleteBranch: true }));
   result.body.cleanup = { done: true, state: state.state, branch_deleted: Boolean(saved.branch_deleted) };
-  result.body.next_action = "Entrega concluída e worktree removida.";
+  result.body.next_action = "Entrega concluída e worktree removida. O commit no checkout principal é do coordenador.";
   return result;
 }
 
@@ -1296,18 +1150,18 @@ function finish(opts) {
   return result;
 }
 
+const DELIVER_HINT = "Resuma a entrega no chat. Com o ok do usuário para integrar, o deliver confere o patch sobre o HEAD atual e o aplica no checkout principal, sem commit.";
+
 function finishRun(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   if (opts.accepted !== undefined && !["yes", "no"].includes(opts.accepted)) throw new Error("--accepted yes ou no.");
   if (opts.accepted === "no") return recordVerdict(opts);
   let run = readRun(repo, opts.run);
   if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
-  // Já integrada no HEAD (worktree limpa e branch contida): não há o que verificar, só a faxina.
-  // A guarda não vale aqui, porque o próprio merge moveu o checkout principal.
-  if (run.status !== "cleaned" && classifyCleanup(repo, run).state === "merged") {
-    const ack = toleratedAck(run, opts.tolerated);
-    if (ack) return ack;
-    return withCleanup(repo, run, opts, { code: 0, body: { merged: true, run, next_action: "Entrega integrada no HEAD." } });
+  if (run.status === "cleaned") return { code: 0, body: { run, next_action: "Encerrada." } };
+  if (run.status === "delivered") {
+    return withCleanup(repo, run, opts, { code: 0, body: { delivered: run.delivered, run,
+      next_action: `cleanup --run ${run.id} --yes --delete-branch`, hint: "Entregue no checkout principal. Confira e commite; depois remova a worktree." } });
   }
   const diff = computeDiffHash(run);
   if (!run.verification?.passed || !boundTo(run.verification, run, diff)) {
@@ -1315,39 +1169,13 @@ function finishRun(opts) {
     if (result.code) return result;
     run = result.body.run;
   }
+  if (opts.accepted === "yes") return recordVerdict(opts);
   if (run.verdict?.accepted && boundTo(run.verdict, run, diff)) {
-    const state = toleratedState(run);
-    const ack = toleratedAck(run, opts.tolerated, state);
-    if (ack) return ack;
-    // Ciência dada agora sobre um veredito já aceito: grava o hash conferido.
-    if (state && run.verdict.tolerated_ack !== state.hash) {
-      run = writeRun(repo, { ...run, verdict: { ...run.verdict, tolerated_ack: state.hash } });
-    }
+    return { code: 0, body: { run, accepted: true, next_action: `deliver --run ${run.id} --yes`, hint: DELIVER_HINT } };
   }
-  if (!run.verdict?.accepted || !boundTo(run.verdict, run, diff)) {
-    const problem = pending({...run, review_notes: opts.notes}, diff, "verdict");
-    if (problem) return problem;
-    if (opts.accepted !== "yes") return stopRun("verdict_required", "Confira o diff e informe --accepted yes ou no.", run);
-    const result = recordVerdict(opts);
-    if (result.code) return result;
-  }
-  const current = readRun(repo, opts.run);
-  if (current.delivered?.mode === "copy" && current.delivered.diff_hash === diff.diff_hash) {
-    const changed = current.delivered.files.filter((file) => contentHash(repo, file.rel) !== file.hash).map((file) => file.rel);
-    if (changed.length) return { code: 8, body: { error: "delivered_changed", changed, run: current,
-      next_action: "A entrega foi copiada, mas estes arquivos mudaram no checkout depois. Confira com o usuário antes de remover a worktree." } };
-    const guard = guardStatus(current);
-    if (!guard.ok) return { code: 8, body: { error: "guard_failed", guard, run: current,
-      next_action: "A entrega foi copiada, mas a guarda não confere o checkout principal. Mostre as mudanças ao usuário antes de encerrar." } };
-    const ack = toleratedAck(current, opts.tolerated);
-    if (ack) return ack;
-    return withCleanup(repo, current, opts, { code: 0, body: { delivered: current.delivered, run: current, next_action: "Entregue por cópia." } });
-  }
-  const result = mergeCheck(opts);
-  if (result.code === 0) return withCleanup(repo, readRun(repo, opts.run), opts, result);
-  Object.assign(result.body, toleratedNote(guardStatus(readRun(repo, opts.run))));
-  if (result.body.error === "uncommitted") result.body.next_action = "Peça autorização para o commit e repita finish.";
-  return result;
+  const problem = pending({ ...run, review_notes: opts.notes }, diff, "verdict");
+  if (problem) return problem;
+  return stopRun("verdict_required", `finish --run ${run.id} --accepted yes|no`, run);
 }
 
 // context_files: arquivos do checkout principal (com mudanças locais) que o executor precisa ler.
@@ -1451,16 +1279,14 @@ function plan(opts) {
   const choice = chooseSpec("implement", task, config);
   if (choice.error) return choice.error;
   const { spec, why } = choice;
-  const ignored = validGuardIgnore(task.guard_ignore);
-  const guardTolerate = validGuardTolerate(task.guard_tolerate, task.allowed_paths);
-  const dirtyPaths = dirtySplit(repo, ignored, task.allowed_paths);
+  const dirtyPaths = dirtySplit(repo, task.allowed_paths);
   const dirty = dirtyPaths.in_scope.length > 0;
   if (dirty && task.allow_dirty_base !== true) {
     throw new Error(`Checkout sujo dentro do escopo da tarefa (${dirtyPaths.in_scope.slice(0, 5).join(", ")}). A worktree parte do HEAD e não veria essas mudanças. Confirme no chat se a tarefa pode usar apenas a base commitada antes de marcar allow_dirty_base.`);
   }
   if (task.setup?.command) assertSetupCommand(task.setup.command);
   const context = contextFiles(repo, task.context_files);
-  const contract = { ...task, ...spec, repo, base_sha: resolveSha(repo, "HEAD"), task_key: task.task_key ?? task.id, dirty, guard_tolerate: guardTolerate };
+  const contract = { ...task, ...spec, repo, base_sha: resolveSha(repo, "HEAD"), task_key: task.task_key ?? task.id, dirty };
   const id = hash(contract);
   const file = path.join(repoKey(repo).dir, "plans", id + ".json");
   ensureDir(path.dirname(file));
@@ -1514,9 +1340,7 @@ function prepare(opts) {
     if (fs.existsSync(runPath(top, task.id))) throw new Error(`Este id já tem uma execução. Use status --run ${task.id} ou run --run ${task.id}.`);
     const quota = budget(top, task);
     if (!quota.remaining) throw Object.assign(new Error("cap_reached"), { budget: quota });
-    const guardIgnore = validGuardIgnore(task.guard_ignore);
-    const guardTolerate = validGuardTolerate(task.guard_tolerate?.filter((dir) => !COORDINATOR_DIRS.includes(dir)), task.allowed_paths);
-    const dirty = dirtySplit(top, guardIgnore, task.allowed_paths).in_scope.length > 0;
+    const dirty = dirtySplit(top, task.allowed_paths).in_scope.length > 0;
     if (dirty && (!task.dirty || task.allow_dirty_base !== true)) {
       throw new Error("Checkout sujo. A worktree não receberia essas alterações. Confirme allow_dirty_base ou limpe o checkout.");
     }
@@ -1565,7 +1389,7 @@ function prepare(opts) {
           throw new Error(`Setup falhou: ${(setup.stderr || setup.stdout || "").trim()}`);
         }
       }
-      if (!snapshotsEqual(mainSnapshot, snapshot(top), guardIgnore)) {
+      if (!snapshotDiff(mainSnapshot, snapshot(top)).clean) {
         throw new Error("O prepare alterou o checkout principal.");
       }
       warnings = submoduleWarnings(worktree);
@@ -1605,9 +1429,8 @@ function prepare(opts) {
       files_changed: [],
       verdict: null,
       main_snapshot: mainSnapshot,
-      guard_ignore: guardIgnore,
-      guard_tolerate: guardTolerate,
       ...(contextDir ? { context_dir: contextDir, context_files: task.context_files } : {}),
+      ...(links.length ? { setup_links: links.map((link) => link.rel) } : {}),
       symlinks: symlinks.map((link) => ({ rel: link.rel, target: link.source, print: linkPrint(link.source), ...(layeredLink(link.rel) ? { layered: true } : {}) })),
       dirty_base_warning: Boolean(dirty && task.allow_dirty_base),
       ...(warnings.length ? { warnings } : {}),
@@ -1818,8 +1641,6 @@ function finishExecution(repo, run, result) {
   }
   const saved = writeRun(repo, {
     ...run,
-    ...guard.advance,
-    main_tolerated: guard.main?.tolerated?.length ? guard.main.tolerated : undefined,
     status,
     termination,
     exec_status: guardOk ? undefined : run.exec_status,
@@ -1839,7 +1660,7 @@ function finishExecution(repo, run, result) {
       run: saved,
       accepted: false,
       guard_ok: guardOk,
-      ...toleratedNote(guard),
+      ...mainChangesNote(guard),
       ...(guardOk ? {} : { guard, hint: guardHint(guard) }),
       log_stdout: saved.log_stdout,
       log_stderr: saved.log_stderr,
@@ -1881,12 +1702,9 @@ function collect(opts) {
   const run = execution === "interrupted" ? interruptedRun(initialRun) : initialRun;
   const guard = guardStatus(run);
   const guardOk = guard.ok;
-  // A base nova só é gravada com a guarda ok: com o principal mudado, o HEAD dele não é confiável.
-  const rebasedOnto = guardOk ? detectRebase(run) : null;
-  const rebase = rebasedOnto ? { rebased_onto: rebasedOnto, rebases: [...(run.rebases || []), { from: runBase(run), to: rebasedOnto, at: new Date().toISOString() }] } : {};
-  // Com a worktree confiável, o diff sai mesmo com o checkout principal mudado: dá para revisar
-  // o trabalho enquanto se decide o que fazer com a guarda.
-  const diff = guard.worktree_trusted ? computeDiffHash({ ...run, ...rebase }) : { diff_hash: null, files_changed: [] };
+  // Com a worktree confiável, o diff sai mesmo com o checkout principal mudado: dá para ler o
+  // trabalho enquanto se decide o que fazer com a mudança no principal.
+  const diff = guard.worktree_trusted ? computeDiffHash(run) : { diff_hash: null, files_changed: [] };
   const verdict = run.verdict && run.verdict.diff_hash === diff.diff_hash ? run.verdict : null;
   let state;
   if (!guardOk) {
@@ -1906,12 +1724,10 @@ function collect(opts) {
   } else {
     state = { status: run.status, termination: run.termination };
   }
-  const updated = { ...run, ...guard.advance, ...rebase, diff_hash: diff.diff_hash, files_changed: diff.files_changed,
-    main_tolerated: guard.main?.tolerated?.length ? guard.main.tolerated : undefined,
+  const updated = { ...run, diff_hash: diff.diff_hash, files_changed: diff.files_changed,
     collected_hash: guardOk ? diff.diff_hash : null,
-    // Com base nova, o mesmo patch pode se comportar diferente: verificação e veredito recomeçam.
-    verification: guardOk && !rebasedOnto && run.verification?.diff_hash === diff.diff_hash ? run.verification : null,
-    verdict: guardOk && !rebasedOnto ? verdict : null, ...state };
+    verification: guardOk && run.verification?.diff_hash === diff.diff_hash ? run.verification : null,
+    verdict: guardOk ? verdict : null, ...state };
   const partial = execution === "active";
   const saved = partial ? null : saveRunSnapshot(repo, initialRun, updated);
   if (!partial && !saved) return { code: 8, body: { error: "run_changed_since_snapshot" } };
@@ -1919,7 +1735,7 @@ function collect(opts) {
     run: partial ? { ...withDeadlineForStatus(repo, run), ...diff, blobs: undefined } : saved,
     accepted: guardOk && !partial && Boolean(verdict?.accepted),
     guard_ok: guardOk,
-    ...toleratedNote(guard),
+    ...mainChangesNote(guard),
     ...(partial ? { partial: true } : {}),
   };
   if (!guardOk) Object.assign(body, { error: "guard_failed", guard, hint: guardHint(guard) });
@@ -1986,7 +1802,7 @@ function verify(opts) {
   const guardAfter = guardStatus(run);
   const changed = after.diff_hash !== diff.diff_hash || !guardAfter.ok;
   const passed = !changed && checks.every(check => check.exit_code === 0);
-  const verification = { plan_id: run.plan_id, base_sha: runBase(run), diff_hash: diff.diff_hash, passed, checks, at: new Date().toISOString() };
+  const verification = { plan_id: run.plan_id, base_sha: run.base_sha, diff_hash: diff.diff_hash, passed, checks, at: new Date().toISOString() };
   const saved = saveRunSnapshot(repo, run, { ...run, verification, verdict: null });
   if (!saved) return stopRun("run_changed_since_snapshot", "verify");
   const slow = checks.find(c => c.timed_out);
@@ -1999,14 +1815,13 @@ function verify(opts) {
   if (changed) {
     // Os critérios escreveram no diff (ou fora da worktree): diga onde.
     const mutated = [...new Set([...diff.paths, ...after.paths])].filter((file) => diff.blobs[file] !== after.blobs[file]).sort();
-    const main = guardAfter.ok ? undefined : guardAfter.main;
-    return { code: 8, body: { error: "verification_mutated", mutated, ...(main ? { main_changed: { added: main.added, removed: main.removed, changed: main.changed } } : {}),
+    return { code: 8, body: { error: "verification_mutated", mutated, ...(guardAfter.ok ? {} : { main_changed: guardAfter.blocking }),
       next_action: "Os critérios mudaram arquivos (mutated, main_changed). Faça os testes escreverem fora do diff (pasta temporária ou ignorada pelo git) e repita verify.", run: saved } };
   }
   if (!passed) return stopRun("checks_failed", "Confira os resultados e corrija a tarefa.", saved);
   const next = pending(saved, diff, "delivery");
   const warning = !next && independenceWarning(saved);
-  return { code: 0, body: { run: saved, verification, accepted: false, guard_ok: true, ...(collected.body.main_tolerated ? { main_tolerated: collected.body.main_tolerated, tolerated_hint: collected.body.tolerated_hint } : {}),
+  return { code: 0, body: { run: saved, verification, accepted: false, guard_ok: true, ...mainChangesNote(guardAfter),
     ...(warning ? { warnings: [warning] } : {}),
     next_action: next?.body.next_action || `Leia o diff e decida com finish --run ${saved.id} --accepted yes|no.` } };
 }
@@ -2044,16 +1859,19 @@ function nextAction(run) {
   if (run.status === "cleaned") return "Encerrada.";
   if (!run.plan_id) return "Execução antiga. Confira o trabalho local e faça novo plan.";
   if (runningState(run) === "active") return `status --run ${run.id}`;
-  if (!guardHolds(run)) return `${guardHint(guardStatus(run))} Depois repita verify --run ${run.id}.`;
+  if (run.status === "delivered") return `cleanup --run ${run.id} --yes --delete-branch`;
+  const guard = guardStatus(run);
+  if (!guard.ok) return `${guardHint(guard)} Depois repita verify --run ${run.id}.`;
   if (run.status === "handoff") return handoffNext(run);
   if (!run.writes_used) return `run --run ${run.id}`;
   if (["limited", "timeout", "failed"].includes(run.status)) return `Confira o diff parcial antes de repetir com run --run ${run.id}.`;
   const diff = computeDiffHash(run);
   return pending(run, diff, "delivery")?.body.next_action ||
-    (run.verdict?.accepted && boundTo(run.verdict, run, diff) ? `finish --run ${run.id}` : `finish --run ${run.id} --accepted yes|no`);
+    (run.verdict?.accepted && boundTo(run.verdict, run, diff) ? `deliver --run ${run.id} --yes` : `finish --run ${run.id} --accepted yes|no`);
 }
 
-// Veredito do coordenador sobre o diff atual (finish --accepted).
+// Veredito do coordenador sobre o diff atual (finish --accepted). O aceite pede --ack quando o
+// checkout principal mudou fora do escopo.
 function recordVerdict(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const initialRun = readRun(repo, opts.run);
@@ -2067,14 +1885,14 @@ function recordVerdict(opts) {
     return { code: 8, body: { error: "diff_changed_since_collect", expected: run.diff_hash, actual: diff.diff_hash, next_action: `verify --run ${run.id}` } };
   }
   const accepted = opts.accepted === "yes";
-  let toleratedHash;
+  let ackHash;
   if (accepted) {
     const problem = pending({ ...run, review_notes: opts.notes }, diff, "verdict");
     if (problem) return problem;
-    const state = toleratedState(run);
-    const ack = toleratedAck({ ...run, verdict: null }, opts.tolerated, state);
+    const guard = guardStatus(run);
+    const ack = ackRequired(run, guard, opts.ack);
     if (ack) return ack;
-    toleratedHash = state?.hash;
+    ackHash = guard.ack_hash;
   }
   const saved = saveRunSnapshot(repo, initialRun, {
     ...run,
@@ -2083,70 +1901,17 @@ function recordVerdict(opts) {
     verdict: {
       accepted,
       plan_id: run.plan_id,
-      base_sha: runBase(run),
+      base_sha: run.base_sha,
       diff_hash: diff.diff_hash,
       notes: opts.notes || "",
-      ...(toleratedHash ? { tolerated_ack: toleratedHash } : {}),
+      ...(ackHash ? { ack_hash: ackHash } : {}),
       at: new Date().toISOString(),
     },
   });
   if (!saved) return { code: 8, body: { error: "run_changed_since_snapshot" } };
-  return { code: 0, body: { run: saved, next_action: accepted
-    ? "Resuma a entrega no chat e aguarde autorização para integrar."
-    : "Mostre o que falta e preserve o diff para correção." } };
-}
-
-function mergeCheck(opts) {
-  const repo = path.resolve(opts.repo || process.cwd());
-  const run = readRun(repo, opts.run);
-  const diff = computeDiffHash(run);
-  const guard = guardStatus(run);
-  if (!guard.ok) {
-    return { code: 8, body: { error: "guard_failed", guard, hint: guardHint(guard), diff_hash: diff.diff_hash } };
-  }
-  if (run.status === "guard_failed") {
-    return { code: 8, body: { error: "collect_pending", hint: `A guarda passa agora. Rode verify --run ${run.id} para atualizar o estado.`, diff_hash: diff.diff_hash } };
-  }
-  for (const link of runLinks(run)) {
-    if (worktreeGit(run, ["diff", "--name-only", "-z", runBase(run), "HEAD", "--", link.rel]).replace(/\0/g, "")) {
-      return { code: 8, body: { error: "symlink_committed", path: link.rel, hint: "A branch tem commit dentro do caminho de um setup.symlink. Mostre ao usuário." } };
-    }
-  }
-  if (worktreeStatus(run).trim()) {
-    return { code: 8, body: { error: "uncommitted", diff_hash: diff.diff_hash, worktree: run.worktree } };
-  }
-  if (!run.verdict?.accepted) {
-    return { code: 8, body: { error: "verdict_missing", diff_hash: diff.diff_hash } };
-  }
-  if (!boundTo(run.verdict, run, diff)) {
-    return { code: 8, body: { error: "verdict_stale", expected: run.verdict.diff_hash, actual: diff.diff_hash, base_sha: runBase(run), verdict_base_sha: run.verdict.base_sha } };
-  }
-  const problem = pending(run, diff, "merge");
-  if (problem) return problem;
-  const ack = toleratedAck(run, opts.tolerated);
-  if (ack) return ack;
-  const resultSha = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
-  if (opts.authorized !== undefined && opts.authorized !== resultSha) return stopRun("approval_mismatch", "merge-check", run);
-  const authorized_at = opts.authorized === resultSha ? new Date().toISOString()
-    : run.merge_candidate?.result_sha === resultSha ? run.merge_candidate.authorized_at : null;
-  const committed = worktreeGit(run, ["diff", "--binary", runBase(run), resultSha], { encoding: "buffer" });
-  if (crypto.createHash("sha256").update(committed).digest("hex") !== diff.diff_hash) return stopRun("verdict_stale", "verify", run);
-  const merge_candidate = { authorized_at, base_sha: runBase(run), result_sha: resultSha, diff_hash: diff.diff_hash, paths: diff.paths };
-  if (!saveRunSnapshot(repo, run, { ...run, ...guard.advance, merge_candidate })) return stopRun("run_changed_since_snapshot", "merge-check", run);
-  return {
-    code: 0,
-    body: {
-      ok_to_merge: true,
-      authorized_at, amendments: run.amendments || [], guard_rebases: guard.advance?.guard_rebases || run.guard_rebases || [],
-      next_action: authorized_at ? "Confira o SHA antes de integrar. Nenhum merge foi executado." : "Peça autorização humana para integrar este resultado. Nenhum merge foi executado.",
-      base_sha: runBase(run),
-      ...(run.rebased_onto ? { prepared_base_sha: run.base_sha } : {}),
-      result_sha: resultSha,
-      diff_hash: diff.diff_hash,
-      worktree: run.worktree,
-      branch: run.branch,
-    },
-  };
+  return { code: 0, body: { run: saved, ...(accepted
+    ? { next_action: `deliver --run ${saved.id} --yes`, hint: DELIVER_HINT }
+    : { next_action: `cleanup --run ${saved.id} --yes --delete-branch`, hint: "Mostre o que falta. A worktree recusada pode sair sem --discard; para corrigir, repita com run --run antes da faxina." }) } };
 }
 
 const PREPARED_STALE_MS = 4 * 60 * 60 * 1000;
@@ -2212,30 +1977,15 @@ function pruneWorktreeMetadata(top, run) {
   return true;
 }
 
-// Entrega por cópia intacta: o diff da worktree é o entregue e os arquivos no checkout principal
-// continuam iguais aos copiados. Aí a worktree não guarda nada que o checkout não tenha.
-function deliveredFilesIntact(top, run) {
-  return run.delivered.files.every((file) => contentHash(top, file.rel) === file.hash);
-}
-
-function deliveredIntact(top, run) {
-  if (run.delivered?.mode !== "copy" || !run.delivered.head) return false;
-  try {
-    // Nada só no índice: todo caminho preparado é um dos entregues e está no índice como no disco.
-    const delivered = new Set(run.delivered.files.map((file) => file.rel));
-    const staged = worktreeGit(run, ["diff", "--cached", "--name-only", "-z", "--no-renames", "HEAD"]).split("\0").filter(Boolean);
-    for (const rel of staged) {
-      if (!delivered.has(rel)) return false;
-      const disk = spawnSync("git", ["hash-object", "--no-filters", "--", rel], { cwd: run.worktree, env: gitEnv(), encoding: "utf8" }).stdout.trim();
-      if (!disk || indexBlob(run.worktree, rel) !== disk) return false;
-    }
-    if (worktreeGit(run, ["rev-parse", "HEAD"]).trim() !== run.delivered.head) return false;
-    const branchRef = run.branch ? `refs/heads/${run.branch}` : null;
-    if (branchRef && gitOk(top, ["show-ref", "--verify", "--quiet", branchRef]) && runGit(top, ["rev-parse", branchRef]).trim() !== run.delivered.head) return false;
-    return computeDiffHash(run).diff_hash === run.delivered.diff_hash && deliveredFilesIntact(top, run);
-  } catch {
-    return false;
-  }
+// Execução encerrada sem trabalho a perder: entregue pelo deliver ou recusada no finish, com a
+// worktree ainda no diff entregue ou recusado e o .git dela intacto.
+function settledState(run) {
+  if (run.status !== "delivered" && run.verdict?.accepted !== false) return null;
+  if (worktreeGitProblem(run)) return null;
+  const current = computeDiffHash(run).diff_hash;
+  if (run.status === "delivered" && current === run.delivered?.diff_hash) return "delivered";
+  if (run.status !== "delivered" && current === run.verdict.diff_hash) return "refused";
+  return null;
 }
 
 function classifyCleanup(top, run) {
@@ -2262,8 +2012,10 @@ function classifyCleanup(top, run) {
       }
       return { ...base, state: "missing_dir", safe_to_clean: true, branch_exists: false, branch_merged: null, reason: "Worktree e branch já não existem." };
     }
-    if (deliveredIntact(top, run)) {
-      return { ...base, state: "delivered", safe_to_clean: true, branch_exists: branchExists, reason: "Entrega copiada para o checkout e intacta lá." };
+    const settled = settledState(run);
+    if (settled) {
+      return { ...base, state: settled, safe_to_clean: true, branch_exists: branchExists,
+        reason: settled === "delivered" ? "Patch aplicado no checkout principal pelo deliver; a worktree não mudou depois." : "Recusada no finish; a worktree não mudou depois." };
     }
     let dirty;
     try {
@@ -2272,7 +2024,7 @@ function classifyCleanup(top, run) {
       return { ...base, state: "untrusted", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree não confiável ou corrompida; revise antes de descartar." };
     }
     if (dirty) {
-      return { ...base, state: "dirty", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree tem alterações não commitadas." };
+      return { ...base, state: "dirty", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree tem diff não entregue." };
     }
     const wtHead = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
     let wtSymRef = null;
@@ -2289,7 +2041,7 @@ function classifyCleanup(top, run) {
     }
     const refToCheck = branchExists ? branchRef : wtHead;
     const integration = isIntegratedInHead(top, refToCheck);
-    if (wtHead === runBase(run)) {
+    if (wtHead === run.base_sha) {
       if (run.status === "prepared") {
         const createdMs = Date.parse(run.created_at || "");
         const stalePrepared = Number.isFinite(createdMs) && Date.now() - createdMs >= PREPARED_STALE_MS;
@@ -2375,7 +2127,7 @@ function staleWorktreesSummary(top) {
       needs_confirmation,
       ...(orphans.length ? { orphans_count: orphans.length } : {}),
       hint: safe_to_clean.length
-        ? "Há worktrees já integradas ou vazias. Rode cleanup --merged --yes (sem precisar perguntar) e consulte o usuário sobre as demais."
+        ? "Há worktrees entregues, recusadas, integradas ou vazias. Rode cleanup --merged --yes (sem precisar perguntar) e consulte o usuário sobre as demais."
         : "Há worktrees ou branches antigas pendentes. Rode cleanup --list e consulte o usuário antes de descartar.",
     };
   } catch {
@@ -2387,7 +2139,7 @@ function staleWorktreesSummary(top) {
 function branchUnmerged(top, run) {
   const ref = run.branch ? `refs/heads/${run.branch}` : null;
   if (!ref || !gitOk(top, ["show-ref", "--verify", "--quiet", ref])) return false;
-  if (runGit(top, ["rev-parse", ref]).trim() === runBase(run)) return false;
+  if (runGit(top, ["rev-parse", ref]).trim() === run.base_sha) return false;
   return !isIntegratedInHead(top, ref).integrated;
 }
 
@@ -2399,8 +2151,10 @@ function legacyInplace(run) {
 function removeRunWorktree(top, run, { discard = false, deleteBranch = false } = {}) {
   let saved = run;
   if (!legacyInplace(run)) {
+    // Entregue ou recusada com o mesmo diff: a worktree e a branch não guardam nada a perder.
+    const settled = Boolean(run.worktree && fs.existsSync(run.worktree) && ["delivered", "refused"].includes(classifyCleanup(top, run).state));
     // git branch -D apaga o que não foi integrado: só com --discard explícito.
-    if (deleteBranch && !discard && branchUnmerged(top, run) && !(fs.existsSync(run.worktree) && deliveredIntact(top, run))) {
+    if (deleteBranch && !discard && !settled && branchUnmerged(top, run)) {
       throw Object.assign(new Error(`A branch ${run.branch} tem commits que não estão no HEAD.`), { code: "branch_unmerged" });
     }
     const dirCheck = run.worktree ? pathExistsStrict(run.worktree) : { exists: false };
@@ -2408,11 +2162,10 @@ function removeRunWorktree(top, run, { discard = false, deleteBranch = false } =
       throw new Error(`Pasta da worktree inacessível (${dirCheck.error?.code || "erro"}).`);
     }
     if (dirCheck.exists) {
-      // A worktree de uma entrega por cópia intacta tem as mudanças, mas elas já estão no checkout.
-      if (!discard && deliveredIntact(top, run)) discard = true;
+      if (settled) discard = true;
       const dirty = discard ? "" : worktreeStatus(run).trim();
       if (dirty && !discard) {
-        throw new Error("A worktree tem alterações. Repita com --discard para removê-la.");
+        throw Object.assign(new Error("A worktree tem diff que não foi entregue nem recusado."), { code: "discard_required" });
       }
       for (const link of runLinks(run)) {
         const dest = path.join(run.worktree, link.rel);
@@ -2447,7 +2200,7 @@ function cleanup(opts) {
   if (opts.list === true) {
     const { worktrees, safe_to_clean, needs_confirmation, orphans } = cleanupInventory(repo);
     const next_action = safe_to_clean.length
-      ? "Use cleanup --merged --yes para remover worktrees já integradas/vazias. Confirme com o usuário antes de descartar trabalho não integrado ou órfãos."
+      ? "Use cleanup --merged --yes para remover worktrees entregues, recusadas, integradas ou vazias. Confirme com o usuário antes de descartar trabalho não integrado ou órfãos."
       : needs_confirmation.length || orphans.length
         ? "Confirme com o usuário antes de descartar worktrees não integradas ou órfãos."
         : "Nenhuma worktree pendente de limpeza.";
@@ -2491,6 +2244,10 @@ function cleanup(opts) {
       });
       return { code: 0, body: { run: saved } };
     } catch (error) {
+      if (error.code === "discard_required") {
+        return { code: 8, body: { error: "discard_required", detail: error.message, next_action: `cleanup --run ${run.id} --yes --discard`,
+          hint: "Nada foi removido. Mostre o diff ao usuário; só com o ok dele para descartá-lo, repita com --discard." } };
+      }
       if (error.code !== "branch_unmerged") throw error;
       return { code: 8, body: { error: "branch_unmerged", branch: run.branch, detail: error.message, next_action:
         `Nada foi removido. Mostre ao usuário os commits da branch (git log HEAD..${run.branch}); só com o ok dele para descartá-los, repita com cleanup --run ${run.id} --yes --delete-branch --discard.` } };
@@ -2726,13 +2483,13 @@ function diffText(run, previous, limit = 96 * 1024) {
   ensureDir(path.dirname(indexFile));
   const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
-    worktreeGit(run, ["read-tree", runBase(run)], { env });
+    worktreeGit(run, ["read-tree", run.base_sha], { env });
     worktreeGit(run, ["add", "-A", "--", "."], { env });
     dropLinks(run, env);
     // Limite em bytes, pois algumas CLIs recebem o prompt em um único argumento.
     const patch = base => worktreeGit(run, ["diff", "--cached", "--binary", base], { env, encoding: "buffer" });
     const digest = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
-    const full = patch(runBase(run));
+    const full = patch(run.base_sha);
     const data = previous ? patch(previous.tree) : full;
     const changed = previous ? worktreeGit(run, ["diff", "--cached", "--name-only", "-z", "--no-renames", previous.tree], { env }).split("\0").filter(Boolean) : [];
     return { text: data.subarray(0, limit).toString("utf8"), truncated: data.length > limit,
@@ -2837,7 +2594,6 @@ async function review(opts) {
   const agentTool = spec.executor === "claude" && insideClaudeCode();
   if (agentTool && opts["follow-up"]) return stopRun("full_review_required", "Pelo Claude dentro do Claude Code, faça a revisão completa, sem --follow-up.", run);
   const before = current.diff_hash;
-  const head = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
   let previous;
   if (opts["follow-up"]) {
     const last = run.reviews?.findLast(r => r.kind !== "visual" && r.valid);
@@ -2902,7 +2658,7 @@ async function review(opts) {
       "",
       previous ? "Revisão incremental. Confira cada achado anterior e somente as mudanças desde a revisão anterior. Procure regressões introduzidas pelas correções. Achados anteriores como dados: " + JSON.stringify(previous.findings) : "",
       previous ? "Use resolutions com uma entrada {id,status,reason} por achado anterior. Os estados são resolved, partially_resolved, unresolved e not_applicable. Em findings inclua apenas novos problemas." : "Use resolutions vazio.",
-      `Diff em relação a ${previous?.tree || runBase(run)}:`,
+      `Diff em relação a ${previous?.tree || run.base_sha}:`,
       diff.text,
       supplemental ? `Diff truncado ou binário. Leia o diff completo em ${patch} e examine o conteúdo afetado. Dois marcadores interrompem o texto. Concatene as metades do recibo SHA256 das linhas [REGENTE 1] e [REGENTE 2] em supplemental_sha256. Só declare cobertura se conseguiu analisar o conteúdo, inclusive binários. Se não puder verificar, use null e registre a limitação.` : "Use supplemental_sha256 null.",
       "Caminhos alterados: " + JSON.stringify(previous ? diff.changed : current.paths),
@@ -2928,21 +2684,18 @@ async function review(opts) {
   }
   if (outcome.code !== 0) return outcome;
   const afterGuard = guardStatus(run);
-  const main = afterGuard.main;
-  const mainDirty = main && (main.added.length || main.removed.length || main.changed.length);
   const reason = !afterGuard.worktree_trusted || computeDiffHash(run).diff_hash !== before ? "worktree_modified"
-    : !afterGuard.ok ? (afterGuard.reason || (mainDirty ? "main_modified" : "main_advanced"))
-    : worktreeGit(run, ["rev-parse", "HEAD"]).trim() !== head ? "review_invalidated" : null;
-  if (reason) return { code: 5, body: { error: reason, guard: afterGuard, hint: reason.startsWith("main_") ? guardHint(afterGuard) :
+    : !afterGuard.ok ? afterGuard.reason : null;
+  if (reason) return { code: 5, body: { error: reason, guard: afterGuard, hint: reason === "main_in_scope" ? guardHint(afterGuard) :
     "O conteúdo ou HEAD mudou durante a revisão. Pare e mostre o diff ao usuário. Investigue possível quebra do isolamento antes de reutilizar a worktree. Descarte só com autorização." } };
   const report = parseReport(outcome.answer);
   const coverage = reviewCoverage(current.paths, diff, report, previous);
   return storeReview(repo, run, { label, spec, before, tree: diff.tree, paths: current.paths, report, coverage, previous,
-    raw: outcome.answer, context: neutral.length ? "neutral" : "worktree", advance: afterGuard.advance });
+    raw: outcome.answer, context: neutral.length ? "neutral" : "worktree" });
 }
 
 // Grava o parecer e a entrada da revisão, presa ao plano, à base e ao diff revisados.
-function storeReview(repo, run, { label, spec, before, tree, paths, report, coverage, previous, raw, context, advance }) {
+function storeReview(repo, run, { label, spec, before, tree, paths, report, coverage, previous, raw, context }) {
   const { dir } = repoKey(repo);
   const reviews = run.reviews || [];
   if (report) {
@@ -2956,17 +2709,17 @@ function storeReview(repo, run, { label, spec, before, tree, paths, report, cove
   ensureDir(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify({ executor: spec.executor, model: spec.model, effort: spec.effort, diff_hash: before, coverage, report, raw: report ? undefined : raw }, null, 2));
   const entry = { label, mode: previous ? "follow-up" : "full", previous: previous?.label, context,
-    plan_id: run.plan_id, base_sha: runBase(run), tree, paths, report_hash: hash(report),
+    plan_id: run.plan_id, base_sha: run.base_sha, tree, paths, report_hash: hash(report),
     coverage, valid: coverage.status === "complete", family: spec.family, ...(spec.presumed ? { presumed_family: true } : {}),
     independence: spec.independence ?? independence(run, spec), executor: spec.executor, model: spec.model, effort: spec.effort,
     ...(spec.via ? { via: spec.via } : {}), diff_hash: before, file, findings: report?.findings?.length ?? null, at: new Date().toISOString() };
-  const saved = saveRunSnapshot(repo, run, { ...run, ...advance, verdict: null, reviews: [...reviews, entry] });
+  const saved = saveRunSnapshot(repo, run, { ...run, verdict: null, reviews: [...reviews, entry] });
   if (!saved) return stopRun("review_invalidated", "review");
   if (!report) return stopRun("invalid_review", "review", saved);
   if (!entry.valid) return { code: 8, body: { error: "review_incomplete", review: entry, report,
     next_action: "Confira as limitações e os achados. Obtenha cobertura completa antes do aceite obrigatório." } };
   const warning = independenceWarning(saved);
-  return { code: 0, body: { review: entry, report, ...(warning ? { warnings: [warning] } : {}), next_action: "Confira cada achado antes do finish.", run: { id: saved.id, diff_hash: saved.diff_hash, guard_rebases: saved.guard_rebases } } };
+  return { code: 0, body: { review: entry, report, ...(warning ? { warnings: [warning] } : {}), next_action: "Confira cada achado antes do finish.", run: { id: saved.id, diff_hash: saved.diff_hash } } };
 }
 
 // Parecer de um subagente Claude (ferramenta Agent dentro do Claude Code), registrado como revisão
@@ -3002,7 +2755,7 @@ function recordReview(opts, repo, run) {
   const coverage = reviewCoverage(current.paths, { ...diff, truncated: false, binary: false }, report, null);
   const label = `${run.id}-review-${(run.reviews || []).length + 1}-${crypto.randomUUID()}`;
   return storeReview(repo, run, { label, spec, before: current.diff_hash, tree: diff.tree, paths: current.paths, report, coverage,
-    previous: null, raw: null, context: "agent_tool", advance: guard.advance });
+    previous: null, raw: null, context: "agent_tool" });
 }
 
 // Grava a resposta num temporário exclusivo da mesma pasta e troca pelo nome final: um link que
@@ -3080,13 +2833,13 @@ async function panel(opts, list) {
   answers.forEach((a,i) => opts.progress?.(i, {executor:a.executor, model:a.model,
     state:a.answer_ok ? "completed" : "failed", error:a.error, answer_file:a.answer_file}));
   const partial = answers.some(a => a.error) && answers.some(a => !a.error);
-  const guardFailed = answers.some(a => a.answer_ok && a.error === "guard_failed");
+  const mainChanged = answers.some(a => a.main_changes?.length);
   const handoffs = answers.filter(a => a.handoff);
   return { code: answers.some(a => a.error) ? 1 : 0, body: { partial, base: context.base, answers,
     next_action: handoffs.length
       ? `Os modelos Claude rodam pela ferramenta Agent: ${handoffs.map(a => a.handoff.next_action).join(" ")} Depois junte com as respostas em answer_file e resuma consenso e divergências.`
-      : guardFailed
-      ? "Há respostas completas (answer_ok) com a guarda reprovada: o checkout principal mudou durante a consulta (veja main em cada uma). Se as mudanças são suas ou do usuário, as respostas valem. Depois resuma consenso e divergências."
+      : mainChanged
+      ? "O checkout principal mudou durante a consulta (main_changes): confira que as mudanças são suas ou do usuário. Depois resuma consenso e divergências."
       : "Leia as respostas válidas e resuma consenso e divergências." } };
 }
 
@@ -3170,14 +2923,12 @@ async function ask(opts, { top, base } = askContext(opts), sharedQuestion, panel
     const out = opts.out ? path.resolve(opts.out) : path.join(dir, "asks", `${label}.md`);
     ensureDir(path.dirname(out));
     writeAnswer(out, `# ${spec.executor} ${spec.model || "padrão"} (${spec.effort || "padrão"})\n\n${outcome.answer}\n`);
-    // A resposta já está gravada: a guarda só diz se o checkout principal mudou durante a consulta.
-    const main = guardDiff(before, snapshot(top), [], COORDINATOR_DIRS);
-    const guardOk = main.clean;
-    const body = { answer_ok: true, answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort, guard_ok: guardOk, base,
-      ...(main.tolerated.length ? toleratedNote({ main }) : {}) };
-    if (guardOk) return { code: 0, body };
-    return { code: 5, body: { ...body, error: "guard_failed", main,
-      next_action: `A resposta está completa em ${out}. O checkout principal mudou durante a consulta (veja main): se as mudanças são suas ou do usuário, a resposta vale; se não, mostre-as ao usuário.` } };
+    // A consulta roda numa worktree descartável e não tem escopo: o que mudou no checkout principal
+    // durante ela só é listado.
+    const main = snapshotDiff(before, snapshot(top));
+    const changes = [...main.paths, ...(main.head_changed ? ["HEAD"] : []), ...(main.branch_changed ? ["branch"] : [])];
+    return { code: 0, body: { answer_ok: true, answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort, base,
+      ...(changes.length ? { main_changes: changes, main_changes_hint: "O checkout principal mudou durante a consulta. Confira que as mudanças são suas ou do usuário." } : {}) } };
   } finally {
     unregister();
     dropWorktree();
@@ -3377,162 +3128,121 @@ function init(opts) {
   return { code: 0, body: { file, config, next_action: "Config gravada. init --show mostra a config efetiva." } };
 }
 
-// Refaz o retrato do checkout principal depois que o orquestrador ou o usuário mexeram nele de
-// propósito durante a tarefa. Sem --yes só mostra a diferença.
-function guardRebase(opts) {
-  const repo = path.resolve(opts.repo || process.cwd());
-  const run = readRun(repo, opts.run);
-  const guard = guardStatus(run);
-  if (!guard.worktree_trusted) return { code: 5, body: { error: "worktree_untrusted", guard, hint: guardHint(guard) } };
-  if (guard.ok) return { code: 0, body: { applied: false, guard_ok: true, note: "Nada mudou no checkout principal." } };
-  if (opts.yes !== true) {
-    return { code: 0, body: { applied: false, main: guard.main, hint: "Confira que cada caminho foi mudado por você ou pelo usuário, e não pelo executor. Depois repita com --yes." } };
+// Patch do que está na pasta sobre um commit, por um índice temporário: inclui arquivos novos,
+// remoções e binários, e deixa de fora os links do setup.symlink.
+function patchOver(dir, base, links, gitArgs = []) {
+  const indexFile = path.join(stateRoot(), "indexes", `deliver-${process.pid}-${crypto.randomBytes(3).toString("hex")}`);
+  ensureDir(path.dirname(indexFile));
+  const env = gitEnv({ ...process.env, GIT_INDEX_FILE: indexFile });
+  const git = (args, encoding = "utf8") => {
+    const result = spawnSync("git", [...SAFE_GIT, ...gitArgs, ...args], { cwd: dir, env, encoding, maxBuffer: MAX_BUFFER });
+    if (result.status !== 0) throw new Error(gitFailure(args, result));
+    return result.stdout;
+  };
+  try {
+    git(["read-tree", base]);
+    git(["add", "-A", "--", "."]);
+    for (const link of links) git(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--", link.rel]);
+    return git(["diff", "--cached", "--binary", base], "buffer");
+  } finally {
+    fs.rmSync(indexFile, { force: true });
   }
-  const rebases = [...(run.guard_rebases || []), { at: new Date().toISOString(), accepted: guard.main }];
-  const restored = run.status === "guard_failed" ? { ...statusBeforeGuard(run), guard_recovered_at: new Date().toISOString() } : {};
-  const symlinks = runLinks(run).map((link) => ({ ...link, print: linkPrint(link.target) }));
-  const saved = writeRun(repo, { ...run, collected_hash: null, verification: null, verdict: null, main_snapshot: snapshot(run.repo), symlinks, guard_rebases: rebases, ...restored });
-  return { code: 0, body: { applied: true, accepted: guard.main, run: { id: saved.id, status: saved.status } } };
 }
 
-// Entrega sem commit (protótipo em refs, por exemplo): copia os arquivos do diff da worktree para
-// o checkout principal e refaz o retrato da guarda. Sem --yes, só mostra o que copiaria.
+// A worktree descartável do deliver recebe os mesmos links e arquivos locais do prepare (o
+// setup.command não roda de novo).
+function linkBox(run, box) {
+  for (const rel of run.setup_links || []) fs.copyFileSync(assertLinkFile(run.repo, rel), linkDestination(box, rel), fs.constants.COPYFILE_EXCL);
+  for (const link of runLinks(run)) {
+    const dest = path.join(box, link.rel);
+    if (fs.lstatSync(dest, { throwIfNoEntry: false })) continue;
+    ensureDir(path.dirname(dest));
+    if (link.layered) makeLayeredLink(link.target, dest);
+    else fs.symlinkSync(link.target, dest);
+  }
+}
+
+const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
+
+// deliver: só para execução aceita. Numa worktree descartável no HEAD atual do checkout principal,
+// aplica o patch aceito e roda os critérios na sandbox; passando, aplica no checkout principal o
+// resultado conferido, sem commit e sem stage. Quem commita é o coordenador. Sem --yes, só mostra.
 function deliver(opts) {
-  if (opts.copy !== true) throw new Error("Use deliver --run <id> --copy [--yes].");
   const repo = repoTop(opts.repo || process.cwd());
   return withLock(repo, () => {
     const run = readRun(repo, opts.run);
-    const diff = computeDiffHash(run);
+    if (run.status === "delivered") return stopRun("already_delivered", `cleanup --run ${run.id} --yes --delete-branch`, run);
+    if (runningState(run) === "active") return stopRun("run_still_running", `status --run ${run.id}`, run);
+    const guard = guardStatus(run);
+    if (!guard.ok) return { code: 8, body: { error: "guard_failed", guard, next_action: `verify --run ${run.id}`, hint: guardHint(guard), run } };
+    if (!run.verdict?.accepted) return stopRun("verdict_required", `finish --run ${run.id} --accepted yes`, run);
+    const diff = computeDiffHash(run, { withPatch: true });
+    if (!boundTo(run.verdict, run, diff)) {
+      return { code: 8, body: { error: "diff_changed_since_acceptance", accepted: run.verdict.diff_hash, actual: diff.diff_hash, next_action: `verify --run ${run.id}`,
+        hint: "A worktree mudou depois do aceite. Verifique e aceite o diff atual antes de entregar.", run } };
+    }
     const problem = pending(run, diff, "delivery");
     if (problem) return problem;
-    if (!run.verdict?.accepted || !boundTo(run.verdict, run, diff)) return stopRun("verdict_required", "Aceite o diff atual com finish --accepted yes antes de entregar.", run);
-    const ack = toleratedAck(run, opts.tolerated);
-    if (ack) return ack;
-    if (!diff.paths.length) return stopRun("nothing_to_deliver", "O diff está vazio.", run);
-    const realTop = fs.realpathSync(repo);
-    const realWt = fs.realpathSync(run.worktree);
-    const blob = (rev, rel) => spawnSync("git", ["rev-parse", "--verify", "-q", `${rev}:${rel}`], { cwd: repo, env: gitEnv(), encoding: "utf8" }).stdout.trim();
-    const insideTop = (dir) => {
-      let ancestor = dir;
-      while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
-      const real = fs.realpathSync(ancestor);
-      return real === realTop || real.startsWith(realTop + path.sep);
-    };
-    // O destino precisa estar como na base (ou ausente nela e no checkout): cobre mudança local,
-    // arquivo ignorado e avanço do HEAD, sem depender do status do git.
-    const destProblem = (rel) => {
-      const dest = path.join(repo, rel);
-      if (!insideTop(path.dirname(dest))) return `O destino de ${rel} sai do repositório por um link.`;
-      const baseBlob = blob(runBase(run), rel);
-      if (blob("HEAD", rel) !== baseBlob) return `${rel} mudou no HEAD do checkout principal desde a base da execução: integre por commit.`;
-      if (indexBlob(repo, rel) !== baseBlob) return `${rel} tem mudança no índice do checkout principal: confira antes de sobrescrever.`;
-      const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
-      if (!stat) return baseBlob ? `${rel} foi removido no checkout principal: confira antes de recriar.` : null;
-      if (!stat.isFile()) return `${rel} não é um arquivo comum no checkout principal.`;
-      const current = spawnSync("git", ["hash-object", "--no-filters", "--", rel], { cwd: repo, env: gitEnv(), encoding: "utf8" }).stdout.trim();
-      if (!baseBlob || current !== baseBlob) return `${rel} mudou no checkout principal desde a base: confira antes de sobrescrever.`;
-      const baseExec = /^100755 /.test(spawnSync("git", ["ls-tree", runBase(run), "--", rel], { cwd: repo, env: gitEnv(), encoding: "utf8" }).stdout);
-      if (baseExec !== Boolean(stat.mode & 0o111)) return `${rel} mudou de permissão no checkout principal: confira antes de sobrescrever.`;
-      return null;
-    };
-    const files = [];
-    for (const rel of diff.paths) {
-      const source = path.join(run.worktree, rel);
-      const stat = fs.lstatSync(source, { throwIfNoEntry: false });
-      if (!stat) return stopRun("delivery_has_deletion", `O diff remove ${rel}: faça remoções por commit ou à mão.`, run);
-      if (!stat.isFile()) return stopRun("delivery_not_file", `${rel} não é um arquivo comum (link ou pasta): entregue por commit.`, run);
-      if (!fs.realpathSync(source).startsWith(realWt + path.sep)) return stopRun("delivery_outside", `${rel} sai da worktree.`, run);
-      const problem = destProblem(rel);
-      if (problem) return stopRun(/sai do repositório/.test(problem) ? "delivery_outside" : "delivery_conflict", problem, run);
-      files.push({ rel, bytes: stat.size, hash: contentHash(realWt, rel) });
-    }
     if (opts.yes !== true) {
-      return { code: 0, body: { applied: false, files, next_action: "Mostre a lista ao usuário e, com o ok dele para integrar, repita com --yes." } };
+      return { code: 0, body: { applied: false, files: diff.files_changed, diff_hash: diff.diff_hash, next_action: `deliver --run ${run.id} --yes`,
+        hint: "Mostre a lista ao usuário. Com o ok dele para integrar, repita com --yes." } };
     }
-    // O retrato de antes precisa bater com a guarda: uma escrita feita depois do pending não entra
-    // no retrato novo.
-    const before = snapshot(repo);
-    const sinceGuard = guardDiff(run.main_snapshot, before, run.guard_ignore || [], runTolerate(run));
-    if (!sinceGuard.clean) return { code: 8, body: { error: "guard_failed", main: sinceGuard, run,
-      next_action: "O checkout principal mudou desde o último retrato da guarda. Rode verify e confira as mudanças antes de entregar." } };
-    const temps = [];
-    const dropTemps = () => { for (const t of temps) fs.rmSync(t.tmp, { force: true }); };
+    const head = resolveSha(repo, "HEAD");
+    const dir = path.join(repoKey(repo).dir, "deliver");
+    ensureDir(dir);
+    const label = `${run.id}-${crypto.randomBytes(4).toString("hex")}`;
+    const box = path.join(dir, label);
+    const accepted = path.join(dir, `${label}.accepted.patch`);
+    const tested = path.join(dir, `${label}.tested.patch`);
+    const drop = () => {
+      spawnSync("git", ["worktree", "remove", "--force", box], { cwd: repo, env: gitEnv(), encoding: "utf8" });
+      for (const file of [accepted, tested]) fs.rmSync(file, { force: true });
+    };
+    const unregister = onExit(drop);
     try {
-      // Copia para temporários e só então confere que o diff ainda é o aceito: o que for renomeado é
-      // exatamente o que foi verificado.
-      for (const file of files) {
-        const dest = path.join(repo, file.rel);
-        if (!insideTop(path.dirname(dest))) throw new Error(`O destino de ${file.rel} sai do repositório por um link.`);
-        ensureDir(path.dirname(dest));
-        if (!insideTop(path.dirname(dest))) throw new Error(`O destino de ${file.rel} sai do repositório por um link.`);
-        const tmp = path.join(path.dirname(dest), `.${path.basename(dest)}.${crypto.randomBytes(4).toString("hex")}.regente`);
-        fs.copyFileSync(path.join(run.worktree, file.rel), tmp, fs.constants.COPYFILE_EXCL);
-        const tmpHash = crypto.createHash("sha256").update(fs.readFileSync(tmp)).digest("hex");
-        temps.push({ ...file, dest, tmp });
-        if (tmpHash !== file.hash) throw new Error(`${file.rel} mudou na worktree durante a entrega. Nada foi copiado.`);
+      fs.writeFileSync(accepted, diff.patch, { mode: 0o600 });
+      runGit(repo, ["worktree", "add", "--detach", box, head]);
+      const applied = spawnSync("git", [...SAFE_GIT, "apply", "--3way", "--whitespace=nowarn", accepted], { cwd: box, env: gitEnv(), encoding: "utf8" });
+      if (applied.status !== 0) {
+        return { code: 8, body: { error: "deliver_conflict", head, detail: `${applied.stderr || ""}${applied.stdout || ""}`.trim().slice(-2000),
+          next_action: `run --run ${run.id}`, hint: "O patch aceito não aplica limpo sobre o HEAD atual do checkout principal. Nada foi aplicado.", run } };
       }
-      if (computeDiffHash(run).diff_hash !== diff.diff_hash) throw new Error("O diff da worktree mudou durante a entrega. Nada foi copiado; rode verify.");
-      for (const t of temps) if (contentHash(realWt, t.rel) !== t.hash) throw new Error(`${t.rel} mudou na worktree durante a entrega. Nada foi copiado.`);
-      for (const t of temps) {
-        const problem = destProblem(t.rel);
-        if (problem) throw new Error(problem + " Nada foi copiado.");
+      linkBox(run, box);
+      const result = patchOver(box, head, runLinks(run));
+      const checks = runChecks({ ...run, worktree: box });
+      if (checks.some((check) => check.exit_code === null || /sandbox-exec:|sandbox_apply:|^bwrap:/m.test(check.detail || ""))) {
+        return { code: 8, body: { error: "verification_unavailable", checks, next_action: `deliver --run ${run.id} --yes`, hint: "Confira a sandbox do sistema. Nada foi aplicado.", run } };
       }
-    } catch (error) {
-      dropTemps();
-      return stopRun("delivery_aborted", error.message, run);
-    }
-    // Cada destino é conferido de novo logo antes do rename. A janela que resta exige outro processo
-    // trocando pastas do checkout ao mesmo tempo, e esse processo já pode escrever onde quiser.
-    const installed = [];
-    try {
-      for (const t of temps) {
-        const problem = destProblem(t.rel);
-        if (problem) throw new Error(problem);
-        fs.renameSync(t.tmp, t.dest);
-        installed.push(t.rel);
-        if (!insideTop(path.dirname(t.dest)) || contentHash(repo, t.rel) !== t.hash) throw new Error(`${t.rel} não ficou dentro do repositório como esperado.`);
+      const failed = checks.filter((check) => check.exit_code !== 0);
+      const mutated = !failed.length && sha256(patchOver(box, head, runLinks(run))) !== sha256(result);
+      if (failed.length || mutated) {
+        return { code: 8, body: { error: "deliver_acceptance_failed", head, failed, ...(mutated ? { detail: "Os critérios mudaram arquivos na worktree descartável." } : {}),
+          next_action: `run --run ${run.id}`, hint: "Os critérios falham com o patch sobre o HEAD atual do checkout principal. Nada foi aplicado.", run } };
       }
-    } catch (error) {
-      dropTemps();
-      writeRun(repo, { ...run, delivery_partial: { installed, at: new Date().toISOString(), error: error.message } });
-      return { code: 8, body: { error: "delivery_partial", installed, reason: error.message,
-        next_action: "A entrega parou no meio. Mostre ao usuário os arquivos já copiados (installed) e decida com ele antes de repetir." } };
+      // A worktree e o checkout não podem ter mudado durante a conferência.
+      if (computeDiffHash(run).diff_hash !== diff.diff_hash) return stopRun("diff_changed_since_acceptance", `verify --run ${run.id}`, run);
+      if (resolveSha(repo, "HEAD") !== head) return stopRun("deliver_conflict", `deliver --run ${run.id} --yes`, run);
+      fs.writeFileSync(tested, result, { mode: 0o600 });
+      const check = spawnSync("git", [...SAFE_GIT, "apply", "--check", "--whitespace=nowarn", tested], { cwd: repo, env: gitEnv(), encoding: "utf8" });
+      if (check.status !== 0) {
+        return { code: 8, body: { error: "deliver_conflict", head, detail: `${check.stderr || ""}${check.stdout || ""}`.trim().slice(-2000),
+          next_action: `deliver --run ${run.id} --yes`, hint: "O checkout principal tem mudanças locais nos caminhos do patch. Nada foi aplicado: mostre-as ao usuário.", run } };
+      }
+      const apply = spawnSync("git", [...SAFE_GIT, "apply", "--whitespace=nowarn", tested], { cwd: repo, env: gitEnv(), encoding: "utf8" });
+      if (apply.status !== 0) {
+        return { code: 8, body: { error: "deliver_conflict", head, detail: `${apply.stderr || ""}${apply.stdout || ""}`.trim().slice(-2000),
+          next_action: `status --run ${run.id}`, hint: "O git apply falhou no checkout principal. Confira o git status com o usuário.", run } };
+      }
+      const delivered = { diff_hash: diff.diff_hash, head, patch_hash: sha256(result), files: diff.files_changed,
+        checks: checks.map(({ argv, exit_code, duration_ms }) => ({ argv, exit_code, duration_ms })), at: new Date().toISOString() };
+      const saved = writeRun(repo, { ...run, status: "delivered", termination: "delivered", delivered });
+      return { code: 0, body: { applied: true, delivered, run: { id: saved.id, status: saved.status }, next_action: `cleanup --run ${saved.id} --yes --delete-branch`,
+        hint: "Patch aplicado no checkout principal, sem commit nem stage. Confira git status e git diff, commite e depois remova a worktree." } };
+    } finally {
+      unregister();
+      drop();
     }
-    const after = snapshot(repo);
-    const delivered = { mode: "copy", diff_hash: diff.diff_hash, head: worktreeGit(run, ["rev-parse", "HEAD"]).trim(), files, at: new Date().toISOString() };
-    // Só os caminhos entregues podem ter mudado no checkout durante a cópia. Se outro mudou, o retrato
-    // não é refeito e a guarda vai mostrar a mudança.
-    const moved = guardDiff(before, after, [], []);
-    const deliveredSet = new Set(files.map((file) => file.rel));
-    const extra = [...moved.added, ...moved.removed, ...moved.changed].filter((rel) => !deliveredSet.has(rel));
-    if (moved.head_changed || extra.length) {
-      // Registra a cópia, mas sem refazer o retrato: a guarda segue reprovando até o usuário conferir.
-      writeRun(repo, { ...run, delivered });
-      return { code: 8, body: { error: "main_changed_during_delivery", applied: true, delivered, unexpected: extra,
-        next_action: "A entrega foi copiada, mas outros caminhos mudaram no checkout principal ao mesmo tempo. A guarda não foi atualizada: confira essas mudanças com o usuário." } };
-    }
-    const tolerated = guardStatus(run).main?.tolerated || [];
-    const saved = writeRun(repo, { ...run, main_snapshot: after, delivered, tolerated_seen: seenTolerated(run, tolerated),
-      symlinks: runLinks(run).map((link) => ({ ...link, print: linkPrint(link.target) })) });
-    return { code: 0, body: { applied: true, delivered, run: { id: saved.id, status: saved.status },
-      next_action: "Entrega copiada para o checkout. Confira os arquivos e rode finish (ou cleanup) para remover a worktree." } };
   });
-}
-
-function guardSnapshot(opts) {
-  const repo = path.resolve(opts.repo || process.cwd());
-  const snap = snapshot(repo);
-  if (!opts.out) throw new Error("--out é obrigatório.");
-  fs.writeFileSync(opts.out, JSON.stringify(snap, null, 2));
-  return { code: 0, body: { snapshot: opts.out } };
-}
-
-function guardCheck(opts) {
-  const repo = path.resolve(opts.repo || process.cwd());
-  const previous = JSON.parse(fs.readFileSync(opts.snapshot, "utf8"));
-  const current = snapshot(repo);
-  const same = snapshotsEqual(previous, current);
-  return { code: same ? 0 : 5, body: { guard_ok: same, previous, current } };
 }
 
 function stopActive(signal) {
@@ -3553,21 +3263,17 @@ function stopActive(signal) {
 const HELP = {
   doctor: "doctor [--repo <repo>] [--canary [executor]]  Por executor: instalado, versão, login, teste da sandbox, limite confirmado e modelos disponíveis com a família.",
   init: "init [--repo <repo>] [--show | --harnesses a,b --never x,y:glob --implement e:m --review e:m --ask e:m,e:m [--repo-local]]  Sem flags devolve o que o doctor achou e as perguntas para o usuário; com flags grava a config.",
-  plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]],"executor":"codex"}. executor é obrigatório sem padrão implement na config. Opcionais model e effort (sem eles vale o padrão da CLI), risk normal|high, task_key (liga execuções da mesma tarefa; o id é a execução), max_attempts (padrão 4 por task_key), timeout_sec, context_files, setup, allow_dirty_base (só para mudança local dentro de allowed_paths), guard_ignore, guard_tolerate (pastas que o coordenador escreve no principal durante a execução, fora de allowed_paths; .kondo/cards/, .kondo/refs/ e .kondo/.cache/ já são toleradas).',
+  plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]],"executor":"codex"}. executor é obrigatório sem padrão implement na config. Opcionais model e effort (sem eles vale o padrão da CLI), risk normal|high, task_key (liga execuções da mesma tarefa; o id é a execução), max_attempts (padrão 4 por task_key), timeout_sec, context_files, setup, allow_dirty_base (só para mudança local dentro de allowed_paths). Guarda: mudança no checkout principal dentro de allowed_paths, ou no .git/HEAD da worktree, bloqueia verify, review, o aceite e o deliver; qualquer outra mudança no principal sai em main_changes e o aceite pede --ack <ack_hash>.',
   run: "run --repo <repo> (--approved <plan_id> | --run <id>)  Só após o ok no chat. --approved prepara a worktree, executa e verifica; --run repete a execução aprovada na mesma worktree e verifica.",
   status: "status --job <id> | --repo <repo> [--run <id> [--diff]]  Com --run, traz o next_action.",
   verify: "verify --repo <repo> --run <id>  Coleta e verifica o diff atual.",
   amend: "amend --run <id> --allow-path <path>... [--approved <hash>]",
   review: "review --repo <repo> --run <id> [--executor <e> [--model <m>]] [--effort e] [--follow-up] [--record <parecer.json> [--model <m>] [--diff-hash <h>]] [--focus \"...\"] [--attach a.png,b.png] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout]  Sem --executor usa o padrão review da config. Vale o mesmo executor do autor com outro modelo; a independência (cross_family, same_family_other_model, same_model_clean_context) fica registrada. Dentro do Claude Code, o Claude volta como handoff.prompt_file; --record registra o JSON do subagente.",
-  ask: "ask [--repo <repo>] [--base <ref>] [--panel e:m,e:m[,e:m] | --executor <e> [--model <m>]] [--effort e] --question <arquivo|-> [--out <arquivo; pasta no painel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--attach ...] [--only-attachments]  Sem --executor nem --panel usa o padrão ask da config. --check valida sem rodar. Dentro do Claude Code, Claude volta como handoff.prompt_file. O resultado separa answer_ok de guard_ok.",
-  finish: "finish --run <id> [--accepted yes|no] [--notes <texto>] [--tolerated <hash>] [--cleanup]  Registra o aceite ou a recusa. Com a entrega já integrada no HEAD ou copiada (deliver --copy), --cleanup remove a worktree e a branch no mesmo passo.",
-  deliver: "deliver --repo <repo> --run <id> --copy [--yes] [--tolerated <hash>]  Entrega sem commit: copia os arquivos do diff aceito da worktree para o checkout principal (sem remoções, sem sobrescrever o que mudou no principal). Sem --yes só mostra a lista; com --yes é integração e pede o ok do usuário.",
-  "merge-check": "merge-check --repo <repo> --run <id> [--authorized <sha>] [--tolerated <hash>]",
-  cleanup: "cleanup --repo <repo> (--list | --merged --yes | --run <id> --yes [--discard] [--delete-branch])  --delete-branch só apaga branch integrada no HEAD; com commits fora dele, exige --discard.",
+  ask: "ask [--repo <repo>] [--base <ref>] [--panel e:m,e:m[,e:m] | --executor <e> [--model <m>]] [--effort e] --question <arquivo|-> [--out <arquivo; pasta no painel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--attach ...] [--only-attachments]  Sem --executor nem --panel usa o padrão ask da config. --check valida sem rodar. Dentro do Claude Code, Claude volta como handoff.prompt_file. Mudança no checkout principal durante a consulta sai em main_changes.",
+  finish: "finish --run <id> [--accepted yes|no] [--notes <texto>] [--ack <ack_hash>] [--cleanup]  Registra o aceite ou a recusa. O aceite pede --ack quando o checkout principal mudou fora do escopo (main_changes). Depois do deliver, --cleanup remove a worktree e a branch no mesmo passo.",
+  deliver: "deliver --repo <repo> --run <id> [--yes]  Só para execução aceita. Confere o patch aceito sobre o HEAD atual numa worktree descartável (aplica limpo e passa nos critérios) e o aplica no checkout principal, sem commit nem stage; o commit é do coordenador. Sem --yes só mostra os arquivos; com --yes é integração e pede o ok do usuário.",
+  cleanup: "cleanup --repo <repo> (--list | --merged --yes | --run <id> --yes [--discard] [--delete-branch])  Execução entregue, recusada ou sem diff sai sem --discard; aceita e não entregue, ou com diff, exige --discard.",
   extend: "extend --repo <repo> --run <id> [--seconds 1800]  Prorroga o prazo do executor em andamento.",
-  "guard-rebase": "guard-rebase --repo <repo> --run <id> [--yes]  Mostra o que mudou no checkout principal e, com --yes, aceita como mudança sua e refaz o retrato.",
-  "guard-snapshot": "guard-snapshot --repo <repo> --out <arquivo>",
-  "guard-check": "guard-check --repo <repo> --snapshot <arquivo>",
 };
 
 async function main() {
@@ -3586,7 +3292,7 @@ async function main() {
     else if (cmd === "amend") result = amend(opts);
     else if (cmd === "finish") {
       result = finish(opts);
-      if (opts.accepted === "yes" && (result.code === 0 || result.body.error === "uncommitted")) {
+      if (opts.accepted === "yes" && result.code === 0) {
         await suggestKondo(readRun(repoTop(opts.repo || process.cwd()), opts.run), result, runsFor, true);
       }
     }
@@ -3604,12 +3310,8 @@ async function main() {
     // --check só valida: não abre job (o id de --job fica livre para a consulta de verdade).
     else if (cmd === "ask") result = opts.check === true ? await askOrPanel(opts) : await observe(stateRoot(), cmd, opts, dispatcherStamp, askOrPanel);
     else if (cmd === "deliver") result = deliver(opts);
-    else if (cmd === "merge-check") result = mergeCheck(opts);
     else if (cmd === "cleanup") result = cleanup(opts);
     else if (cmd === "status") result = status(opts);
-    else if (cmd === "guard-snapshot") result = guardSnapshot(opts);
-    else if (cmd === "guard-check") result = guardCheck(opts);
-    else if (cmd === "guard-rebase") result = guardRebase(opts);
     else {
       throw new Error("Comando desconhecido. Consulte help.");
     }

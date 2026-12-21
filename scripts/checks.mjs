@@ -4,9 +4,11 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
-const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup guard_ignore guard_tolerate".split(" "));
+const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup".split(" "));
 const REMOVED = { role: "papel saiu: o executor e o modelo vêm do contrato ou da config", profile: "perfil saiu: informe executor e model",
-  isolation: "toda execução roda em worktree", confirm_inplace: "inplace saiu", base_sha: "o plano parte sempre do HEAD", repo: "use --repo na linha de comando", brief_path: "ponha o pedido em brief" };
+  isolation: "toda execução roda em worktree", confirm_inplace: "inplace saiu", base_sha: "o plano parte sempre do HEAD", repo: "use --repo na linha de comando", brief_path: "ponha o pedido em brief",
+  guard_ignore: "a guarda tem uma regra só: mudança fora de allowed_paths não bloqueia e o aceite pede --ack",
+  guard_tolerate: "a guarda tem uma regra só: mudança fora de allowed_paths não bloqueia e o aceite pede --ack" };
 
 export function checkTask(task) {
   for (const key of Object.keys(task)) {

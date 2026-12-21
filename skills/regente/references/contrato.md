@@ -4,7 +4,7 @@
 
 Obrigatórios: `id`, `brief`, `allowed_paths` (caminhos relativos exatos ou pastas com barra final), `acceptance` (comandos como listas de argumentos) e `executor`, se a config não tiver padrão `implement`.
 
-Opcionais: `model`, `effort` (`low`, `medium`, `high`, `xhigh`, `max`), `risk`, `task_key`, `max_attempts`, `timeout_sec`, `context_files`, `allow_dirty_base`, `setup` (`command`, `link`, `symlink`, `timeout_sec`), `guard_ignore` e `guard_tolerate`. Campo desconhecido é erro; `role`, `profile`, `isolation`, `base_sha` e `repo` saíram.
+Opcionais: `model`, `effort` (`low`, `medium`, `high`, `xhigh`, `max`), `risk`, `task_key`, `max_attempts`, `timeout_sec`, `context_files`, `allow_dirty_base`, e `setup` (`command`, `link`, `symlink`, `timeout_sec`). Campo desconhecido é erro; `role`, `profile`, `isolation`, `base_sha`, `repo`, `guard_ignore` e `guard_tolerate` saíram.
 
 - A worktree parte do HEAD. Mudança local dentro de `allowed_paths` bloqueia o `plan`: só use `allow_dirty_base: true` com o ok do usuário. Mudança fora do escopo sai como aviso em `dirty_outside_scope`.
 - `context_files` leva arquivos não commitados como cópia somente leitura, fora da worktree, citada no prompt (até 5 MB, sem `.git` nem arquivo sensível).
@@ -23,7 +23,12 @@ Tudo é opcional. `never` aceita `executor` ou `executor:glob-de-modelo`; um glo
 
 ## Guarda do checkout principal
 
-Enquanto o executor roda, você pode escrever em `.kondo/cards/`, `.kondo/refs/`, `.kondo/.cache/` e nas pastas de `guard_tolerate` (que não podem cruzar `allowed_paths`): a guarda lista o que tolerou em `main_tolerated` e o aceite pede `--tolerated <hash>`. Outra mudança no principal reprova a guarda; confira com `guard-rebase --run <id>` e só use `--yes` para mudança sua ou do usuário. Se a configuração de agente mudou na worktree, outro executor não a abre (`agent_config_changed`) e o revisor roda numa pasta neutra.
+Uma regra só, a partir do retrato que o `run` tira do checkout principal na preparação:
+
+- **Bloqueia** `verify`, `review`, `finish --accepted yes` e `deliver`: mudança no principal dentro de `allowed_paths` (disco, índice ou arquivo não rastreado, inclusive a origem de um rename), ou o `.git`/HEAD da worktree mexido de dentro dela (commit, reset, checkout). A resposta traz `guard.blocking`. Se a mudança no principal for desfeita, a guarda volta a passar; com o `.git` da worktree mexido, descarte a execução.
+- **Pede ciência**: qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, escrita pela pasta de `setup.symlink`) sai em `main_changes` com `ack_hash`. O aceite exige `--ack <ack_hash>` igual ao atual; se o conjunto mudar depois, o hash antigo é recusado (`ack_required`, com `ack_stale`).
+
+O `deliver` aplica o patch sobre o HEAD atual, então commits do coordenador no principal durante a execução não atrapalham: se o patch não aplicar limpo, a resposta é `deliver_conflict`; se os critérios falharem sobre o HEAD atual, `deliver_acceptance_failed`. Nos dois casos nada é aplicado. Se a configuração de agente mudou na worktree, outro executor não a abre (`agent_config_changed`) e o revisor roda numa pasta neutra.
 
 ## Cotas e falhas
 

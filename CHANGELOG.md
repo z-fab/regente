@@ -1,6 +1,14 @@
 # Changelog
 
 ## Não lançado
+
+### Guarda única e entrega por patch
+- A guarda tem uma regra só. Bloqueia `verify`, `review`, `finish --accepted yes` e `deliver` uma mudança no checkout principal dentro de `allowed_paths` (disco, índice, não rastreado, origem de rename) ou o `.git`/HEAD da worktree mexido de dentro dela (`worktree_git_changed`, inclusive commit na worktree). Qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, pasta de `setup.symlink`) não bloqueia: sai em `main_changes` com `ack_hash`, e `finish --accepted yes` exige `--ack <hash>` igual ao atual (`ack_required`; hash velho sai com `ack_stale`). O retrato é interno.
+- Saíram `guard-rebase`, `guard-snapshot`, `guard-check`, `guard_ignore`, `guard_tolerate` (com erro claro no contrato), as pastas toleradas do kondo, `--tolerated`, o avanço aprovado da guarda e a detecção de rebase da worktree.
+- `deliver --run <id> [--yes]` é a entrega: só para execução aceita, com o diff igual ao aceito (`diff_changed_since_acceptance`). Numa worktree descartável no HEAD atual do principal, aplica o patch aceito (`git apply --3way`) e roda os critérios na sandbox, com os mesmos `setup.link`/`setup.symlink`; falhando, recusa com `deliver_conflict` ou `deliver_acceptance_failed` e nada é aplicado. Passando, aplica no checkout principal o resultado conferido com `git apply` (remoções, renomes, arquivos novos e binários), sem commit nem stage; o commit é do coordenador. A execução fica `delivered`.
+- Saíram `merge-check` (e `--authorized`), `deliver --copy` e o fluxo de commit do coordenador na worktree. O `finish` não depende de commit: o aceite aponta `deliver --run <id> --yes`, e depois da entrega `finish --cleanup` remove a worktree.
+- `cleanup`: execução entregue ou recusada (com a worktree no diff entregue ou recusado) sai sem `--discard`, e a branch dela conta como integrada; aceita e não entregue, ou com diff, recusa com `discard_required`.
+- `ask` não reprova mais a resposta quando o checkout principal muda durante a consulta: lista em `main_changes`.
 - Kondo opcional: o Regente não importa mais o plugin vizinho; com `.kondo/` presente, só sugere o comando do cartão (`references/kondo.md`).
 
 ### Correções de aceite e isolamento
@@ -8,14 +16,13 @@
 - Diff que mexe em configuração de agente (`.claude/`, `AGENTS.md`...) não trava mais o aceite com `risk: high`: o `review` roda o revisor numa pasta neutra, só com o diff e o contrato, e registra `context: "neutral"`.
 - Dentro do Claude Code, `review --executor claude` devolve o prompt do subagente (`handoff.prompt_file`, com o diff em arquivo) e `review --run <id> --record <arquivo.json> --model <m> [--diff-hash <h>]` registra o parecer: o JSON passa pelo schema de revisão e fica preso ao diff e à base.
 - A execução pelo Claude dentro do Claude Code fica em `handoff`, com o prompt do subagente em `handoffs/<id>.md` no estado (worktree absoluta, escopo, critérios, modelo); `run --run <id>` grava o mesmo prompt, e o `verify` fecha o ciclo.
-- Verificação, revisão e veredito ficam presos ao plano, à base e ao diff: depois de um rebase, mesmo com o diff igual, deixam de valer.
-- A guarda do checkout principal vê mudança só no índice (o blob preparado de cada caminho) e troca de branch no mesmo commit (`branch_changed`).
+- Verificação, revisão e veredito ficam presos ao plano, à base e ao diff.
+- A guarda do checkout principal vê mudança só no índice (o blob preparado de cada caminho) e troca de branch no mesmo commit.
 - Toda gravação de execução passa por uma trava do run e confere a versão (`rev`): uma gravação sobre uma leitura velha é recusada com `run_changed_since_snapshot`, em vez de apagar a outra.
 - `setup.link` só copia arquivo ignorado pelo Git, sem `..` nem `.git`, e não sobrescreve nada na worktree.
 
 ### Outras correções
 - `cleanup --list` volta a achar worktrees órfãs (a pasta das worktrees leva o hash do repositório).
-- `merge-check` e `deliver` aceitam `--tolerated`.
 - `ask` com resposta vazia sai com `empty_answer`; `ask --check --job <id>` não reserva o id; um SIGINT no meio do `ask` remove a worktree da consulta.
 - `plan` e `run` avisam (`warnings`) quando o repositório tem submódulos, que a worktree não traz.
 - O modelo efetivo do Codex e do Antigravity sai dos eventos JSONL.
