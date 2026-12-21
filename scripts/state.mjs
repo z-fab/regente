@@ -130,8 +130,7 @@ export function acquireLock(repo, lockName = "prepare.lock") {
   ensureDir(claims);
   const name = `${process.pid}-${dispatcherStamp || ""}-${crypto.randomUUID()}`;
   const claim = path.join(claims, name);
-  // A prorrogação de prazo tem seu próprio mecanismo de repetição.
-  const deadline = Date.now() + (lockName.startsWith("deadline-") ? 0 : 10000);
+  const deadline = Date.now() + 10000;
   for (;;) {
     const legacy = path.join(dir, lockName);
     let owner = Number(readText(legacy));

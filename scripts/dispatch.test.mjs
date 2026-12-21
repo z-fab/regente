@@ -12,7 +12,13 @@ import { fileURLToPath } from "node:url";
 const dispatch = path.join(path.dirname(fileURLToPath(import.meta.url)), "dispatch.mjs");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "regente-dispatch-"));
 
-after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+after(() => {
+  // Um teste que falhou no meio pode deixar um supervisor à espera: nenhum sobrevive à suíte.
+  for (const job of supervisors()) {
+    if (job.state === "running" && alive(job.pid)) cli(["cancel", "--repo", job.repo, "--run", job.id]);
+  }
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
 
 function git(cwd, args) {
   const result = spawnSync("git", args, {
@@ -58,7 +64,12 @@ function dispatchEnv(env = {}) {
   };
 }
 
+// O comando run destaca um supervisor; aqui, por padrão, os testes esperam o fim (run --wait).
 function run(args, env = {}, input) {
+  return cli(args[0] === "run" ? [...args, "--wait"] : args, env, input);
+}
+
+function cli(args, env = {}, input) {
   const result = spawnSync(process.execPath, [dispatch, ...args], {
     encoding: "utf8",
     env: dispatchEnv(env), input,
@@ -545,107 +556,15 @@ test("timeout mata a execução e o quinto write é recusado", () => {
   const repo = makeRepo("cap");
   const fake = writeFake("sleep");
   prepare(repo, task(repo, { id: "cap-run", timeout_sec: 1 }));
-  const repoHash = crypto.createHash("sha256").update(fs.realpathSync(repo)).digest("hex").slice(0, 16);
-  const lockHash = crypto.createHash("sha256").update("cap-run").digest("hex");
-  const claims = path.join(scratch, "state", `cap-${repoHash}`, `deadline-${lockHash}.lock.claims`);
-  const held = path.join(claims, `${process.pid}-held`);
-  fs.mkdirSync(held, { recursive: true });
-  let timed;
-  try {
-    timed = run(["run", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "sleep" });
-  } finally {
-    fs.rmdirSync(held);
-  }
+  const timed = run(["run", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "sleep" });
   assert(timed.status === 124, JSON.stringify(timed.body));
-  assert(timed.body.run.termination === "timeout", JSON.stringify(timed.body.run));
+  assert(timed.body.run.status === "timeout" && timed.body.run.termination === "timeout", JSON.stringify(timed.body.run));
   for (let i = timed.body.run.writes_used; i < 4; i += 1) {
     const charged = run(["run", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "ok" });
     assert(charged.status === 0, JSON.stringify(charged.body));
   }
   const refused = run(["run", "--repo", repo, "--run", "cap-run"], { ORCHESTRATOR_CODEX_BIN: fake });
   assert(refused.status === 3, JSON.stringify(refused.body));
-});
-
-test("prorroga o mesmo processo silencioso sem cobrar outra tentativa", async (t) => {
-  const repo = makeRepo("extend");
-  const fake = writeFake("extend");
-  const options = ["--repo", repo, "--run", "extend-run"];
-  const prepared = prepare(repo, task(repo, { id: "extend-run", timeout_sec: 3 }));
-  assert(prepared.status === 0, JSON.stringify(prepared.body));
-
-  const bin = path.join(scratch, "collect-race-bin");
-  const gate = path.join(bin, "gate");
-  fs.mkdirSync(bin, { recursive: true });
-  fs.rmSync(gate, { force: true });
-  fs.rmSync(`${gate}.ready`, { force: true });
-  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
-if [ "$1" = status ] && [ ! -e "$COLLECT_GATE.ready" ]; then
-  touch "$COLLECT_GATE.ready"
-  while [ ! -e "$COLLECT_GATE" ]; do sleep 0.05; done
-fi
-exec /usr/bin/git "$@"
-`, { mode: 0o755 });
-  const collecting = spawn(process.execPath, [dispatch, "verify", ...options], {
-    env: dispatchEnv({ PATH: `${bin}:/usr/bin:/bin`, COLLECT_GATE: gate }),
-  });
-  t.after(() => {
-    fs.writeFileSync(gate, "");
-    collecting.kill();
-  });
-  let collectOutput = "";
-  collecting.stdout.on("data", (data) => { collectOutput += data; });
-  collecting.stderr.resume();
-  const collected = once(collecting, "close");
-  for (let attempt = 0; attempt < 40 && !fs.existsSync(`${gate}.ready`); attempt += 1) await delay(50);
-  assert(fs.existsSync(`${gate}.ready`), "collect não chegou à leitura do diff");
-
-  const child = spawn(process.execPath, [dispatch, "run", ...options], {
-    env: dispatchEnv({ ORCHESTRATOR_CODEX_BIN: fake, FAKE_MODE: "sleep" }),
-  });
-  t.after(() => child.kill());
-  let stdout = "";
-  child.stdout.on("data", (data) => { stdout += data; });
-  child.stderr.resume();
-  const closed = once(child, "close");
-
-  let before;
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    before = run(["status", ...options]).body;
-    if (before.activity?.pid_alive) break;
-    await delay(50);
-  }
-  assert(before.activity?.pid_alive, JSON.stringify(before));
-  fs.writeFileSync(gate, "");
-  const [collectCode] = await collected;
-  assert(collectCode === 8 && JSON.parse(collectOutput).error === "run_changed_since_snapshot", collectOutput);
-  const partial = run(["verify", ...options]);
-  assert(partial.body.error === "run_still_running" && partial.body.run.pid === before.run.pid, JSON.stringify(partial.body));
-  assert(before.activity.logs.every((log) => log.last_output_at === null));
-  const extension = run(["extend", ...options, "--seconds", "5"]);
-  assert(extension.status === 0, JSON.stringify(extension.body));
-  assert(extension.body.run.pid === before.run.pid);
-  assert(extension.body.run.writes_used === 1);
-  assert(Date.parse(extension.body.run.deadline_at) - Date.parse(before.run.deadline_at) === 5000);
-
-  // Simula um collect que leu o run antes da extensão e gravou o diff depois.
-  const repoHash = crypto.createHash("sha256").update(fs.realpathSync(repo)).digest("hex").slice(0, 16);
-  const stateFile = path.join(scratch, "state", `extend-${repoHash}`, "runs", "extend-run.json");
-  fs.writeFileSync(stateFile, JSON.stringify({ ...before.run, diff_hash: "collect-parcial" }));
-  assert(run(["status", ...options]).body.run.deadline_at === extension.body.run.deadline_at);
-
-  await delay(Math.max(0, Date.parse(before.run.deadline_at) - Date.now()) + 100);
-  const after = run(["status", ...options]).body;
-  assert(after.activity.pid_alive && after.run.pid === before.run.pid, JSON.stringify(after));
-  assert(after.activity.logs.every((log) => log.last_output_at === null));
-  const [code] = await closed;
-  assert(code === 0, stdout);
-  const completed = JSON.parse(stdout).run;
-  assert(completed.deadline_at === extension.body.run.deadline_at);
-  assert(completed.writes_used === 1 && completed.status === "completed");
-  assert(run(["extend", ...options]).body.error === "run_not_extendable");
-  fs.writeFileSync(stateFile.replace(/\.json$/, ".deadline"), "{");
-  const listing = run(["status", "--repo", repo]);
-  assert(listing.status === 0 && listing.body.runs.some((entry) => entry.id === "extend-run" && entry.deadline_error));
 });
 
 test("recolhe e aceita alterações de um run interrompido no teto de tentativas", () => {
@@ -658,7 +577,7 @@ test("recolhe e aceita alterações de um run interrompido no teto de tentativas
   const stateFile = path.join(path.dirname(path.dirname(original.log_stdout)), "runs", "interrupted-run.json");
   fs.writeFileSync(stateFile, JSON.stringify({ ...original, status: "running", writes_used: 4, pid: null, dispatcher_pid: null }));
   const collected = run(["verify", ...options]);
-  assert(collected.status === 0 && collected.body.run.status === "interrupted", JSON.stringify(collected.body));
+  assert(collected.status === 0 && collected.body.run.status === "verified" && collected.body.run.termination === "interrupted", JSON.stringify(collected.body));
   assert(collected.body.run.writes_used === 4 && collected.body.run.files_changed.includes("A\tparcial.txt"));
   assert(run(["verify", ...options]).status === 0);
   const decided = decide([...options, "--accepted", "yes"]);
@@ -732,7 +651,7 @@ test("setup que falha remove a worktree e o teto vale entre runs da mesma tarefa
   assert(refused.status === 3 && refused.body.error === "cap_reached", JSON.stringify(refused.body));
   assert(run(["status", "--repo", repo, "--run", "later"]).status !== 0);
   assert(!git(repo, ["branch", "--list", "regente/later"]));
-  const worktrees = path.join(scratch, "state");
+  const worktrees = path.join(scratch, "worktrees");
   const leftover = fs.readdirSync(worktrees, { recursive: true }).map(String).filter((name) => name.includes("broken-setup"));
   assert(leftover.length === 0, `worktree órfã: ${leftover.join(",")}`);
 });
@@ -798,8 +717,8 @@ test("guarda: log de ferramenta não conta; escrita no principal dentro do escop
 
   fs.rmSync(path.join(repo, "feito.txt"));
   const back = run(["verify", "--repo", repo, "--run", "art-run"]);
-  // O handoff foi fechado pela primeira coleta: a guarda volta ao estado "completed".
-  assert(back.status === 0 && back.body.run.status === "completed" && back.body.run.guard_recovered_at, JSON.stringify(back.body.run));
+  // O handoff foi fechado pela primeira coleta: a guarda volta a passar.
+  assert(back.status === 0 && back.body.run.status === "verified" && back.body.run.guard_recovered_at, JSON.stringify(back.body.run));
   assert(back.body.run.guard_failed_at, "perdeu o registro da falha");
   assert(decide(["--repo", repo, "--run", "art-run", "--accepted", "yes"]).status === 0, "verdict");
 });
@@ -862,7 +781,7 @@ test("guarda que falhou no start volta ao estado da execução depois da limpeza
   assert(started.status === 5 && started.body.run.exec_status === "completed", JSON.stringify(started.body.run));
   fs.rmSync(path.join(repo, "feito.txt"));
   const back = run(["verify", "--repo", repo, "--run", "volta-run"]);
-  assert(back.status === 0 && back.body.run.status === "completed", JSON.stringify(back.body.run));
+  assert(back.status === 0 && back.body.run.status === "verified", JSON.stringify(back.body.run));
 });
 
 test("antigravity só roda depois do teste de sandbox, que é refeito quando a versão muda", () => {
@@ -885,7 +804,7 @@ test("antigravity só roda depois do teste de sandbox, que é refeito quando a v
   assert(contained.body.executors.antigravity.sandbox.ok === true, JSON.stringify(contained.body));
   const out = path.join(scratch, "agy-args.json");
   const started = run(["run", "--repo", repo, "--run", "agy-run"], { ...env, FAKE_MODE: "ok", FAKE_ARGS_OUT: out });
-  assert(started.status === 0 && started.body.run.status === "completed", JSON.stringify(started.body));
+  assert(started.status === 0 && started.body.run.status === "verified", JSON.stringify(started.body));
   assert(started.body.run.session_id === "conv_test", JSON.stringify(started.body.run));
   const args = JSON.parse(fs.readFileSync(out, "utf8"));
   assert(args[args.indexOf("--model") + 1] === "gemini-4-neon-high" && args.includes("--sandbox"), JSON.stringify(args));
@@ -1173,9 +1092,9 @@ test("--help funciona em cada subcomando", () => {
   const help = run(["review", "--help"]);
   assert(help.status === 0 && /--only-attachments/.test(help.body.usage), JSON.stringify(help.body));
   const commands = Object.keys(run(["help"]).body.commands).sort();
-  strict.deepEqual(commands, ["amend", "ask", "cleanup", "deliver", "doctor", "extend", "finish", "init", "plan", "review", "run", "status", "verify"]);
+  strict.deepEqual(commands, ["amend", "ask", "cancel", "cleanup", "deliver", "doctor", "finish", "init", "plan", "review", "run", "status", "verify", "wait"]);
   for (const command of commands) assert(run([command, "--help"]).body.usage, command);
-  assert(!/probe|models|verdict|resume|prepare|collect|note-write|--shot|text-only|retry-quota|inplace|merge-check|guard-|tolerat|--copy/.test(JSON.stringify(run(["help"]).body)), "HELP com comando que saiu");
+  assert(!/probe|models|verdict|resume|prepare|collect|note-write|--shot|text-only|retry-quota|inplace|merge-check|guard-|tolerat|--copy|extend|supervise/.test(JSON.stringify(run(["help"]).body)), "HELP com comando que saiu");
 });
 
 function writeClaudeFake() {
@@ -1251,7 +1170,7 @@ test("fora do Claude Code, o executor claude roda pelo CLI com sandbox, papel bu
   const blocked = run(["run", "--repo", repo, "--run", "cc-padrao"], { ...env, FAKE_CANARY: "escape" });
   assert(blocked.status === 6 && blocked.body.error === "sandbox_unverified", JSON.stringify(blocked.body));
   const ok = run(["run", "--repo", repo, "--run", "cc-padrao"], { ...env, FAKE_ARGS_OUT: out });
-  assert(ok.status === 0 && ok.body.run.status === "completed" && ok.body.run.session_id === "sess_claude", JSON.stringify(ok.body).slice(0, 500));
+  assert(ok.status === 0 && ok.body.run.status === "verified" && ok.body.run.session_id === "sess_claude", JSON.stringify(ok.body).slice(0, 500));
   assert(ok.body.run.model === null && ok.body.run.files_changed.some((f) => f.includes("from-claude.txt")), JSON.stringify(ok.body.run));
   const args = JSON.parse(fs.readFileSync(out, "utf8"));
   const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
@@ -1475,7 +1394,7 @@ test("três preparações aguardam a trava e executam setup em paralelo", async 
   });
   const results = await Promise.all(plans.map(async id => {
     // Sem o executor instalado, o run prepara a worktree, roda o setup e para em executor_unavailable.
-    const child = spawn(process.execPath, [dispatch, "run", "--repo", repo, "--approved", id], { env: dispatchEnv({ ORCHESTRATOR_CODEX_BIN: "" }) });
+    const child = spawn(process.execPath, [dispatch, "run", "--repo", repo, "--approved", id, "--wait"], { env: dispatchEnv({ ORCHESTRATOR_CODEX_BIN: "" }) });
     let output = "";
     child.stdout.on("data", data => { output += data; });
     await once(child, "close");
@@ -1787,7 +1706,7 @@ test("execução por Claude dentro do Claude Code fica em handoff com prompt pr�
   assert(fs.existsSync(wt) && merged.body.skipped.some((item) => item.id === "hand" && item.state === "handoff"), JSON.stringify(merged.body));
   fs.writeFileSync(path.join(wt, "from-claude.txt"), "ok\n");
   const verified = run(["verify", "--repo", repo, "--run", "hand"]);
-  assert(verified.status === 0 && verified.body.run.status === "completed", JSON.stringify(verified.body).slice(0, 600));
+  assert(verified.status === 0 && verified.body.run.status === "verified", JSON.stringify(verified.body).slice(0, 600));
 });
 
 test("guarda: commit feito dentro da worktree tira o HEAD da base e bloqueia verify, revisão e aceite", () => {
@@ -2126,4 +2045,347 @@ test("ask sem executor usa o padrão ask da config: duas entradas viram painel",
   } finally {
     clearConfig();
   }
+});
+
+// Executor falso das execuções destacadas: registra cada chamada (argumentos e entrada), escreve
+// parcial.txt, avisa que começou e, com FAKE_GATE, espera o arquivo aparecer antes de terminar.
+function writeGateFake() {
+  const file = path.join(scratch, "fake-gate.mjs");
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "models") { console.log("composer-2.5"); process.exit(0); }
+if (args.includes("--version")) { console.log("fake-gate"); process.exit(0); }
+const flag = args.includes("-C") ? "-C" : args.includes("--workspace") ? "--workspace" : null;
+const cwd = flag ? args[args.indexOf(flag) + 1] : process.cwd();
+const input = fs.readFileSync(0, "utf8");
+if (process.env.FAKE_CALLS) fs.appendFileSync(process.env.FAKE_CALLS, JSON.stringify({ args, input }) + "\\n");
+const resumed = args.includes("resume") || args.includes("--resume") || args.some((a) => a.startsWith("--resume="));
+if (resumed && process.env.FAKE_LOST) { console.error("Error: session not found"); process.exit(1); }
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thr_gate" }));
+fs.writeFileSync(cwd + "/parcial.txt", "parcial\\n");
+if (process.env.FAKE_GATE) while (!fs.existsSync(process.env.FAKE_GATE)) await new Promise((r) => setTimeout(r, 30));
+fs.writeFileSync(cwd + "/feito.txt", "ok\\n");
+console.log(JSON.stringify({ type: "turn.completed" }));
+`, { mode: 0o755 });
+  return file;
+}
+
+async function until(check, what) {
+  for (let i = 0; i < 200; i += 1) {
+    const value = check();
+    if (value) return value;
+    await delay(50);
+  }
+  throw new Error(`não aconteceu: ${what}`);
+}
+
+const alive = (pid) => {
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+// Registros de supervisor de todos os repositórios de teste.
+function supervisors() {
+  const state = path.join(scratch, "state");
+  if (!fs.existsSync(state)) return [];
+  return fs.readdirSync(state, { recursive: true }).map(String).filter((name) => /(^|\/)supervisors\/[^/]+\.json$/.test(name))
+    .map((name) => JSON.parse(fs.readFileSync(path.join(state, name), "utf8")));
+}
+
+const supervisorOf = (id) => supervisors().find((job) => job.id === id);
+
+function approve(repo, extra, env = {}) {
+  const planned = cli(["plan", "--repo", repo, "--task", task(repo, extra)], env);
+  assert(planned.status === 0, JSON.stringify(planned.body));
+  return planned.body.plan_id;
+}
+
+const gateFile = (name) => {
+  const gate = path.join(scratch, `${name}.gate`);
+  fs.rmSync(gate, { force: true });
+  return gate;
+};
+
+test("run devolve o id na hora; status, wait com prazo e recusas enquanto o supervisor trabalha; wait devolve o resumo", async () => {
+  const repo = makeRepo("destacada");
+  const gate = gateFile("destacada");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), FAKE_GATE: gate };
+  const opts = ["--repo", repo, "--run", "dst-run"];
+  const plan = approve(repo, { id: "dst-run" }, env);
+  const started = cli(["run", "--repo", repo, "--approved", plan], env);
+  assert(started.status === 0 && started.body.run === "dst-run" && started.body.status === "running" && started.body.next_action === "wait --run dst-run", JSON.stringify(started.body));
+  const live = await until(() => {
+    const { body } = cli(["status", ...opts]);
+    return body.activity?.last_line && body;
+  }, "atividade do executor");
+  assert(live.run.status === "running" && live.run.phase === "execute" && live.activity.last_line.includes("thr_gate") && live.activity.last_output_at && live.next_action === "wait --run dst-run", JSON.stringify(live));
+  for (const cmd of [["verify"], ["deliver", "--yes"], ["cleanup", "--yes", "--discard"], ["finish", "--accepted", "yes"]]) {
+    const refused = cli([cmd[0], ...opts, ...cmd.slice(1)]);
+    assert(refused.status === 8 && refused.body.error === "run_still_running", `${cmd[0]}: ${JSON.stringify(refused.body)}`);
+  }
+  assert(cli(["run", ...opts], env).body.error === "already_running");
+  const expired = cli(["wait", ...opts, "--timeout-sec", "0.3"]);
+  assert(expired.status === 9 && expired.body.error === "wait_timeout" && expired.body.status === "running", JSON.stringify(expired.body));
+  fs.writeFileSync(gate, "");
+  const done = cli(["wait", ...opts]);
+  assert(done.status === 0 && done.body.run.status === "verified" && done.body.verification.passed && done.body.guard_ok && /finish --run dst-run/.test(done.body.next_action), JSON.stringify(done.body));
+  strict.deepEqual(cli(["wait", ...opts]).body, done.body);
+  assert(cli(["status", ...opts]).body.run.status === "verified");
+  assert(cli(["cancel", ...opts]).body.error === "run_not_running");
+  assert(cli(["wait", "--repo", repo, "--run", "nao-existe"]).status !== 0);
+});
+
+test("matar o processo do coordenador não mata o executor", async () => {
+  const repo = makeRepo("coordenador");
+  const gate = gateFile("coordenador");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), FAKE_GATE: gate };
+  const plan = approve(repo, { id: "crd-run" }, env);
+  const child = spawn(process.execPath, [dispatch, "run", "--repo", repo, "--approved", plan, "--wait"], { env: dispatchEnv(env), detached: true, stdio: "ignore" });
+  const run = await until(() => {
+    const { body } = cli(["status", "--repo", repo, "--run", "crd-run"]);
+    return body.activity?.last_line && body.run;
+  }, "executor em andamento");
+  const closed = once(child, "close");
+  process.kill(-child.pid, "SIGKILL");
+  await closed;
+  assert(alive(run.pid) && alive(supervisorOf("crd-run").pid), "o executor ou o supervisor morreu com o coordenador");
+  fs.writeFileSync(gate, "");
+  const done = cli(["wait", "--repo", repo, "--run", "crd-run"]);
+  assert(done.status === 0 && done.body.run.status === "verified", JSON.stringify(done.body));
+});
+
+test("cancel encerra o executor e o supervisor, marca cancelled e preserva o diff", async () => {
+  const repo = makeRepo("cancela");
+  const gate = gateFile("cancela");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), FAKE_GATE: gate };
+  const opts = ["--repo", repo, "--run", "cnl-run"];
+  cli(["run", "--repo", repo, "--approved", approve(repo, { id: "cnl-run" }, env)], env);
+  const live = await until(() => {
+    const { body } = cli(["status", ...opts]);
+    return body.activity?.last_line && body.activity.changed_files && body.run;
+  }, "executor em andamento");
+  const { pid } = supervisorOf("cnl-run");
+  const cancelled = cli(["cancel", ...opts]);
+  assert(cancelled.status === 0 && cancelled.body.cancelled && cancelled.body.run.status === "cancelled", JSON.stringify(cancelled.body));
+  strict.deepEqual(cancelled.body.run.files_changed, ["A\tparcial.txt"]);
+  await until(() => !alive(pid) && !alive(live.pid), "fim dos processos");
+  strict.equal(fs.readFileSync(path.join(live.worktree, "parcial.txt"), "utf8"), "parcial\n");
+  const waited = cli(["wait", ...opts]);
+  assert(waited.status === 8 && waited.body.error === "cancelled", JSON.stringify(waited.body));
+  assert(cli(["cancel", ...opts]).body.error === "run_not_running");
+  // O diff parcial pode ser aproveitado, e a execução pode ser repetida.
+  assert(cli(["verify", ...opts]).body.run.status === "verified");
+  fs.writeFileSync(gate, "");
+  const again = run(["run", ...opts], env);
+  assert(again.status === 0 && again.body.run.status === "verified" && again.body.run.writes_used === 2, JSON.stringify(again.body));
+});
+
+test("supervisor na fase de verificação conta como execução ativa, e o cancel encerra os critérios", async () => {
+  const repo = makeRepo("fase-verify");
+  const gate = gateFile("fase-verify");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake() };
+  const opts = ["--repo", repo, "--run", "fsv-run"];
+  const acceptance = [["sh", "-c", `while [ ! -f '${gate}' ]; do sleep 0.05; done`]];
+  cli(["run", "--repo", repo, "--approved", approve(repo, { id: "fsv-run", acceptance }, env)], env);
+  const live = await until(() => {
+    const { body } = cli(["status", ...opts]);
+    return body.run.phase === "verify" && body.run;
+  }, "fase verify");
+  assert(live.status === "running" && live.files_changed.length === 2, JSON.stringify(live));
+  for (const cmd of [["verify"], ["deliver", "--yes"], ["cleanup", "--yes", "--discard"]]) {
+    assert(cli([cmd[0], ...opts, ...cmd.slice(1)]).body.error === "run_still_running", cmd[0]);
+  }
+  const { pid } = supervisorOf("fsv-run");
+  assert(cli(["cancel", ...opts]).body.run.status === "cancelled");
+  await until(() => !alive(pid), "fim do supervisor");
+  assert(!spawnSync("/bin/ps", ["-axo", "command="], { encoding: "utf8" }).stdout.split("\n").some((line) => line.includes(gate)), "um critério ficou rodando");
+  fs.writeFileSync(gate, "");
+  assert(cli(["verify", ...opts]).status === 0);
+});
+
+test("cancel durante o preparo remove a worktree e o plano aprovado pode rodar de novo", async () => {
+  const repo = makeRepo("cancela-preparo");
+  const gate = gateFile("cancela-preparo");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake() };
+  const opts = ["--repo", repo, "--run", "prp-run"];
+  const plan = approve(repo, { id: "prp-run", setup: { command: `while [ ! -f '${gate}' ]; do sleep 0.05; done` } }, env);
+  cli(["run", "--repo", repo, "--approved", plan], env);
+  await until(() => cli(["status", ...opts]).body.run?.phase === "prepare", "preparo");
+  await until(() => git(repo, ["branch", "--list", "regente/prp-run"]), "worktree criada");
+  strict.deepEqual(cli(["cleanup", "--repo", repo, "--list"]).body.orphans, []);
+  assert(cli(["run", "--repo", repo, "--approved", plan], env).body.error === "already_running");
+  const cancelled = cli(["cancel", ...opts]);
+  assert(cancelled.status === 0 && cancelled.body.run.status === "cancelled", JSON.stringify(cancelled.body));
+  assert(git(repo, ["worktree", "list"]).split("\n").length === 1 && !git(repo, ["branch", "--list", "regente/prp-run"]), "sobrou worktree ou branch");
+  assert(cli(["status", ...opts]).body.run.status === "cancelled");
+  fs.writeFileSync(gate, "");
+  const again = run(["run", "--repo", repo, "--approved", plan], env);
+  assert(again.status === 0 && again.body.run.status === "verified", JSON.stringify(again.body));
+});
+
+test("supervisor morto vira interrupted no status, sem deixar o executor órfão", async () => {
+  const repo = makeRepo("morto");
+  const gate = gateFile("morto");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), FAKE_GATE: gate };
+  const opts = ["--repo", repo, "--run", "mrt-run"];
+  cli(["run", "--repo", repo, "--approved", approve(repo, { id: "mrt-run" }, env)], env);
+  const live = await until(() => {
+    const { body } = cli(["status", ...opts]);
+    return body.activity?.last_line && body.activity.changed_files && body.run;
+  }, "executor em andamento");
+  const { pid } = supervisorOf("mrt-run");
+  process.kill(pid, "SIGKILL");
+  await until(() => !alive(pid), "fim do supervisor");
+  const after = cli(["status", ...opts]);
+  assert(after.body.run.status === "interrupted" && after.body.run.session_id === "thr_gate" && !/wait/.test(after.body.next_action), JSON.stringify(after.body));
+  await until(() => !alive(live.pid), "fim do executor órfão");
+  assert(cli(["wait", ...opts]).body.error === "interrupted");
+  const verified = cli(["verify", ...opts]);
+  assert(verified.status === 0 && verified.body.run.files_changed.includes("A\tparcial.txt"), JSON.stringify(verified.body));
+});
+
+test("run começado durante um verify não é sobrescrito pelo verify", async () => {
+  const repo = makeRepo("corrida");
+  const gate = gateFile("corrida");
+  const opts = ["--repo", repo, "--run", "crr-run"];
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), FAKE_GATE: gate };
+  prepare(repo, task(repo, { id: "crr-run" }));
+  const bin = path.join(scratch, "corrida-bin");
+  const hold = path.join(bin, "segue");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+if [ "$1" = status ] && [ ! -e "$HOLD.ready" ]; then
+  touch "$HOLD.ready"
+  while [ ! -e "$HOLD" ]; do sleep 0.05; done
+fi
+exec /usr/bin/git "$@"
+`, { mode: 0o755 });
+  const verifying = spawn(process.execPath, [dispatch, "verify", ...opts], { env: dispatchEnv({ PATH: `${bin}:/usr/bin:/bin`, HOLD: hold }) });
+  let output = "";
+  verifying.stdout.on("data", (data) => { output += data; });
+  const closed = once(verifying, "close");
+  try {
+    await until(() => fs.existsSync(`${hold}.ready`), "verify na leitura do diff");
+    assert(cli(["run", ...opts], env).body.status === "running");
+    await until(() => cli(["status", ...opts]).body.activity?.last_line, "executor em andamento");
+  } finally {
+    fs.writeFileSync(hold, "");
+  }
+  const [code] = await closed;
+  assert(code === 8 && JSON.parse(output).error === "run_changed_since_snapshot", output);
+  fs.writeFileSync(gate, "");
+  assert(cli(["wait", ...opts]).body.run.status === "verified");
+});
+
+test("run --run leva ao executor os critérios que falharam e os achados abertos, e retoma a sessão", () => {
+  const repo = makeRepo("feedback");
+  const calls = path.join(scratch, "feedback-calls.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake(), FAKE_CALLS: calls };
+  const opts = ["--repo", repo, "--run", "fdb-run"];
+  const acceptance = [["sh", "-c", "[ -f corrigido.txt ] || { echo faltou-o-corrigido >&2; exit 3; }"]];
+  const plan = approve(repo, { id: "fdb-run", acceptance, allowed_paths: ["feito.txt", "parcial.txt", "corrigido.txt"] }, env);
+  const first = run(["run", "--repo", repo, "--approved", plan], env);
+  assert(first.body.error === "checks_failed" && first.body.run.status === "failed", JSON.stringify(first.body));
+  strict.equal(cli(["status", ...opts]).body.next_action, "run --run fdb-run");
+  run(["run", ...opts], env);
+  // A verificação passa, e a revisão deixa um achado aberto.
+  const wt = cli(["status", ...opts]).body.run.worktree;
+  fs.writeFileSync(path.join(wt, "corrigido.txt"), "ok\n");
+  assert(cli(["verify", ...opts]).body.run.status === "verified");
+  const review = run(["review", ...opts, "--executor", "claude"], { ...env, FAKE_REVIEW: JSON.stringify({ summary: "um achado", diff_read: true, limitations: [],
+    files_reviewed: ["feito.txt", "parcial.txt", "corrigido.txt"], findings: [{ severity: "high", file: "feito.txt", line: 7, summary: "perde a última linha", failure_scenario: "arquivo sem quebra no fim" }] }) });
+  assert(review.status === 0, JSON.stringify(review.body));
+  const third = run(["run", ...opts], env);
+  assert(third.status === 0 && third.body.run.resumed_session === "thr_gate", JSON.stringify(third.body));
+  const [a, b, c] = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  assert(!a.args.includes("resume") && !a.input.includes("Feedback da tentativa anterior"), a.input);
+  strict.deepEqual(b.args.slice(-3), ["resume", "thr_gate", "-"]);
+  assert(b.input.includes("Feedback da tentativa anterior") && b.input.includes("(saída 3): faltou-o-corrigido") && b.input.includes("Faça o ajuste local"), b.input);
+  assert(c.input.includes("[high] feito.txt:7: perde a última linha Cenário: arquivo sem quebra no fim") && !c.input.includes("(saída 3)"), c.input);
+});
+
+test("sessão que a CLI não encontra vira sessão nova na mesma tentativa", () => {
+  const repo = makeRepo("sessao-perdida");
+  const calls = path.join(scratch, "sessao-calls.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake(), FAKE_CALLS: calls };
+  assert(run(["run", "--repo", repo, "--approved", approve(repo, { id: "ses-run" }, env)], env).status === 0);
+  const again = run(["run", "--repo", repo, "--run", "ses-run"], { ...env, FAKE_LOST: "1" });
+  assert(again.status === 0 && again.body.run.writes_used === 2 && again.body.run.resumed_session === null && again.body.run.session_id === "thr_gate", JSON.stringify(again.body));
+  const args = fs.readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line).args.includes("resume"));
+  strict.deepEqual(args, [false, true, false]);
+});
+
+test("claude, cursor e antigravity recebem o id da sessão na nova tentativa", () => {
+  const out = path.join(scratch, "retoma-args.json");
+  const agy = writeFake("agy");
+  const cases = [
+    ["claude", { ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake() }, (args) => args[args.indexOf("--resume") + 1] === "sess_claude" && !args.includes("--no-session-persistence")],
+    ["cursor", { ORCHESTRATOR_CURSOR_BIN: writeFake("ok") }, (args) => args.includes("--resume=thr_test")],
+    ["antigravity", { ORCHESTRATOR_AGY_BIN: agy, FAKE_CANARY: "contain" }, (args) => args[args.indexOf("--conversation") + 1] === "conv_test"],
+  ];
+  for (const [executor, bins, resumed] of cases) {
+    const repo = makeRepo(`retoma-${executor}`);
+    const env = { ...bins, FAKE_ARGS_OUT: out };
+    const first = run(["run", "--repo", repo, "--approved", approve(repo, { id: `rt-${executor}`, executor }, env)], env);
+    assert(first.status === 0, `${executor}: ${JSON.stringify(first.body)}`);
+    assert(!resumed(JSON.parse(fs.readFileSync(out, "utf8"))), `${executor}: a primeira tentativa retomou sessão`);
+    const second = run(["run", "--repo", repo, "--run", `rt-${executor}`], env);
+    assert(second.status === 0, `${executor}: ${JSON.stringify(second.body)}`);
+    assert(resumed(JSON.parse(fs.readFileSync(out, "utf8"))), `${executor}: ${fs.readFileSync(out, "utf8")}`);
+  }
+});
+
+test("plan avisa scope_overlap com execução aberta do mesmo repositório, sem bloquear", async () => {
+  const repo = makeRepo("cruzado");
+  const gate = gateFile("cruzado");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake() };
+  const overlaps = (allowed_paths) => {
+    const planned = cli(["plan", "--repo", repo, "--task", task(repo, { id: "crz-novo", allowed_paths })], env);
+    assert(planned.status === 0, JSON.stringify(planned.body));
+    return (planned.body.warnings || []).filter((item) => item.code === "scope_overlap");
+  };
+  const allowed_paths = ["src/auth/", "feito.txt", "parcial.txt"];
+  cli(["run", "--repo", repo, "--approved", approve(repo, { id: "crz-a", allowed_paths, setup: { command: `while [ ! -f '${gate}' ]; do sleep 0.05; done` } }, env)], env);
+  // Conta desde o preparo, antes de o run existir.
+  await until(() => cli(["status", "--repo", repo, "--run", "crz-a"]).body.run?.phase === "prepare", "preparo");
+  strict.deepEqual(overlaps(["src/", "docs/"]), [{ code: "scope_overlap", run: "crz-a", paths: ["src/"] }]);
+  fs.writeFileSync(gate, "");
+  assert(cli(["wait", "--repo", repo, "--run", "crz-a"]).status === 0);
+  strict.deepEqual(overlaps(["src/auth/login.js", "feito.txt"]), [{ code: "scope_overlap", run: "crz-a", paths: ["src/auth/login.js", "feito.txt"] }]);
+  strict.deepEqual(overlaps(["src/pagina.js"]), []);
+  assert(decide(["--repo", repo, "--run", "crz-a", "--accepted", "no"]).status === 0);
+  strict.deepEqual(overlaps(["src/"]), []);
+});
+
+test("deliver roda o setup.command do plano na worktree descartável, fora do patch, e para em deliver_setup_failed", () => {
+  const repo = makeRepo("entrega-setup");
+  fs.writeFileSync(path.join(repo, ".gitignore"), "deps/\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["commit", "-m", "ignore"]);
+  const env = { ORCHESTRATOR_CODEX_BIN: writeGateFake() };
+  const broken = path.join(scratch, "setup-quebrado");
+  fs.rmSync(broken, { force: true });
+  const opts = ["--repo", repo, "--run", "dst-setup"];
+  // gerado.txt não é ignorado e fica no escopo: na worktree da execução ele é apagado antes do verify.
+  const plan = approve(repo, { id: "dst-setup", allowed_paths: ["feito.txt", "parcial.txt", "gerado.txt"], acceptance: [["test", "-f", "deps/ok"]],
+    setup: { command: `[ ! -f '${broken}' ] || { echo sem-rede >&2; exit 4; }; mkdir -p deps && touch deps/ok gerado.txt` } }, env);
+  const done = run(["run", "--repo", repo, "--approved", plan], env);
+  assert(done.status === 0, JSON.stringify(done.body));
+  fs.rmSync(path.join(done.body.run.worktree, "gerado.txt"));
+  assert(cli(["verify", ...opts]).status === 0);
+  assert(decide([...opts, "--accepted", "yes"]).status === 0);
+  fs.writeFileSync(broken, "");
+  const failed = cli(["deliver", ...opts, "--yes"]);
+  assert(failed.status === 8 && failed.body.error === "deliver_setup_failed" && /sem-rede/.test(failed.body.detail), JSON.stringify(failed.body));
+  strict.equal(git(repo, ["status", "--porcelain"]), "", "aplicou algo com o setup quebrado");
+  fs.rmSync(broken);
+  const delivered = cli(["deliver", ...opts, "--yes"]);
+  assert(delivered.status === 0 && delivered.body.applied, JSON.stringify(delivered.body));
+  assert(fs.existsSync(path.join(repo, "feito.txt")) && !fs.existsSync(path.join(repo, "gerado.txt")) && !fs.existsSync(path.join(repo, "deps")), "o que o setup gerou entrou na entrega");
+});
+
+test("nenhum supervisor fica vivo depois dos testes", () => {
+  strict.deepEqual(supervisors().filter((job) => job.state === "running" && alive(job.pid)).map((job) => job.id), []);
 });

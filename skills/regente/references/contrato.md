@@ -21,6 +21,15 @@ Opcionais: `model`, `effort` (`low`, `medium`, `high`, `xhigh`, `max`), `risk`, 
 
 Tudo é opcional. `never` aceita `executor` ou `executor:glob-de-modelo`; um glob de modelo não alcança o padrão da CLI (sem `model`). O `.regente.json` do repositório só restringe: interseção de `harnesses`, união de `never`, e seus `defaults` valem só se a config global permitir. `harnesses` e `never` valem em `plan`, `review` e `ask`.
 
+## Execução destacada
+
+O `run` devolve `{"run":"<id>","status":"running"}` e um supervisor em outro processo faz o resto; o log dele fica em `logs/<id>.supervisor.log`, no estado. Enquanto ele vive (preparo, execução ou verificação, em `phase`), `verify`, `review`, `finish`, `amend`, `deliver` e `cleanup` recusam a execução com `run_still_running`.
+
+- `status` do run no fim: `verified` (critérios passaram), `failed` (executor, critérios ou escopo), `timeout`, `cancelled`, `interrupted` (o supervisor morreu), além de `limited`, `needs_auth`, `unavailable` e `guard_failed`. `completed` quer dizer executado e não verificado. `termination` diz como o executor parou.
+- `wait` devolve o resultado da execução com o mesmo código de saída. Código 9 (`wait_timeout`) é só o prazo do próprio `wait`.
+- Depois de `cancelled` ou `interrupted`, o diff parcial fica na worktree: `verify` para aproveitá-lo, `run --run` para repetir ou `cleanup --discard` para descartar. Se parou durante o preparo, a worktree sai e o `run --approved` pode ser repetido.
+- Na repetição, se a CLI não encontrar a sessão anterior, o Regente abre uma nova na mesma tentativa, com o mesmo feedback.
+
 ## Guarda do checkout principal
 
 Uma regra só, a partir do retrato que o `run` tira do checkout principal na preparação:
@@ -28,7 +37,7 @@ Uma regra só, a partir do retrato que o `run` tira do checkout principal na pre
 - **Bloqueia** `verify`, `review`, `finish --accepted yes` e `deliver`: mudança no principal dentro de `allowed_paths` (disco, índice ou arquivo não rastreado, inclusive a origem de um rename), ou o `.git`/HEAD da worktree mexido de dentro dela (commit, reset, checkout). A resposta traz `guard.blocking`. Se a mudança no principal for desfeita, a guarda volta a passar; com o `.git` da worktree mexido, descarte a execução.
 - **Pede ciência**: qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, escrita pela pasta de `setup.symlink`) sai em `main_changes` com `ack_hash`. O aceite exige `--ack <ack_hash>` igual ao atual; se o conjunto mudar depois, o hash antigo é recusado (`ack_required`, com `ack_stale`).
 
-O `deliver` aplica o patch sobre o HEAD atual, então commits do coordenador no principal durante a execução não atrapalham: se o patch não aplicar limpo, a resposta é `deliver_conflict`; se os critérios falharem sobre o HEAD atual, `deliver_acceptance_failed`. Nos dois casos nada é aplicado. Se a configuração de agente mudou na worktree, outro executor não a abre (`agent_config_changed`) e o revisor roda numa pasta neutra.
+O `deliver` aplica o patch sobre o HEAD atual, então commits do coordenador no principal durante a execução não atrapalham: se o patch não aplicar limpo, a resposta é `deliver_conflict`; se o `setup.command` do plano, que roda de novo na worktree descartável, falhar, `deliver_setup_failed`; se os critérios falharem sobre o HEAD atual, `deliver_acceptance_failed`. Nos três casos nada é aplicado. Se a configuração de agente mudou na worktree, outro executor não a abre (`agent_config_changed`) e o revisor roda numa pasta neutra.
 
 ## Cotas e falhas
 

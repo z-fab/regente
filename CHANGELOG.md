@@ -2,6 +2,16 @@
 
 ## Não lançado
 
+### Execução destacada, repetição com feedback e escopo cruzado
+- `run` devolve `{ run: <id>, status: "running" }` na hora. Um supervisor destacado prepara a worktree, executa com o prazo `timeout_sec`, coleta e verifica; encerrar o processo do coordenador não o encerra. `run --wait` espera o fim.
+- Novos `wait --run <id> [--timeout-sec N]` (devolve o resultado da execução com o mesmo código de saída; código 9 e `wait_timeout` se só o prazo do wait acabou) e `cancel --run <id>` (encerra executor e supervisor, marca `cancelled` e preserva o diff; no preparo, remove a worktree).
+- `status --run` mostra a fase, a última linha e os tempos. Supervisor morto vira `interrupted`, e o executor que sobrou é encerrado. Com o supervisor ativo, `verify`, `review`, `finish`, `amend`, `deliver` e `cleanup` recusam com `run_still_running`.
+- O `status` do run passa a `verified` quando os critérios passam e a `failed` quando falham ou o diff está vazio ou fora do escopo; `termination` continua dizendo como o executor parou.
+- Saiu `extend`, com o arquivo de prazo e o aviso de 30 minutos (`checkpoint_due`).
+- `run --run <id>` leva ao executor os critérios que falharam (comando e fim da saída) e os achados abertos da última revisão, e retoma a sessão (`codex exec ... resume`, `claude --resume`, `cursor --resume`, `agy --conversation`). Sessão que a CLI não encontra vira sessão nova na mesma tentativa. O Claude executor passa a guardar a sessão.
+- `plan` avisa `scope_overlap` (execução e caminhos) quando `allowed_paths` cruza o de outra execução aberta do repositório. Não bloqueia.
+- `deliver` roda o `setup.command` do plano na worktree descartável, antes dos critérios; o que ele gera não entra na entrega, e a falha sai em `deliver_setup_failed`. Critério que passa do prazo ali conta como falha do critério, não da sandbox.
+
 ### Guarda única e entrega por patch
 - A guarda tem uma regra só. Bloqueia `verify`, `review`, `finish --accepted yes` e `deliver` uma mudança no checkout principal dentro de `allowed_paths` (disco, índice, não rastreado, origem de rename) ou o `.git`/HEAD da worktree mexido de dentro dela (`worktree_git_changed`, inclusive commit na worktree). Qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, pasta de `setup.symlink`) não bloqueia: sai em `main_changes` com `ack_hash`, e `finish --accepted yes` exige `--ack <hash>` igual ao atual (`ack_required`; hash velho sai com `ack_stale`). O retrato é interno.
 - Saíram `guard-rebase`, `guard-snapshot`, `guard-check`, `guard_ignore`, `guard_tolerate` (com erro claro no contrato), as pastas toleradas do kondo, `--tolerated`, o avanço aprovado da guarda e a detecção de rebase da worktree.
