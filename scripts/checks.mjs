@@ -4,22 +4,22 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
-const fields = new Set("id task_key repo role executor profile model effort isolation base_sha brief acceptance allowed_paths risk timeout_sec setup confirm_inplace allow_dirty_base guard_ignore guard_tolerate context_files".split(" "));
+const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup guard_ignore guard_tolerate".split(" "));
+const REMOVED = { role: "papel saiu: o executor e o modelo vêm do contrato ou da config", profile: "perfil saiu: informe executor e model",
+  isolation: "toda execução roda em worktree", confirm_inplace: "inplace saiu", base_sha: "o plano parte sempre do HEAD", repo: "use --repo na linha de comando", brief_path: "ponha o pedido em brief" };
 
 export function checkTask(task) {
-  for (const key of Object.keys(task)) if (!fields.has(key)) throw new Error("Campo desconhecido: " + key);
+  for (const key of Object.keys(task)) {
+    if (REMOVED[key]) throw Object.assign(new Error(`Campo ${key} não existe mais no contrato: ${REMOVED[key]}.`), { code: "unknown_field" });
+    if (!fields.has(key)) throw Object.assign(new Error("Campo desconhecido: " + key), { code: "unknown_field" });
+  }
   if (!text(task.brief)) throw new Error("Informe o objetivo em brief.");
-  if (!["worktree", "inplace"].includes(task.isolation)) throw new Error("isolation inválida.");
-  if (task.isolation === "inplace" && task.confirm_inplace !== true) throw new Error("inplace exige confirm_inplace true.");
   if (task.risk !== undefined && !["normal", "high"].includes(task.risk)) {
     throw new Error(`risk "${task.risk}" não existe: use "normal" (o padrão) ou "high" (segurança, dados reais, migração, concorrência, dinheiro).`);
   }
   if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) throw new Error("timeout_sec inválido.");
-  if (task.role === "explore") {
-    if (task.setup || task.isolation !== "worktree") throw new Error("explore exige worktree sem setup.");
-    task.allowed_paths = [];
-    task.acceptance = [];
-    return;
+  if (task.max_attempts !== undefined && (!Number.isSafeInteger(task.max_attempts) || task.max_attempts <= 0 || task.max_attempts > 20)) {
+    throw new Error("max_attempts deve ser um inteiro entre 1 e 20.");
   }
   const paths = task.allowed_paths;
   if (!Array.isArray(paths) || !paths.length || paths.some(p => !text(p) || p.startsWith("/") ||

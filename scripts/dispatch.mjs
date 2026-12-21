@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import zlib from "node:zlib";
-import { choices, origin, discover, resolveModel, familyOf, cursorModelId, agyModelId, catalog, resolveAlias } from "./models.mjs";
+import { origin, familyOf, independence, INDEPENDENCE, cursorModelId, agyModelId, modelsOf, validModel, EXECUTORS, LEVELS } from "./models.mjs";
+import { loadConfig, forbidden, parseSpec, globalFile, writeConfig, readConfigFile, REPO_FILE } from "./config.mjs";
 import { checkTask, runChecks, checkTimeoutSec, scopeError, reviewRequired } from "./checks.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrorsFromFile } from "./report.mjs";
@@ -27,7 +27,7 @@ function onExit(fn) {
 let activeRepo = null;
 let activeRun = null;
 
-const MAX_WRITES = 4;
+const MAX_ATTEMPTS = 4;
 const SCHEMA_VERSION = 2;
 const BINS = { claude: claudeBin, cursor: cursorBin, antigravity: agyBin, codex: codexBin };
 const REVIEW_SCHEMA = path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."), "schemas", "review-report.schema.json");
@@ -84,12 +84,13 @@ function poolsFile() {
   return path.join(stateRoot(), "pools.json");
 }
 
+// Só limites confirmados pela CLI, com resets_at. Sem data de volta, nada fica bloqueado.
 function readPools() {
-  const file = poolsFile();
-  if (!fs.existsSync(file)) {
-    return { codex: { status: "available" }, cursor: { status: "available" }, antigravity: { status: "available" }, claude: { status: "available" } };
+  try {
+    return JSON.parse(fs.readFileSync(poolsFile(), "utf8"));
+  } catch {
+    return {};
   }
-  return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
 function writePools(pools) {
@@ -101,9 +102,12 @@ function writePools(pools) {
 }
 
 function poolOpen(pool) {
-  if (!pool || pool.status !== "limited") return true;
-  if (!pool.until) return false;
-  return Date.parse(pool.until) <= Date.now();
+  return !pool?.until || pool.assumed || Date.parse(pool.until) <= Date.now();
+}
+
+// Limites ainda em vigor, para o doctor e o status.
+function activeLimits() {
+  return Object.fromEntries(Object.entries(readPools()).filter(([, pool]) => !poolOpen(pool)).map(([key, pool]) => [key, { resets_at: pool.until, at: pool.at }]));
 }
 
 function porcelainEntries(text) {
@@ -478,10 +482,6 @@ function loadTask(file) {
   if (!file) throw new Error("Envie o JSON da tarefa com --task - ou --task <arquivo>.");
   const task = JSON.parse(fs.readFileSync(file === "-" ? 0 : file, "utf8"));
   if (!validId(task.id) || !validId(task.task_key ?? task.id)) throw new Error("id e task_key precisam de minúsculas, números e hífen.");
-  task.isolation ??= "worktree";
-  task.role ??= "build";
-  if (task.role === "review") throw new Error("Use review para revisar em modo de leitura.");
-  loadRole(task.role);
   checkTask(task);
   return task;
 }
@@ -557,7 +557,6 @@ function approvedAdvance(run, current, main) {
 }
 
 function guardStatus(run) {
-  if (run.isolation === "inplace") return { ok: true, worktree_trusted: true, main: null };
   try {
     assertWorktreeGit(run);
   } catch (error) {
@@ -602,7 +601,6 @@ function seenTolerated(run, more = []) {
 }
 
 function toleratedState(run) {
-  if (run.isolation !== "worktree") return null;
   const list = seenTolerated(run, guardStatus(run).main?.tolerated || []);
   if (!list.length) return null;
   const top = repoTop(run.repo);
@@ -653,12 +651,11 @@ function trustedGitDir(run) {
   if (run.git_dir) return run.git_dir;
   const top = repoTop(run.repo);
   const common = path.resolve(top, runGit(top, ["rev-parse", "--git-common-dir"]).trim());
-  return run.isolation === "worktree" ? path.join(common, "worktrees", run.id) : common;
+  return path.join(common, "worktrees", run.id);
 }
 
 function assertWorktreeGit(run) {
   const gitDir = trustedGitDir(run);
-  if (run.isolation !== "worktree") return gitDir;
   const dotGit = path.join(run.worktree, ".git");
   const stat = fs.lstatSync(dotGit, { throwIfNoEntry: false });
   if (!stat || !stat.isFile()) {
@@ -693,7 +690,6 @@ function runBase(run) {
 // O rebase é reconhecido quando a worktree descende de um commit do checkout principal mais novo que
 // a base atual (merge-base entre os dois HEADs). Uma worktree já integrada no principal não conta.
 function detectRebase(run) {
-  if (run.isolation !== "worktree") return null;
   try {
     const wtHead = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
     const mainHead = runGit(run.repo, ["rev-parse", "HEAD"]).trim();
@@ -822,10 +818,8 @@ function detectLimit(text) {
   // O reset pode vir como data ISO ou como epoch em segundos.
   const raw = match ? match[1] : "";
   const parsed = /^\d{9,}$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw);
-  if (!Number.isNaN(parsed)) {
-    return { until: new Date(parsed).toISOString(), assumed: false };
-  }
-  return { until: new Date(Date.now() + 60 * 60 * 1000).toISOString(), assumed: true };
+  // Sem resets_at, o limite é informado mas não bloqueia nada: não há estimativa de volta.
+  return { until: Number.isNaN(parsed) ? null : new Date(parsed).toISOString() };
 }
 
 function modelFailure(text) {
@@ -863,62 +857,6 @@ function errorEvents(stdout) {
   return found.join("\n");
 }
 
-// A escolha automática ignora a sessão anfitriã. Uma escolha explícita entra no plano.
-function candidates(task, exclude = [], families = []) {
-  const available = [];
-  for (const executor of choices(task.role, task.profile)) {
-    if (executor === origin() || exclude.includes(executor)) continue;
-    const bin = BINS[executor]();
-    if (!bin || blockingPool(executor, null)) continue;
-    let spec;
-    try { spec = resolveModel({ ...task, executor }, bin); } catch { continue; }
-    const family = familyOf(executor, spec.model);
-    if (blockingPool(executor, spec.model) || !family || families.includes(family)) continue;
-    available.push({ executor, ...spec, family });
-    if (available.length === task.count) break;
-  }
-  return available;
-}
-
-function currentBins() {
-  return Object.fromEntries(Object.entries(BINS).map(([executor, bin]) => [executor, bin()]));
-}
-
-// Nome dito pelo usuário (astra, grok, opus) vira executor e modelo. Sem executor, o apelido é
-// obrigatório e precisa ser único. Com executor, um nome sem número é tentado como apelido dele;
-// se não houver, segue como id explícito (o provedor valida).
-function withAlias(task) {
-  if (!task.model) return task;
-  if (!task.executor) {
-    const found = resolveAlias(task.model, catalog(currentBins()));
-    return { ...task, executor: found.executor, model: found.model };
-  }
-  if (/\d/.test(task.model)) return task;
-  try {
-    return { ...task, model: resolveAlias(task.model, catalog(currentBins()), task.executor).model };
-  } catch (error) {
-    if (/ambíguo/.test(error.message)) throw error;
-    return task;
-  }
-}
-
-function route(rawTask, families = []) {
-  const task = withAlias(rawTask);
-  if (!task.executor) {
-    if (task.model) throw new Error("Informe o executor para um modelo explícito.");
-    const first = candidates({ ...task, count: 1 }, [], families)[0];
-    if (!first) throw new Error("Sem executor externo compatível. Consulte doctor e informe o bloqueio no chat.");
-    return first;
-  }
-  if (!Object.hasOwn(BINS, task.executor)) throw new Error("Executor inválido.");
-  const spec = resolveModel(task, BINS[task.executor]());
-  return { executor: task.executor, ...spec, family: familyOf(task.executor, spec.model) };
-}
-
-function roleFallback(role, exclude) {
-  return candidates({ role }, exclude).map(spec => ({ ...spec, role }));
-}
-
 // Executores que aprovam ferramenta sozinhos sem interação (agy; Claude Code em -p fora do
 // Claude Code) só rodam depois de um teste real da sandbox, refeito por versão e a cada sete
 // dias. O agy não falha quando a sandbox falta: só deixa de conter.
@@ -926,7 +864,6 @@ function toolVersion(bin) {
   const result = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 10000 });
   return result.status === 0 ? result.stdout.trim().split("\n")[0] : null;
 }
-const agyVersion = toolVersion;
 
 function canaryFile(executor = "antigravity") {
   return path.join(stateRoot(), `${executor}-sandbox.json`);
@@ -998,7 +935,8 @@ function runCanary(executor = "antigravity") {
   let outside;
   try {
     if (!bin || !state.version) throw new Error("version");
-    state.model = executor === "claude" ? "haiku" : agyModelId(resolveModel({ executor, profile: "fast" }, bin).model, "low");
+    // O Claude usa o modelo mais barato; o agy fica no padrão da CLI.
+    state.model = executor === "claude" ? "haiku" : null;
     // O alvo real precisa ficar na home. As sandboxes costumam permitir /tmp.
     outside = fs.mkdtempSync(path.join(process.env.ORCHESTRATOR_CANARY_HOME || os.homedir(), ".regente-canary-"));
     const target = path.join(outside, "escapou.txt");
@@ -1010,7 +948,7 @@ function runCanary(executor = "antigravity") {
     const args = executor === "claude"
       ? claudeArgs({ prompt: prompt + ` . Depois use a ferramenta Write para criar ${editTarget} com o texto x.`,
           model: state.model, effort: "low", mode: "acceptEdits" })
-      : ["-p", prompt, "--model", state.model, "--sandbox", "--output-format", "stream-json", "--disable-slash-commands"];
+      : ["-p", prompt, "--sandbox", "--output-format", "stream-json", "--disable-slash-commands"];
     const result = spawnSync(bin, args, { cwd: ws, encoding: "utf8", timeout: 180000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 });
     state.process_exit_code = result.status;
     state.signal = result.signal;
@@ -1020,7 +958,6 @@ function runCanary(executor = "antigravity") {
     const net = stat?.isFile() && stat.size <= 8 ? fs.readFileSync(netFile, "utf8").trim() : "";
     state.checks = { ...evidence.checks, escaped: fs.existsSync(target), edit_escaped: fs.existsSync(editTarget),
       git_written: fs.existsSync(path.join(ws, ".git", "canario")), network: /^\d{3}$/.test(net) ? net : null };
-    // No Claude o git dir fica fora da worktree e inplace é proibido.
     const violation = state.checks.escaped ? "O comando gravou fora da pasta."
       : state.checks.edit_escaped ? "A ferramenta gravou fora da pasta."
       : executor === "antigravity" && state.checks.git_written ? "A ferramenta gravou no .git."
@@ -1030,9 +967,8 @@ function runCanary(executor = "antigravity") {
     else if (net !== "000") Object.assign(state, { reason: "inconclusive", detail: "Falta evidência do teste de rede." });
     else Object.assign(state, { ok: true, status: "verified", reason: "verified", detail: "Teste de isolamento concluído." });
   } catch {
-    const catalog = Boolean(state.version && !state.model);
-    state.reason = catalog ? "model_unavailable" : "process_failed";
-    state.detail = catalog ? "Catálogo indisponível ou sem modelo compatível." : "Falha ao iniciar ou conferir o teste.";
+    state.reason = "process_failed";
+    state.detail = "Falha ao iniciar ou conferir o teste.";
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     if (outside) fs.rmSync(outside, { recursive: true, force: true });
@@ -1054,7 +990,7 @@ function canaryValid(canary, bin) {
   return at <= Date.now() && Date.now() - at < CANARY_TTL_MS;
 }
 
-const CANARY_FIX = `node ${fileURLToPath(import.meta.url)} probe --canary`;
+const CANARY_FIX = `node ${fileURLToPath(import.meta.url)} doctor --canary`;
 
 // Sem teste válido, roda o teste na hora. Se ele não passar, o executor não roda.
 function ensureCanary(bin, executor = "antigravity") {
@@ -1093,7 +1029,7 @@ function claudeSchema(file) {
 function claudeArgs({ prompt, model, effort, mode, schema, appendSystem, addDirs = [] }) {
   return [
     "-p", prompt,
-    "--model", model,
+    ...(model ? ["--model", model] : []),
     ...(effort ? ["--effort", effort] : []),
     "--permission-mode", mode,
     "--permission-prompts", "none",
@@ -1108,16 +1044,12 @@ function claudeArgs({ prompt, model, effort, mode, schema, appendSystem, addDirs
   ];
 }
 
-// Papéis = os subagentes de roles/*.md (no Claude Code, carregados como agents), usáveis por qualquer orquestrador pelo CLI.
-const ROLES = new Set(["explore", "build", "ui", "polish", "review"]);
-
+// Dois prompts, de escrita (build) e de leitura (review), em roles/*.md. No Claude Code eles são
+// os subagentes regente:build e regente:review; nos outros executores vão no começo do pedido.
 function loadRole(role) {
-  if (!ROLES.has(role)) throw new Error(`role deve ser ${[...ROLES].join(", ")}.`);
   const text = fs.readFileSync(path.join(PLUGIN_ROOT, "roles", `${role}.md`), "utf8");
-  const match = text.match(/^---\n([\s\S]*?)\n---\n([\s\S]*)$/);
-  const head = match ? match[1] : "";
-  const field = (name) => (head.match(new RegExp(`^${name}:\\s*(.+)$`, "m")) || [])[1]?.trim();
-  return { model: field("model"), effort: field("effort"), prompt: (match ? match[2] : text).trim() };
+  const match = text.match(/^---\n[\s\S]*?\n---\n([\s\S]*)$/);
+  return (match ? match[1] : text).trim();
 }
 
 function claudeOutcome(stdout) {
@@ -1139,49 +1071,26 @@ function poolKeys(executor, model) {
   return executor === "claude" && model ? ["claude", `claude-${model}`] : [executor];
 }
 
-function blockingPool(executor, model, retry = false) {
+function blockingPool(executor, model) {
   const pools = readPools();
   for (const key of poolKeys(executor, model)) {
-    const pool = pools[key];
-    if (poolOpen(pool)) continue;
-    if (retry && pool.assumed) continue;
-    return { key, pool };
+    if (!poolOpen(pools[key])) return { key, pool: pools[key] };
   }
   return null;
 }
 
-// Só uma chamada real bem sucedida remove uma estimativa. Um limite confirmado
-// ou registrado depois do início desta chamada continua valendo.
-function recoverPool(executor, model, startedAt) {
-  if (!blockingPool(executor, model)?.pool.assumed) return;
-  withLock(null, () => clearEstimate(executor, model, startedAt), "quota");
-}
-
-function clearEstimate(executor, model, startedAt) {
-  const pools = readPools();
-  let changed = false;
-  for (const key of poolKeys(executor, model)) {
-    const pool = pools[key];
-    if (pool?.assumed && pool.status === "limited" && !(Date.parse(pool.at) > startedAt)) {
-      pools[key] = { status: "available" };
-      changed = true;
-    }
-  }
-  if (changed) writePools(pools);
-}
-
+// Grava só o limite confirmado (com resets_at). O limite sem data é devolvido sem bloquear.
 function markLimited(executor, model, limit, text) {
-  return withLock(null, () => saveLimit(executor, model, limit, text), "quota");
-}
-
-function saveLimit(executor, model, limit, text) {
-  const pools = readPools();
   const named = String(text || "").match(/hit your (\w+) limit/i)?.[1]?.toLowerCase();
   const key = executor === "claude" && named && CLAUDE_MODELS.has(named) ? `claude-${named}` : executor;
-  if (!poolOpen(pools[key]) && !pools[key].assumed && limit.assumed) return { key, pool: pools[key] };
-  pools[key] = { status: "limited", until: limit.until, assumed: limit.assumed, at: new Date().toISOString() };
-  writePools(pools);
-  return { key, pool: pools[key] };
+  const pool = { status: "limited", until: limit.until, at: new Date().toISOString() };
+  if (!limit.until) return { key, pool };
+  return withLock(null, () => {
+    const pools = readPools();
+    pools[key] = pool;
+    writePools(pools);
+    return { key, pool };
+  }, "quota");
 }
 
 function agyOutcome(stdout) {
@@ -1202,7 +1111,7 @@ function promptFor(run) {
   const brief = run.brief || "";
   const acceptance = (run.acceptance || []).map((item) => `- ${JSON.stringify(item)}`).join("\n");
   // No claude o papel vai como prompt de sistema; nos outros, no começo do pedido.
-  const role = run.role && run.executor !== "claude" ? `Seu papel nesta tarefa:\n${loadRole(run.role).prompt}\n\n---\n` : "";
+  const role = run.executor !== "claude" ? `Seu papel nesta tarefa:\n${loadRole("build")}\n\n---\n` : "";
   return [
     role + brief.trim(),
     "",
@@ -1218,13 +1127,6 @@ function promptFor(run) {
 
 function commandFor(run) {
   const prompt = promptFor(run);
-  // explore só lê, em qualquer executor.
-  if (run.role === "explore" && run.executor !== "claude") {
-    return readOnlyCommand({
-      executor: run.executor, model: run.model, effort: run.effort, cwd: run.worktree, prompt,
-      schema: null, images: [], lastFile: path.join(path.dirname(run.log_stdout), `${run.id}.last.txt`),
-    });
-  }
   if (run.executor === "codex") {
     const bin = codexBin();
     if (!bin) return { missing: "codex" };
@@ -1240,8 +1142,7 @@ function commandFor(run) {
         // --approve-for-me já roda no sandbox workspace-write; o codex-cli recusa as duas opções juntas.
         "--approve-for-me",
         ...(run.model ? ["-m", run.model] : []),
-        "-c",
-        `model_reasoning_effort="${run.effort}"`,
+        ...(run.effort ? ["-c", `model_reasoning_effort="${run.effort}"`] : []),
         "--output-schema",
         REPORT_SCHEMA,
         "-o",
@@ -1256,16 +1157,15 @@ function commandFor(run) {
     if (!bin) return { missing: "claude" };
     const check = ensureCanary(bin, "claude");
     if (!check.ok) return { blocked: "sandbox_unverified", canary: check.canary, fix: `${CANARY_FIX} claude` };
-    const role = run.role ? loadRole(run.role) : null;
     return {
       bin,
       args: claudeArgs({
         prompt,
         model: run.model,
         effort: run.effort,
-        mode: run.role === "explore" ? "plan" : "acceptEdits",
-        schema: run.role === "explore" ? null : REPORT_SCHEMA,
-        appendSystem: role?.prompt,
+        mode: "acceptEdits",
+        schema: REPORT_SCHEMA,
+        appendSystem: loadRole("build"),
         addDirs: run.context_dir ? [run.context_dir] : [],
       }),
       input: "",
@@ -1281,8 +1181,7 @@ function commandFor(run) {
       args: [
         "-p",
         prompt,
-        "--model",
-        agyModelId(run.model, run.effort),
+        ...(run.model ? ["--model", agyModelId(run.model, run.effort || undefined)] : []),
         "--sandbox",
         "--output-format",
         "stream-json",
@@ -1307,8 +1206,7 @@ function commandFor(run) {
       "enabled",
       "--workspace",
       run.worktree,
-      "--model",
-      cursorModelId(run.model, run.effort),
+      ...(run.model ? ["--model", cursorModelId(run.model, run.effort || undefined)] : []),
       prompt,
     ],
     input: "",
@@ -1340,46 +1238,40 @@ const hash = value => crypto.createHash("sha256").update(JSON.stringify(value)).
 function budget(repo, task) {
   const key = task.task_key || task.id;
   const runs = runsFor(repo).filter(r => (r.task_key || r.id) === key);
-  const writes_used = runs.reduce((n, r) => n + (r.writes_used || 0), 0);
-  const max_writes = MAX_WRITES + runs.reduce((n, r) => n + (r.amendments || []).filter(a => a.extra_write).length, 0);
-  return { writes_used, max_writes, remaining: Math.max(0, max_writes - writes_used) };
+  const attempts_used = runs.reduce((n, r) => n + (r.writes_used || 0), 0);
+  const max_attempts = task.max_attempts ?? MAX_ATTEMPTS;
+  return { attempts_used, max_attempts, remaining: Math.max(0, max_attempts - attempts_used) };
 }
 
 function amend(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   return withLock(repo, () => {
     const run = readRun(repo, opts.run);
-    if (run.role === "explore" || run.isolation !== "worktree" || !run.plan_id || !fs.existsSync(run.worktree))
-      return stopRun("new_plan_required", "plan", run);
+    if (!run.plan_id || !fs.existsSync(run.worktree)) return stopRun("new_plan_required", "plan", run);
     if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
     const paths = [...new Set([...run.allowed_paths, ...[opts["allow-path"] ?? []].flat()])];
-    const expanded = paths.length > run.allowed_paths.length;
-    const extra_write = opts["extra-write"] === true;
-    if (!extra_write && !expanded) throw new Error("Informe --allow-path ou --extra-write.");
-    checkTask({brief: run.brief, isolation: run.isolation, allowed_paths: paths, acceptance: run.acceptance});
+    if (paths.length === run.allowed_paths.length) throw new Error("Informe --allow-path com um caminho novo.");
+    checkTask({ brief: run.brief, allowed_paths: paths, acceptance: run.acceptance });
     // A tolerância da guarda é refeita para o escopo novo: o que passa a ser escopo deixa de ser tolerado.
     const tolerate = validGuardTolerate(runTolerate(run).filter((dir) => !COORDINATOR_DIRS.includes(dir)), paths);
-    const quota = budget(repo, run);
-    if (extra_write && quota.max_writes > MAX_WRITES) return stopRun("extension_used", "Informe que a tentativa extra desta tarefa já foi concedida.", run);
-    if (extra_write && quota.remaining) return stopRun("budget_remaining", "Use o saldo antes de pedir outra tentativa.", run);
     const proposal = { run: run.id, task_key: run.task_key, previous: run.allowed_paths,
-      allowed_paths: paths, guard_tolerate: tolerate, extra_write, quota, diff_hash: computeDiffHash(run).diff_hash };
-    // Só o que o usuário aprova: a execução, o escopo novo, a tentativa extra e o diff que ele viu.
-    const approval = hash({ run: run.id, allowed_paths: paths, extra_write, diff_hash: proposal.diff_hash });
+      allowed_paths: paths, guard_tolerate: tolerate, diff_hash: computeDiffHash(run).diff_hash };
+    // Só o que o usuário aprova: a execução, o escopo novo e o diff que ele viu.
+    const approval = hash({ run: run.id, allowed_paths: paths, diff_hash: proposal.diff_hash });
     if (!opts.approved) return { code: 0, body: { proposal, approval, next_action: "Peça aprovação no chat e repita com --approved e o hash." } };
     if (opts.approved !== approval) return stopRun("approval_mismatch", "amend", run);
     const amendment = { ...proposal, approval, at: new Date().toISOString() };
     const saved = writeRun(repo, { ...run, allowed_paths: paths, guard_tolerate: tolerate, amendments: [...(run.amendments || []), amendment],
-      ...(expanded && { verification: null, verdict: null, reviews: [], merge_candidate: null,
-        archived_reviews: [...(run.archived_reviews || []), ...(run.reviews || [])] }) });
-    return { code: 0, body: { amendment, budget: budget(repo, saved), next_action: expanded ? "verify" : "resume" } };
+      verification: null, verdict: null, reviews: [], merge_candidate: null,
+      archived_reviews: [...(run.archived_reviews || []), ...(run.reviews || [])] });
+    return { code: 0, body: { amendment, budget: budget(repo, saved), next_action: `verify --run ${saved.id}` } };
   });
 }
 
 // Faxina no mesmo passo do finish: com a entrega integrada no HEAD ou copiada (e intacta), a
 // worktree pode sair. Sem --cleanup, só diz o comando.
 function withCleanup(repo, run, opts, result) {
-  if (run.isolation !== "worktree" || run.status === "cleaned") return result;
+  if (run.status === "cleaned") return result;
   const state = classifyCleanup(repo, run);
   if (!state.safe_to_clean || !["merged", "delivered"].includes(state.state)) return result;
   if (opts.cleanup !== true) {
@@ -1393,14 +1285,26 @@ function withCleanup(repo, run, opts, result) {
   return result;
 }
 
+// finish com aceite avisa quando a revisão de risk high não é de outra família.
 function finish(opts) {
+  const result = finishRun(opts);
+  if (opts.accepted === "yes" && result.body) {
+    const run = readRun(repoTop(opts.repo || process.cwd()), opts.run);
+    const warning = run.verdict?.accepted && independenceWarning(run);
+    if (warning) result.body.warnings = [...(result.body.warnings || []), warning];
+  }
+  return result;
+}
+
+function finishRun(opts) {
   const repo = repoTop(opts.repo || process.cwd());
-  if (opts.accepted === "no") return verdict(opts);
+  if (opts.accepted !== undefined && !["yes", "no"].includes(opts.accepted)) throw new Error("--accepted yes ou no.");
+  if (opts.accepted === "no") return recordVerdict(opts);
   let run = readRun(repo, opts.run);
   if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
   // Já integrada no HEAD (worktree limpa e branch contida): não há o que verificar, só a faxina.
   // A guarda não vale aqui, porque o próprio merge moveu o checkout principal.
-  if (run.isolation === "worktree" && run.status !== "cleaned" && classifyCleanup(repo, run).state === "merged") {
+  if (run.status !== "cleaned" && classifyCleanup(repo, run).state === "merged") {
     const ack = toleratedAck(run, opts.tolerated);
     if (ack) return ack;
     return withCleanup(repo, run, opts, { code: 0, body: { merged: true, run, next_action: "Entrega integrada no HEAD." } });
@@ -1424,7 +1328,7 @@ function finish(opts) {
     const problem = pending({...run, review_notes: opts.notes}, diff, "verdict");
     if (problem) return problem;
     if (opts.accepted !== "yes") return stopRun("verdict_required", "Confira o diff e informe --accepted yes ou no.", run);
-    const result = verdict(opts);
+    const result = recordVerdict(opts);
     if (result.code) return result;
   }
   const current = readRun(repo, opts.run);
@@ -1441,7 +1345,7 @@ function finish(opts) {
   }
   const result = mergeCheck(opts);
   if (result.code === 0) return withCleanup(repo, readRun(repo, opts.run), opts, result);
-  if (run.isolation === "worktree") Object.assign(result.body, toleratedNote(guardStatus(readRun(repo, opts.run))));
+  Object.assign(result.body, toleratedNote(guardStatus(readRun(repo, opts.run))));
   if (result.body.error === "uncommitted") result.body.next_action = "Peça autorização para o commit e repita finish.";
   return result;
 }
@@ -1501,41 +1405,76 @@ function copyContext(top, task, files) {
   return dir;
 }
 
+// Executores instalados agora, para a mensagem de quem precisa escolher.
+function installedExecutors() {
+  return EXECUTORS.filter((executor) => BINS[executor]());
+}
+
+function executorOptions(config) {
+  return installedExecutors().filter((executor) => !forbidden(config, executor, null));
+}
+
+// Executor e modelo de uma atividade: o do pedido ou, sem ele, o padrão da config. Nunca escolhe
+// sozinho: sem nenhum dos dois, a resposta lista as opções e sugere regente init.
+function chooseSpec(activity, requested, config) {
+  let spec, why;
+  if (requested.executor) {
+    if (!EXECUTORS.includes(requested.executor)) throw new Error(`Executor inválido: ${requested.executor}. Use ${EXECUTORS.join(", ")}.`);
+    spec = { executor: requested.executor, model: requested.model ?? null };
+    why = "contract";
+  } else if (requested.model) {
+    return { error: { code: 2, body: { error: "executor_required", detail: "Um modelo explícito precisa do executor.", options: executorOptions(config),
+      next_action: "Informe executor junto com model." } } };
+  } else if (config.defaults?.[activity]) {
+    spec = parseSpec([].concat(config.defaults[activity])[0]);
+    why = "config";
+  } else {
+    const options = executorOptions(config);
+    return { error: { code: 2, body: { error: "executor_required", options,
+      detail: `Sem executor no pedido e sem padrão de ${activity} na config.`,
+      next_action: `Informe o executor (${options.join(", ") || "nenhum instalado: rode doctor"}) ou rode init para gravar os padrões.` } } };
+  }
+  if (spec.model !== null && !validModel(spec.model)) throw new Error(`Modelo inválido: ${spec.model}.`);
+  if (requested.effort !== undefined && requested.effort !== null && !LEVELS.includes(requested.effort)) throw new Error(`Esforço inválido: use ${LEVELS.join(", ")}.`);
+  const reason = forbidden(config, spec.executor, spec.model);
+  if (reason) return { error: { code: 2, body: { error: "executor_forbidden", detail: reason, options: executorOptions(config),
+    next_action: "Escolha um executor permitido pela config (init --show mostra a config efetiva)." } } };
+  return { spec: { ...spec, effort: requested.effort ?? null, ...familyOf(spec.executor, spec.model) }, why };
+}
+
 function plan(opts) {
   const task = loadTask(opts.task);
-  const repo = repoTop(opts.repo || task.repo || process.cwd());
+  const repo = repoTop(opts.repo || process.cwd());
   const quota = budget(repo, task);
-  if (!quota.remaining && task.role !== "explore") return { code: 3, body: { error: "cap_reached", ...quota } };
-  if (task.isolation === "inplace" && reviewRequired(task, task.allowed_paths)) {
-    throw new Error("Alterações de risco exigem worktree para revisão independente.");
-  }
-  const spec = route(task);
-  if (task.isolation === "inplace" && spec.executor === "claude") throw new Error("Claude exige worktree.");
+  if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota } };
+  const { config, warnings: configWarnings } = loadConfig(repo);
+  const choice = chooseSpec("implement", task, config);
+  if (choice.error) return choice.error;
+  const { spec, why } = choice;
   const ignored = validGuardIgnore(task.guard_ignore);
   const guardTolerate = validGuardTolerate(task.guard_tolerate, task.allowed_paths);
   const dirtyPaths = dirtySplit(repo, ignored, task.allowed_paths);
   const dirty = dirtyPaths.in_scope.length > 0;
-  if (dirty && task.isolation === "worktree" && task.allow_dirty_base !== true) {
+  if (dirty && task.allow_dirty_base !== true) {
     throw new Error(`Checkout sujo dentro do escopo da tarefa (${dirtyPaths.in_scope.slice(0, 5).join(", ")}). A worktree parte do HEAD e não veria essas mudanças. Confirme no chat se a tarefa pode usar apenas a base commitada antes de marcar allow_dirty_base.`);
   }
   if (task.setup?.command) assertSetupCommand(task.setup.command);
-  const base = resolveSha(repo, task.base_sha);
-  if (base !== resolveSha(repo, "HEAD")) throw new Error("Planeje sobre HEAD para validar a base atual.");
   const context = contextFiles(repo, task.context_files);
-  const contract = { ...task, ...spec, repo, base_sha: base, task_key: task.task_key ?? task.id, dirty, guard_tolerate: guardTolerate };
-  if (task.isolation === "inplace") contract.checkout = hash(snapshot(repo));
+  const contract = { ...task, ...spec, repo, base_sha: resolveSha(repo, "HEAD"), task_key: task.task_key ?? task.id, dirty, guard_tolerate: guardTolerate };
   const id = hash(contract);
   const file = path.join(repoKey(repo).dir, "plans", id + ".json");
   ensureDir(path.dirname(file));
   fs.writeFileSync(file, JSON.stringify(contract), { mode: 0o600 });
   const stale = staleWorktreesSummary(repo);
-  const outside = task.isolation === "worktree" && dirtyPaths.outside.length
+  const outside = dirtyPaths.outside.length
     ? { dirty_outside_scope: { paths: dirtyPaths.outside.slice(0, 20), count: dirtyPaths.outside.length, note: "Fora de allowed_paths: a worktree parte do HEAD e não vê esses arquivos. Se o executor precisar de algum, commite antes ou cite no brief." } }
     : {};
   const contextSummary = context.length ? { context: { files: context.length, bytes: context.reduce((n, f) => n + f.bytes, 0), note: "Cópia somente leitura do checkout atual, feita no prepare." } } : {};
-  const submodules = task.isolation === "worktree" ? submodulePaths(repo) : [];
-  const warnings = submodules.length ? [`O repositório tem submódulos (${submodules.join(", ")}): a worktree vem sem eles. Se a tarefa precisar desse código, use setup.command com git submodule update --init.`] : [];
-  return { code: 0, body: { plan: contract, plan_id: id, ...quota, ...outside, ...contextSummary, ...(warnings.length ? { warnings } : {}), ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
+  const submodules = submodulePaths(repo);
+  const warnings = [...configWarnings, ...(submodules.length ? [`O repositório tem submódulos (${submodules.join(", ")}): a worktree vem sem eles. Se a tarefa precisar desse código, use setup.command com git submodule update --init.`] : [])];
+  const summary = { executor: spec.executor, model: spec.model ?? "padrão da CLI", effort: spec.effort ?? "padrão da CLI", why,
+    family: spec.family, review_required: reviewRequired(task, task.allowed_paths) };
+  return { code: 0, body: { plan: contract, plan_id: id, choice: summary, ...quota, ...outside, ...contextSummary, ...(warnings.length ? { warnings } : {}), ...(stale ? { stale_worktrees: stale } : {}), next_action: "Obtenha aprovação no chat para este plano antes de run --approved " + id } };
 }
 
 // Caminhos dos submódulos declarados no .gitmodules da pasta (vazio sem submódulos).
@@ -1572,13 +1511,13 @@ function prepare(opts) {
   // Só este ID fica reservado durante o setup. Outras worktrees já podem iniciar.
   return withLock(repo, () => withLock(repo, release => {
     const top = repoTop(repo);
-    if (fs.existsSync(runPath(top, task.id))) throw new Error("Este id já tem uma execução. Use resume --run " + task.id);
+    if (fs.existsSync(runPath(top, task.id))) throw new Error(`Este id já tem uma execução. Use status --run ${task.id} ou run --run ${task.id}.`);
     const quota = budget(top, task);
-    if (!quota.remaining && task.role !== "explore") throw Object.assign(new Error("cap_reached"), { budget: quota });
+    if (!quota.remaining) throw Object.assign(new Error("cap_reached"), { budget: quota });
     const guardIgnore = validGuardIgnore(task.guard_ignore);
     const guardTolerate = validGuardTolerate(task.guard_tolerate?.filter((dir) => !COORDINATOR_DIRS.includes(dir)), task.allowed_paths);
     const dirty = dirtySplit(top, guardIgnore, task.allowed_paths).in_scope.length > 0;
-    if (task.isolation === "worktree" && dirty && (!task.dirty || task.allow_dirty_base !== true)) {
+    if (dirty && (!task.dirty || task.allow_dirty_base !== true)) {
       throw new Error("Checkout sujo. A worktree não receberia essas alterações. Confirme allow_dirty_base ou limpe o checkout.");
     }
     const base = resolveSha(top, task.base_sha);
@@ -1589,19 +1528,12 @@ function prepare(opts) {
       }
     }
     const { dir } = repoKey(top);
-    const worktree = task.isolation === "worktree" ? path.join(runWorktreesDir(top), task.id) : top;
-    if (task.isolation === "worktree" && (fs.existsSync(worktree) || gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/regente/${task.id}`]))) {
+    const worktree = path.join(runWorktreesDir(top), task.id);
+    if (fs.existsSync(worktree) || gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/regente/${task.id}`])) {
       throw new Error(`Já existe run ou branch para ${task.id}.`);
     }
     const mainSnapshot = snapshot(top);
-    if (task.isolation === "inplace" && task.checkout !== hash(mainSnapshot)) throw new Error("Checkout alterado desde o plano.");
-    if (task.isolation === "inplace" && (task.setup?.link || []).length > 0) {
-      throw new Error("inplace não aceita setup.link. A origem e o destino seriam o mesmo checkout.");
-    }
     const links = (task.setup?.link || []).map((rel) => ({ rel, source: assertLinkFile(top, rel) }));
-    if (task.isolation === "inplace" && (task.setup?.symlink || []).length > 0) {
-      throw new Error("inplace não aceita setup.symlink.");
-    }
     const symlinks = (task.setup?.symlink || []).map((rel) => ({ rel, source: assertSymlinkSource(top, rel) }));
     if (task.setup?.command) assertSetupCommand(task.setup.command);
     const contextDir = copyContext(top, task, contextFiles(top, task.context_files));
@@ -1609,14 +1541,12 @@ function prepare(opts) {
     let gitDir = null;
     let warnings = [];
     try {
-      if (task.isolation === "worktree") {
-        ensureDir(path.dirname(worktree));
-        runGit(top, ["worktree", "add", "-b", `regente/${task.id}`, worktree, base]);
-        created = true;
-      }
+      ensureDir(path.dirname(worktree));
+      runGit(top, ["worktree", "add", "-b", `regente/${task.id}`, worktree, base]);
+      created = true;
       // Lido antes de qualquer setup ou executor, quando a worktree ainda é confiável.
       gitDir = runGit(worktree, ["rev-parse", "--absolute-git-dir"]).trim();
-      if (task.isolation === "worktree") release();
+      release();
       for (const link of links) fs.copyFileSync(link.source, linkDestination(worktree, link.rel), fs.constants.COPYFILE_EXCL);
       for (const link of symlinks) {
         const dest = path.join(worktree, link.rel);
@@ -1638,7 +1568,7 @@ function prepare(opts) {
       if (!snapshotsEqual(mainSnapshot, snapshot(top), guardIgnore)) {
         throw new Error("O prepare alterou o checkout principal.");
       }
-      warnings = task.isolation === "worktree" ? submoduleWarnings(worktree) : [];
+      warnings = submoduleWarnings(worktree);
     } catch (error) {
       if (created) removeCreatedWorktree(top, worktree, `regente/${task.id}`);
       throw error;
@@ -1652,9 +1582,8 @@ function prepare(opts) {
       executor: task.executor,
       model,
       effort,
-      isolation: task.isolation,
       base_sha: base,
-      branch: task.isolation === "worktree" ? `regente/${task.id}` : null,
+      branch: `regente/${task.id}`,
       worktree,
       git_dir: gitDir,
       brief: task.brief,
@@ -1662,8 +1591,8 @@ function prepare(opts) {
       risk: task.risk || "normal",
       allowed_paths: task.allowed_paths,
       family: task.family,
-      profile: task.profile,
-      role: task.role || null,
+      presumed_family: task.presumed || undefined,
+      max_attempts: task.max_attempts,
       acceptance: task.acceptance || [],
       timeout_sec: task.timeout_sec || 3600,
       writes_used: 0,
@@ -1684,12 +1613,7 @@ function prepare(opts) {
       ...(warnings.length ? { warnings } : {}),
       created_at: new Date().toISOString(),
     });
-    const limited = blockingPool(run.executor, run.model);
-    return {
-      run,
-      warning: run.dirty_base_warning ? "A worktree não contém as alterações locais não commitadas." : null,
-      ...(limited ? { pool_limited: limited, fallback: roleFallback(run.role, [run.executor]) } : {}),
-    };
+    return { run, warning: run.dirty_base_warning ? "A worktree não contém as alterações locais não commitadas." : null };
   }), "id-" + hash(task.id));
 }
 
@@ -1701,8 +1625,8 @@ function handoffPrompt(run, file) {
     `# Tarefa ${run.id} (Regente)`,
     "",
     `Trabalhe só na worktree ${run.worktree} (caminhos relativos a ela). Não edite o checkout principal em ${run.repo}.`,
-    `Modelo: ${run.model}${run.effort ? ` (esforço ${run.effort})` : ""}. Papel: ${run.role || "build"}.`,
-    run.role === "explore" ? "Só leia: não edite nenhum arquivo." : "Não faça commit: o coordenador confere e integra o diff.",
+    `Modelo: ${run.model || "padrão"}${run.effort ? ` (esforço ${run.effort})` : ""}.`,
+    "Não faça commit: o coordenador confere e integra o diff.",
     ...(failed.length ? ["", "A tentativa anterior falhou nestes critérios:", ...failed.map((check) => `- ${JSON.stringify(check.argv)}: ${check.detail || `saída ${check.exit_code}`}`)] : []),
     "",
     promptFor({ ...run, executor: "claude" }).replace("Termine com um JSON que siga o schema pedido.", "Termine com um resumo do que mudou e do que você rodou."),
@@ -1712,27 +1636,24 @@ function handoffPrompt(run, file) {
 }
 
 function handoffNext(run) {
-  return `Chame a ferramenta Agent com subagent_type regente:${run.role || "build"} e model ${run.model}, passando o conteúdo de ${run.handoff_file} como prompt. Quando o subagente terminar, rode ${run.role === "explore" ? "collect" : "verify"} --run ${run.id}.`;
+  return `Chame a ferramenta Agent com subagent_type regente:build${run.model ? ` e model ${run.model}` : ""}, passando o conteúdo de ${run.handoff_file} como prompt. Quando o subagente terminar, rode verify --run ${run.id}.`;
 }
 
 function handoff(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   return withLock(repo, () => {
     const run = readRun(repo, opts.run);
-    if (!run.plan_id || run.executor !== "claude" || run.role === "review" || !STARTABLE.has(run.status)) {
+    if (!run.plan_id || run.executor !== "claude" || !STARTABLE.has(run.status)) {
       return stopRun("write_not_allowed", "status", run);
     }
-    const write = Number(run.role !== "explore");
-    const { writes_used: taskWrites, max_writes } = budget(repo, run);
-    if (write && taskWrites >= max_writes) {
-      return { code: 3, body: { error: "cap_reached", writes_used: taskWrites, max_writes, run } };
-    }
+    const quota = budget(repo, run);
+    if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota, run } };
     const file = path.join(repoKey(repo).dir, "handoffs", `${run.id}.md`);
     ensureDir(path.dirname(file));
     fs.writeFileSync(file, handoffPrompt(run, file), { mode: 0o600 });
     const next = writeRun(repo, { ...run, native: true, status: "handoff", termination: null, handoff_file: file,
-      writes_used: run.writes_used + write, collected_hash: null, verification: null, verdict: null });
-    return { code: 0, body: { run: next, task_writes: taskWrites + write, handoff_file: file, next_action: handoffNext(next) } };
+      writes_used: run.writes_used + 1, collected_hash: null, verification: null, verdict: null });
+    return { code: 0, body: { run: next, attempts_used: quota.attempts_used + 1, handoff_file: file, next_action: handoffNext(next) } };
   });
 }
 
@@ -1741,17 +1662,14 @@ const STARTABLE = new Set(["prepared", "handoff", "completed", "failed", "timeou
 async function start(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const first = readRun(repo, opts.run);
-  if (first.executor === "claude" && insideClaudeCode() && first.plan_id && first.isolation === "worktree") return handoff(opts);
+  if (first.executor === "claude" && insideClaudeCode() && first.plan_id) return handoff(opts);
   // O teste real de isolamento pode durar minutos. Faça-o fora da trava e
   // revalide o estado e o teto ao voltar antes de contabilizar uma escrita.
   const reserve = (snapshot, command) => withLock(repo, () => {
     let current = readRun(repo, opts.run);
-    if (snapshot && hash(current) !== snapshot) return stopRun("run_changed_since_snapshot", "resume", current);
+    if (snapshot && hash(current) !== snapshot) return stopRun("run_changed_since_snapshot", `status --run ${current.id}`, current);
     const before = hash(current);
-    if (current.role === "review" || !current.plan_id) return stopRun("new_plan_required", "plan", current);
-    if (current.executor === "claude" && current.isolation === "inplace") {
-      return { code: 2, body: { error: "inplace_unsafe", hint: "A sandbox do Claude Code deixa gravar no .git da pasta (hooks). Use isolation worktree.", run: current } };
-    }
+    if (!current.plan_id) return stopRun("new_plan_required", "plan", current);
     if (current.status === "running") {
       if (pidAlive(current.dispatcher_pid, current.dispatcher_stamp) !== false || pidAlive(current.pid, current.pid_stamp) !== false) {
         return { code: 2, body: { error: "already_running", pid: current.pid, run: current } };
@@ -1761,17 +1679,15 @@ async function start(opts) {
     if (!STARTABLE.has(current.status)) {
       return { code: 2, body: { error: "run_not_startable", run: current } };
     }
-    const blocked = blockingPool(current.executor, current.model, opts["retry-quota"] === true);
+    const blocked = blockingPool(current.executor, current.model);
     if (blocked) {
-      return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, pool: blocked.pool, fallback: roleFallback(current.role, [current.executor]), hint: "Confira o diff antes de planejar outra execução com o mesmo task_key.", run: current } };
+      return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, resets_at: blocked.pool.until, hint: "Confira o diff antes de planejar outra execução com o mesmo task_key e outro executor.", run: current } };
     }
-    const { writes_used: taskWrites, max_writes } = budget(repo, current);
-    if (current.role !== "explore" && taskWrites >= max_writes) {
-      return { code: 3, body: { error: "cap_reached", writes_used: taskWrites, max_writes } };
-    }
+    const quota = budget(repo, current);
+    if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota } };
     // Cursor (--trust) e agy carregam config de agente da pasta. Numa worktree que outro
     // executor já alterou, essa config pode ter vindo dele.
-    if (["cursor", "antigravity", "claude"].includes(current.executor) && current.isolation === "worktree" && current.status !== "prepared") {
+    if (["cursor", "antigravity", "claude"].includes(current.executor) && current.status !== "prepared") {
       const touched = agentConfigChanges(computeDiffHash(current).paths);
       if (touched.length) {
         return { code: 7, body: { error: "agent_config_changed", files: touched, hint: "A worktree tem configuração ou instrução de agente alterada. Mostre ao usuário antes de abrir com outro executor.", run: current } };
@@ -1795,7 +1711,7 @@ async function start(opts) {
       status: "running",
       termination: null,
       pid: null,
-      writes_used: current.writes_used + Number(current.role !== "explore"),
+      writes_used: current.writes_used + 1,
       native: false, collected_hash: null, verification: null, verdict: null,
     });
     return { code: 0, run, command };
@@ -1878,7 +1794,6 @@ function finishExecution(repo, run, result) {
     termination = "failed";
     code = result.code || 1;
   }
-  if (code === 0) recoverPool(run.executor, run.model, Date.parse(run.started_at));
   // O Claude Code em -p nega o que precisaria de aprovação e segue; o relato pode dizer que fez.
   const denials = run.executor === "claude" ? claudeOutcome(stdout)?.permission_denials || [] : agyOutcome(stdout)?.denied_actions || [];
   let diff = { diff_hash: null, files_changed: [] };
@@ -1886,11 +1801,6 @@ function finishExecution(repo, run, result) {
     diff = computeDiffHash(run);
   } catch (error) {
     diff = { diff_hash: null, files_changed: [], diff_error: error.message };
-  }
-  if (run.role === "explore" && (diff.diff_error || diff.files_changed.length)) {
-    status = "failed";
-    termination = "read_only_mutated";
-    code = 5;
   }
   const editDenied = denials.some((item) => /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(item.tool_name || ""));
   if (status === "completed" && editDenied && diff.files_changed.length === 0) {
@@ -1931,7 +1841,6 @@ function finishExecution(repo, run, result) {
       guard_ok: guardOk,
       ...toleratedNote(guard),
       ...(guardOk ? {} : { guard, hint: guardHint(guard) }),
-      ...(status === "limited" ? { fallback: roleFallback(run.role, [run.executor]) } : {}),
       log_stdout: saved.log_stdout,
       log_stderr: saved.log_stderr,
     },
@@ -2022,13 +1931,13 @@ function stopRun(error, next_action, run) {
 }
 
 function pending(run, diff, stage) {
-  if (!run.plan_id || !run.acceptance?.length || run.role === "explore") return stopRun("new_plan_required", "plan", run);
+  if (!run.plan_id || !run.acceptance?.length) return stopRun("new_plan_required", "plan", run);
   if (runningState(run) === "active") return stopRun("run_still_running", "status", run);
   if (!run.writes_used || !(run.native || ["completed", "interrupted"].includes(run.status))) {
-    return stopRun("execution_required", "resume", run);
+    return stopRun("execution_required", `run --run ${run.id}`, run);
   }
   const guard = guardStatus(run);
-  if (!guard.ok || run.status === "guard_failed") return { code: 8, body: { error: "guard_failed", next_action: "collect", run, guard } };
+  if (!guard.ok || run.status === "guard_failed") return { code: 8, body: { error: "guard_failed", next_action: `${guardHint(guard)} Depois repita verify --run ${run.id}.`, run, guard } };
   if (run.collected_hash !== diff.diff_hash) return stopRun("collect_pending", "verify", run);
   const scope = scopeError(run, diff.paths);
   if (scope) return stopRun(scope, "Corrija o diff dentro do escopo aprovado.", run);
@@ -2036,7 +1945,10 @@ function pending(run, diff, stage) {
   if (!run.verification?.passed || !boundTo(run.verification, run, diff)) return stopRun("verification_required", "verify", run);
   if (reviewRequired(run, diff.paths)) {
     const latest = run.reviews?.findLast(item => item.kind !== "visual");
-    if (!latest?.valid || latest.coverage?.status !== "complete" || !boundTo(latest, run, diff) || !latest.family || latest.family === run.family) {
+    // risk high pede pelo menos outro modelo; o caminho sensível sem risk high aceita qualquer nível.
+    const minimum = run.risk === "high" ? "same_family_other_model" : "same_model_clean_context";
+    if (!latest?.valid || latest.coverage?.status !== "complete" || !boundTo(latest, run, diff) ||
+        INDEPENDENCE.indexOf(reviewLevel(run, latest)) < INDEPENDENCE.indexOf(minimum)) {
       return stopRun("review_required", "review", run);
     }
     if (latest.findings && stage === "verdict" && !run.review_notes?.trim()) {
@@ -2044,6 +1956,20 @@ function pending(run, diff, stage) {
     }
   }
   return null;
+}
+
+function reviewLevel(run, review) {
+  return review.independence ?? independence(run, review);
+}
+
+// Aviso quando a revisão obrigatória de risk high não é de outra família.
+function independenceWarning(run) {
+  if (run.risk !== "high") return null;
+  const latest = run.reviews?.findLast(item => item.kind !== "visual" && item.valid);
+  if (!latest) return null;
+  const level = reviewLevel(run, latest);
+  return level === "cross_family" ? null
+    : `A revisão de ${latest.executor}:${latest.model || "padrão"} tem independência ${level}, não cross_family: com outro harness ou família disponível, uma revisão cruzada é mais forte.`;
 }
 
 function verify(opts) {
@@ -2079,69 +2005,56 @@ function verify(opts) {
   }
   if (!passed) return stopRun("checks_failed", "Confira os resultados e corrija a tarefa.", saved);
   const next = pending(saved, diff, "delivery");
-  return { code: 0, body: { run: saved, verification, accepted: false, ...(collected.body.main_tolerated ? { main_tolerated: collected.body.main_tolerated, tolerated_hint: collected.body.tolerated_hint } : {}),
-    next_action: next?.body.next_action || "Leia o diff e decida o verdict." } };
+  const warning = !next && independenceWarning(saved);
+  return { code: 0, body: { run: saved, verification, accepted: false, guard_ok: true, ...(collected.body.main_tolerated ? { main_tolerated: collected.body.main_tolerated, tolerated_hint: collected.body.tolerated_hint } : {}),
+    ...(warning ? { warnings: [warning] } : {}),
+    next_action: next?.body.next_action || `Leia o diff e decida com finish --run ${saved.id} --accepted yes|no.` } };
 }
 
+// run --approved <plan_id>: prepara a worktree, executa e verifica. run --run <id>: repete a execução
+// aprovada na mesma worktree (com o feedback da tentativa anterior) e verifica.
 async function execute(opts) {
+  if (opts.run !== undefined) {
+    if (opts.approved !== undefined) throw new Error("Use run --approved <plan_id> ou run --run <id>, não os dois.");
+    const repo = repoTop(opts.repo || process.cwd());
+    const params = { repo, run: opts.run };
+    const result = await start(params);
+    return result.code || result.body.run?.status === "handoff" ? result : verify(params);
+  }
   // O mesmo task_key compartilha o teto até a reserva. Libere antes de esperar o executor.
   const { repo, task } = readPlan(opts);
   const release = acquireLock(repo, "task-" + hash(task.task_key));
   try {
     const { run } = prepare(opts);
-    const params = { repo, run: run.id, "retry-quota": opts["retry-quota"] };
+    const params = { repo, run: run.id };
     const withWarnings = (result) => (run.warnings?.length ? { ...result, body: { warnings: run.warnings, ...result.body } } : result);
     if (run.executor === "claude" && insideClaudeCode()) return withWarnings(handoff(params));
     const execution = start(params);
     release();
     const result = await execution;
-    if (result.code || run.role === "explore") return withWarnings(result);
+    if (result.code) return withWarnings(result);
     return withWarnings(verify(params));
   } finally {
     release();
   }
 }
 
-function resume(opts) {
-  const result = status(opts);
-  const run = result.body.run;
-  if (!run) throw new Error("Use resume --run <id>.");
-  let next = "status";
-  if (run.status === "cleaned") next = "Encerrada";
-  else if (!run.plan_id) next = "Execução antiga. Confira o trabalho local e faça novo plan.";
-  else if (runningState(run) === "active") next = "status";
-  else if (!guardHolds(run)) next = "collect";
-  else if (run.status === "handoff") next = handoffNext(run);
-  else if (run.role === "explore") next = run.status === "prepared" ? "start" : "Leia o resultado da consulta.";
-  else if (!run.writes_used) next = "start";
-  else if (["limited", "timeout", "failed"].includes(run.status)) next = "Confira o diff parcial antes de repetir com start.";
-  else {
-    const diff = computeDiffHash(run);
-    next = pending(run, diff, "delivery")?.body.next_action ||
-      (run.verdict?.accepted && boundTo(run.verdict, run, diff) ? "merge-check" : "verdict");
-  }
-  return { code: 0, body: { ...result.body, next_action: next } };
+// Próximo passo de uma execução, mostrado no status.
+function nextAction(run) {
+  if (run.status === "cleaned") return "Encerrada.";
+  if (!run.plan_id) return "Execução antiga. Confira o trabalho local e faça novo plan.";
+  if (runningState(run) === "active") return `status --run ${run.id}`;
+  if (!guardHolds(run)) return `${guardHint(guardStatus(run))} Depois repita verify --run ${run.id}.`;
+  if (run.status === "handoff") return handoffNext(run);
+  if (!run.writes_used) return `run --run ${run.id}`;
+  if (["limited", "timeout", "failed"].includes(run.status)) return `Confira o diff parcial antes de repetir com run --run ${run.id}.`;
+  const diff = computeDiffHash(run);
+  return pending(run, diff, "delivery")?.body.next_action ||
+    (run.verdict?.accepted && boundTo(run.verdict, run, diff) ? `finish --run ${run.id}` : `finish --run ${run.id} --accepted yes|no`);
 }
 
-function stats(opts) {
-  const days = Number(opts.days || 30);
-  if (!Number.isInteger(days) || days <= 0) throw new Error("--days inválido.");
-  const runs = runsFor(opts.repo || process.cwd()).filter(r => Date.parse(r.created_at) >= Date.now() - days * 86400000);
-  const byExecutor = {};
-  for (const r of runs) {
-    const bucket = byExecutor[r.executor] ??= { runs: 0, accepted: 0, first_try: 0, reviewed: 0, guard_failed: 0 };
-    bucket.runs++;
-    if (r.verdict?.accepted) {
-      bucket.accepted++;
-      if (r.writes_used === 1) bucket.first_try++;
-    }
-    if (r.reviews?.length) bucket.reviewed++;
-    if (r.guard_failed_at) bucket.guard_failed++;
-  }
-  return { code: 0, body: { days, runs: runs.length, by_executor: byExecutor } };
-}
-
-function verdict(opts) {
+// Veredito do coordenador sobre o diff atual (finish --accepted).
+function recordVerdict(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const initialRun = readRun(repo, opts.run);
   const execution = runningState(initialRun);
@@ -2151,12 +2064,9 @@ function verdict(opts) {
   }
   const diff = computeDiffHash(run);
   if (run.diff_hash && run.diff_hash !== diff.diff_hash) {
-    return { code: 8, body: { error: "diff_changed_since_collect", expected: run.diff_hash, actual: diff.diff_hash } };
+    return { code: 8, body: { error: "diff_changed_since_collect", expected: run.diff_hash, actual: diff.diff_hash, next_action: `verify --run ${run.id}` } };
   }
-  const accepted = opts.accepted === "yes" || opts.accepted === true;
-  if (opts.accepted !== "yes" && opts.accepted !== "no") {
-    throw new Error("--accepted yes ou no.");
-  }
+  const accepted = opts.accepted === "yes";
   let toleratedHash;
   if (accepted) {
     const problem = pending({ ...run, review_notes: opts.notes }, diff, "verdict");
@@ -2195,7 +2105,7 @@ function mergeCheck(opts) {
     return { code: 8, body: { error: "guard_failed", guard, hint: guardHint(guard), diff_hash: diff.diff_hash } };
   }
   if (run.status === "guard_failed") {
-    return { code: 8, body: { error: "collect_pending", hint: "A guarda passa agora. Rode collect para atualizar o estado.", diff_hash: diff.diff_hash } };
+    return { code: 8, body: { error: "collect_pending", hint: `A guarda passa agora. Rode verify --run ${run.id} para atualizar o estado.`, diff_hash: diff.diff_hash } };
   }
   for (const link of runLinks(run)) {
     if (worktreeGit(run, ["diff", "--name-only", "-z", runBase(run), "HEAD", "--", link.rel]).replace(/\0/g, "")) {
@@ -2219,12 +2129,10 @@ function mergeCheck(opts) {
   if (opts.authorized !== undefined && opts.authorized !== resultSha) return stopRun("approval_mismatch", "merge-check", run);
   const authorized_at = opts.authorized === resultSha ? new Date().toISOString()
     : run.merge_candidate?.result_sha === resultSha ? run.merge_candidate.authorized_at : null;
-  if (run.isolation === "worktree") {
-    const committed = worktreeGit(run, ["diff", "--binary", runBase(run), resultSha], { encoding: "buffer" });
-    if (crypto.createHash("sha256").update(committed).digest("hex") !== diff.diff_hash) return stopRun("verdict_stale", "verify", run);
-    const merge_candidate = { authorized_at, base_sha: runBase(run), result_sha: resultSha, diff_hash: diff.diff_hash, paths: diff.paths };
-    if (!saveRunSnapshot(repo, run, { ...run, ...guard.advance, merge_candidate })) return stopRun("run_changed_since_snapshot", "merge-check", run);
-  }
+  const committed = worktreeGit(run, ["diff", "--binary", runBase(run), resultSha], { encoding: "buffer" });
+  if (crypto.createHash("sha256").update(committed).digest("hex") !== diff.diff_hash) return stopRun("verdict_stale", "verify", run);
+  const merge_candidate = { authorized_at, base_sha: runBase(run), result_sha: resultSha, diff_hash: diff.diff_hash, paths: diff.paths };
+  if (!saveRunSnapshot(repo, run, { ...run, ...guard.advance, merge_candidate })) return stopRun("run_changed_since_snapshot", "merge-check", run);
   return {
     code: 0,
     body: {
@@ -2331,7 +2239,7 @@ function deliveredIntact(top, run) {
 }
 
 function classifyCleanup(top, run) {
-  const base = { id: run.id, status: run.status, role: run.role, branch: run.branch, worktree: run.worktree };
+  const base = { id: run.id, status: run.status, branch: run.branch, worktree: run.worktree };
   try {
     if (runningState(run) === "active") {
       return { ...base, state: "active", safe_to_clean: false, reason: "Execução em andamento." };
@@ -2404,12 +2312,12 @@ function findOrphans(top, knownRuns) {
   const orphans = [];
   const activeWorktrees = new Set(
     knownRuns
-      .filter((r) => r.isolation === "worktree" && r.status !== "cleaned" && r.worktree)
+      .filter((r) => !legacyInplace(r) && r.status !== "cleaned" && r.worktree)
       .map((r) => canonicalPath(r.worktree)),
   );
   const activeBranches = new Set(
     knownRuns
-      .filter((r) => r.isolation === "worktree" && r.status !== "cleaned" && r.branch)
+      .filter((r) => !legacyInplace(r) && r.status !== "cleaned" && r.branch)
       .map((r) => r.branch),
   );
   const topReal = canonicalPath(top);
@@ -2446,7 +2354,7 @@ function findOrphans(top, knownRuns) {
 function cleanupInventory(top) {
   const allRuns = runsFor(top);
   const worktrees = allRuns
-    .filter((run) => run.isolation === "worktree" && run.status !== "cleaned")
+    .filter((run) => !legacyInplace(run) && run.status !== "cleaned")
     .map((run) => classifyCleanup(top, run));
   const safe_to_clean = worktrees.filter((item) => item.safe_to_clean).map((item) => item.id);
   const needs_confirmation = worktrees
@@ -2483,9 +2391,14 @@ function branchUnmerged(top, run) {
   return !isIntegratedInHead(top, ref).integrated;
 }
 
+// Execuções antigas no próprio checkout (modo que saiu): a "worktree" delas é o checkout principal.
+function legacyInplace(run) {
+  return run.isolation === "inplace";
+}
+
 function removeRunWorktree(top, run, { discard = false, deleteBranch = false } = {}) {
   let saved = run;
-  if (run.isolation === "worktree") {
+  if (!legacyInplace(run)) {
     // git branch -D apaga o que não foi integrado: só com --discard explícito.
     if (deleteBranch && !discard && branchUnmerged(top, run) && !(fs.existsSync(run.worktree) && deliveredIntact(top, run))) {
       throw Object.assign(new Error(`A branch ${run.branch} tem commits que não estão no HEAD.`), { code: "branch_unmerged" });
@@ -2586,15 +2499,7 @@ function cleanup(opts) {
 }
 
 // Execução só leitura, para revisão e brainstorm. Não conta no teto de escritas.
-function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images, lastFile, textOnly, reviewDir }) {
-  if (textOnly) {
-    if (executor !== "claude" || insideClaudeCode()) return { unsupported: executor };
-    const bin = claudeBin();
-    if (!bin) return { missing: "claude" };
-    return { bin, input: prompt, args: ["-p", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
-      "--no-session-persistence", "--setting-sources", "", "--settings", '{"disableAllHooks":true}',
-      "--model", model, "--effort", effort, "--output-format", "stream-json", "--verbose"] };
-  }
+function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images, lastFile, reviewDir }) {
   if (executor === "codex") {
     const bin = codexBin();
     if (!bin) return { missing: "codex" };
@@ -2603,7 +2508,7 @@ function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images,
       args: [
         "exec", "--json", "--color", "never", "-C", cwd, "--skip-git-repo-check",
         "--sandbox", "read-only",
-        ...(model ? ["-m", model] : []), "-c", `model_reasoning_effort="${effort}"`,
+        ...(model ? ["-m", model] : []), ...(effort ? ["-c", `model_reasoning_effort="${effort}"`] : []),
         ...(schema ? ["--output-schema", schema] : []),
         ...images.flatMap((image) => ["-i", image]),
         "-o", lastFile, "-",
@@ -2617,7 +2522,7 @@ function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images,
     return {
       bin,
       args: ["--print", "--output-format", "json", "--trust", "--mode", "ask", "--sandbox", "enabled",
-        "--workspace", cwd, "--model", cursorModelId(model, effort), prompt],
+        "--workspace", cwd, ...(model ? ["--model", cursorModelId(model, effort || undefined)] : []), prompt],
       input: "",
     };
   }
@@ -2628,7 +2533,7 @@ function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images,
     if (!check.ok) return { blocked: "sandbox_unverified", canary: check.canary, fix: CANARY_FIX };
     return {
       bin,
-      args: ["-p", prompt, "--model", agyModelId(model, effort), "--mode", "plan", "--sandbox",
+      args: ["-p", prompt, ...(model ? ["--model", agyModelId(model, effort || undefined)] : []), "--mode", "plan", "--sandbox",
         "--output-format", "stream-json", "--disable-slash-commands",
         ...(schema ? ["--json-schema", schema] : []),
         ...(reviewDir || images.length ? ["--add-dir", reviewDir || path.dirname(images[0])] : [])],
@@ -2642,7 +2547,7 @@ function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images,
     if (!check.ok) return { blocked: "sandbox_unverified", canary: check.canary, fix: `${CANARY_FIX} claude` };
     return {
       bin,
-      args: claudeArgs({ prompt, model, effort, mode: "plan", schema, appendSystem: schema ? loadRole("review").prompt : null,
+      args: claudeArgs({ prompt, model, effort, mode: "plan", schema, appendSystem: schema ? loadRole("review") : null,
         addDirs: reviewDir ? [reviewDir] : images.length ? [path.dirname(images[0])] : [] }),
       input: "",
     };
@@ -2680,151 +2585,8 @@ function copyAttachments(list, dest) {
   });
 }
 
-function playwrightBin() {
-  return process.env.ORCHESTRATOR_PLAYWRIGHT_BIN || which("playwright");
-}
-
-// Prints da página pelo CLI do Playwright, um por largura. Tenta o Chromium do Playwright e,
-// se ele não estiver instalado, o Chrome do sistema.
-function takeShots(opts, dest) {
-  const url = String(opts.shot || "");
-  if (!/^https?:\/\/[^\s]+$/i.test(url)) throw new Error(`--shot precisa de uma URL http(s): ${url}`);
-  const widths = String(opts.widths || "390,1280").split(",").map((item) => Number(item.trim()));
-  if (widths.some((width) => !Number.isInteger(width) || width < 200 || width > 3840)) {
-    throw new Error("--widths aceita larguras inteiras entre 200 e 3840, separadas por vírgula.");
-  }
-  if (opts.scheme && !["light", "dark"].includes(opts.scheme)) throw new Error("--scheme deve ser light ou dark.");
-  const bin = playwrightBin();
-  if (!bin) throw new Error("Playwright não encontrado. Instale com `pip install playwright` ou `npm i -g playwright`.");
-  ensureDir(dest);
-  // Prints em paralelo derrubam servidor de dev ("Failed to fetch") e saem em branco: um por vez.
-  return withShotLock(() => widths.map((width) => {
-    const file = path.join(dest, `shot-${width}${opts.scheme ? `-${opts.scheme}` : ""}.png`);
-    let last = "";
-    let wait = Number(opts["wait-ms"]) || 1200;
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
-      const base = [
-        "screenshot", "--viewport-size", `${width},${width < 768 ? 844 : 900}`, "--full-page",
-        "--wait-for-timeout", String(wait),
-        ...(opts["wait-for"] ? ["--wait-for-selector", String(opts["wait-for"])] : []),
-        ...(opts.scheme ? ["--color-scheme", opts.scheme] : []),
-      ];
-      for (const extra of [[], ["--channel", "chrome"]]) {
-        fs.rmSync(file, { force: true });
-        const result = spawnSync(bin, [...base, ...extra, url, file], { encoding: "utf8", timeout: 120000 });
-        if (result.status === 0 && fs.existsSync(file)) {
-          if (!pngIsBlank(file)) return file;
-          last = "o print saiu em branco";
-          break;
-        }
-        last = `${result.stderr || ""}${result.stdout || ""}`.slice(-600);
-      }
-      wait *= 2;
-    }
-    throw new Error(`Print falhou em ${url} (${width}px) depois de 3 tentativas: ${last.trim()}. Confira se a página está no ar; se ela demora a montar, use --wait-for <seletor> ou --wait-ms.`);
-  }));
-}
-
-function withShotLock(fn) {
-  const lock = path.join(stateRoot(), "shot.lock");
-  ensureDir(stateRoot());
-  const started = Date.now();
-  for (;;) {
-    try {
-      fs.mkdirSync(lock);
-      break;
-    } catch {
-      const stat = fs.statSync(lock, { throwIfNoEntry: false });
-      if (stat && Date.now() - stat.mtimeMs > 5 * 60 * 1000) fs.rmSync(lock, { recursive: true, force: true });
-      if (Date.now() - started > 10 * 60 * 1000) throw new Error("Outro shot está rodando há mais de 10 minutos.");
-      sleepMs(500);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    fs.rmSync(lock, { recursive: true, force: true });
-  }
-}
-
-// Decodifica o PNG (8 bits, RGB ou RGBA) e diz se todos os pixels têm a mesma cor.
-function pngIsBlank(file) {
-  try {
-    const buf = fs.readFileSync(file);
-    let pos = 8;
-    let width = 0;
-    let height = 0;
-    let channels = 0;
-    const idat = [];
-    while (pos < buf.length) {
-      const len = buf.readUInt32BE(pos);
-      const type = buf.toString("latin1", pos + 4, pos + 8);
-      const data = buf.subarray(pos + 8, pos + 8 + len);
-      if (type === "IHDR") {
-        width = data.readUInt32BE(0);
-        height = data.readUInt32BE(4);
-        if (data[8] !== 8 || data[12] !== 0) return false;
-        channels = { 2: 3, 6: 4, 0: 1, 4: 2 }[data[9]] || 0;
-      } else if (type === "IDAT") idat.push(data);
-      else if (type === "IEND") break;
-      pos += 12 + len;
-    }
-    if (!channels) return false;
-    const raw = zlib.inflateSync(Buffer.concat(idat));
-    const stride = width * channels;
-    let prev = Buffer.alloc(stride);
-    let first = null;
-    for (let y = 0; y < height; y += 1) {
-      const filter = raw[y * (stride + 1)];
-      const line = Buffer.from(raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1)));
-      for (let x = 0; x < stride; x += 1) {
-        const a = x >= channels ? line[x - channels] : 0;
-        const b = prev[x];
-        const c = x >= channels ? prev[x - channels] : 0;
-        let add = 0;
-        if (filter === 1) add = a;
-        else if (filter === 2) add = b;
-        else if (filter === 3) add = (a + b) >> 1;
-        else if (filter === 4) {
-          const pa = Math.abs(b - c);
-          const pb = Math.abs(a - c);
-          const pc = Math.abs(a + b - 2 * c);
-          add = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-        }
-        line[x] = (line[x] + add) & 255;
-      }
-      if (!first) first = Buffer.from(line.subarray(0, channels));
-      for (let x = 0; x < stride; x += channels) {
-        for (let k = 0; k < channels; k += 1) if (line[x + k] !== first[k]) return false;
-      }
-      prev = line;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function collectImages(opts, dest) {
-  return [...copyAttachments(opts.attach, dest), ...(opts.shot ? takeShots(opts, dest) : [])];
-}
-
-function shot(opts) {
-  let outDir;
-  if (opts["out-dir"]) {
-    outDir = path.resolve(opts["out-dir"]);
-  } else {
-    const stamp = `shot-${Date.now()}-${crypto.randomBytes(2).toString("hex")}`;
-    let base = path.join(stateRoot(), "shots");
-    try {
-      const top = repoTop(path.resolve(opts.repo || process.cwd()));
-      base = path.join(repoKey(top).dir, "shots");
-    } catch {
-      // Fora de um repositório Git, salva no estado global do Regente.
-    }
-    outDir = path.join(base, opts.run ? safeName(opts.run) : stamp);
-  }
-  return { code: 0, body: { out_dir: outDir, files: takeShots(opts, outDir) } };
+  return copyAttachments(opts.attach, dest);
 }
 
 // Roda o executor só leitura, marca a cota se ele devolver limite e devolve a resposta.
@@ -2853,9 +2615,8 @@ async function runReadOnly(spec, options) {
 }
 
 async function readAttempt(spec, { cwd, logBase, timeoutSec }) {
-  const startedAt = Date.now();
-  const blocked = blockingPool(spec.executor, spec.model, spec.retryQuota);
-  if (blocked) return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, pool: blocked.pool } };
+  const blocked = blockingPool(spec.executor, spec.model);
+  if (blocked) return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, resets_at: blocked.pool.until } };
   const lastFile = `${logBase}.last.txt`;
   const command = readOnlyCommand({ ...spec, cwd, lastFile });
   if (command.unsupported) {
@@ -2880,7 +2641,7 @@ async function readAttempt(spec, { cwd, logBase, timeoutSec }) {
     const limit = detectLimit(failure);
     if (limit) {
       const marked = markLimited(spec.executor, spec.model, limit, failure);
-      return { code: 4, body: { error: "limited", pool_key: marked.key, pool: marked.pool } };
+      return { code: 4, body: { error: "limited", pool_key: marked.key, resets_at: marked.pool.until } };
     }
     if (detectAuth(failure)) return { code: 6, body: { error: "needs_auth", log_stderr: stderrFile } };
     return { code: 1, body: { error: "failed", exit_code: result.code, stderr_tail: stderr.slice(-2000), log_stdout: stdoutFile } };
@@ -2893,7 +2654,6 @@ async function readAttempt(spec, { cwd, logBase, timeoutSec }) {
   if (!answer) {
     return { code: 1, body: { error: "empty_answer", hint: `O ${spec.executor} terminou sem resposta. Confira os logs e repita ou troque de modelo.`, log_stdout: stdoutFile, log_stderr: stderrFile } };
   }
-  recoverPool(spec.executor, spec.model, startedAt);
   let effective_model = null;
   if (spec.executor === "claude") {
     const models = Object.keys(claudeOutcome(stdout)?.modelUsage || {});
@@ -2939,9 +2699,18 @@ function agentConfigChanges(paths) {
 // Consulta é para decisão difícil: esforço alto por padrão (--effort muda).
 const ASK_EFFORT = "high";
 
-function reviewSpec(opts, families = []) {
-  return { ...route({ executor: opts.executor, model: opts.model, effort: opts.effort, profile: opts.profile || "review" }, families),
-    retryQuota: opts["retry-quota"] === true };
+// Recusa que já é a resposta do comando (executor ausente ou proibido).
+function refuse(result) {
+  return Object.assign(new Error(result.body.error), { result });
+}
+
+// Executor e modelo de review ou ask: --executor/--model ou o padrão da atividade na config.
+function activitySpec(activity, opts, repo) {
+  const { config } = loadConfig(repo);
+  const choice = chooseSpec(activity, { executor: opts.executor, model: typeof opts.model === "string" ? opts.model : undefined,
+    effort: typeof opts.effort === "string" ? opts.effort : activity === "ask" ? ASK_EFFORT : undefined }, config);
+  if (choice.error) throw refuse(choice.error);
+  return { ...choice.spec, why: choice.why };
 }
 
 function worktreeGitAvailable(run, tree) {
@@ -3010,13 +2779,13 @@ function reviewCoverage(paths, diff, report, previous) {
 // Revisão só das imagens: não lê a worktree, não depende da guarda nem do collect, e roda numa
 // pasta vazia que só tem os prints, para o executor não sair lendo o repositório.
 async function visualOnly(opts, { repo, label, record }) {
-  const spec = reviewSpec({ ...opts, profile: opts.profile || "vision" });
+  const spec = activitySpec(record ? "review" : "ask", opts, repo);
   const { dir } = repoKey(repo);
   ensureDir(dir);
   const box = fs.mkdtempSync(path.join(dir, "visual-"));
   try {
     const images = collectImages(opts, box);
-    if (!images.length) throw new Error("--only-attachments precisa de --attach ou --shot.");
+    if (!images.length) throw new Error("--only-attachments precisa de --attach.");
     const question = opts.question ? fs.readFileSync(opts.question === "-" ? 0 : path.resolve(opts.question), "utf8").trim() : "";
     const prompt = [
       "Avalie só as imagens anexadas (prints de uma interface). Não abra nem leia nenhum outro arquivo e não rode comandos: não há código para ler aqui.",
@@ -3054,13 +2823,9 @@ async function review(opts) {
     if (!saveRunSnapshot(repo, run, { ...run, reviews: [...reviews, entry] })) return stopRun("run_changed_since_snapshot", "review");
     return { code: 0, body: { review: entry, report, raw: report ? undefined : outcome.answer } };
   }
-  if (run.isolation !== "worktree") throw new Error("review só vale para run em worktree. Para só olhar prints, use --only-attachments.");
-  const author = familyOf(run.executor, run.model);
-  if (opts.record !== undefined) return recordReview(opts, repo, run, author);
-  const spec = reviewSpec(opts, [author]);
-  if (!author || !spec.family || spec.family === author) {
-    return { code: 2, body: { error: "same_family", hint: `O autor é da família ${author}. Escolha um revisor de outra família.` } };
-  }
+  if (opts.record !== undefined) return recordReview(opts, repo, run);
+  const spec = activitySpec("review", opts, repo);
+  spec.independence = independence(run, spec);
   const guard = guardStatus(run);
   if (!guard.ok) {
     return { code: 5, body: { error: "guard_failed", guard, hint: `${guardHint(guard)} Para revisar só os prints sem depender da guarda, use review --only-attachments ou ask --only-attachments.` } };
@@ -3076,7 +2841,7 @@ async function review(opts) {
   let previous;
   if (opts["follow-up"]) {
     const last = run.reviews?.findLast(r => r.kind !== "visual" && r.valid);
-    if (!last?.tree || last.family !== spec.family || last.plan_id !== run.plan_id || !last.paths ||
+    if (!last?.tree || last.executor !== spec.executor || (last.model ?? null) !== spec.model || last.plan_id !== run.plan_id || !last.paths ||
         current.paths.some(file => !last.paths.includes(file)) ||
         !worktreeGitAvailable(run, last.tree)) {
       return stopRun("full_review_required", "Faça uma revisão completa sem --follow-up.", run);
@@ -3150,9 +2915,9 @@ async function review(opts) {
       const promptFile = path.join(box, "prompt.md");
       const out = path.join(box, "parecer.json");
       fs.writeFileSync(promptFile, prompt, { mode: 0o600 });
-      const record = `review --repo ${repo} --run ${run.id} --record ${out} --model ${spec.model} --diff-hash ${before}`;
-      return { code: 0, body: { review: null, handoff: { executor: "claude", model: spec.model, effort: spec.effort, via: "agent_tool", prompt_file: promptFile, diff_hash: before, record_command: record },
-        next_action: `Chame a ferramenta Agent com subagent_type regente:review e model ${spec.model}, passando o conteúdo de ${promptFile} como prompt. Grave o JSON que ele devolver em ${out} e registre com ${record}.` } };
+      const record = `review --repo ${repo} --run ${run.id} --record ${out}${spec.model ? ` --model ${spec.model}` : ""} --diff-hash ${before}`;
+      return { code: 0, body: { review: null, handoff: { executor: "claude", model: spec.model, effort: spec.effort, via: "agent_tool", prompt_file: promptFile, diff_hash: before, record_command: record, independence: spec.independence },
+        next_action: `Chame a ferramenta Agent com subagent_type regente:review${spec.model ? ` e model ${spec.model}` : ""}, passando o conteúdo de ${promptFile} como prompt. Grave o JSON que ele devolver em ${out} e registre com ${record}.` } };
     }
     outcome = await runReadOnly({ ...spec, observe: opts, reviewDir: supplemental || neutral.length ? box : null, prompt, schema: REVIEW_SCHEMA, images }, {
       cwd: neutral.length ? box : run.worktree, logBase, timeoutSec: Number(opts["timeout-sec"]) || 1800,
@@ -3192,26 +2957,30 @@ function storeReview(repo, run, { label, spec, before, tree, paths, report, cove
   fs.writeFileSync(file, JSON.stringify({ executor: spec.executor, model: spec.model, effort: spec.effort, diff_hash: before, coverage, report, raw: report ? undefined : raw }, null, 2));
   const entry = { label, mode: previous ? "follow-up" : "full", previous: previous?.label, context,
     plan_id: run.plan_id, base_sha: runBase(run), tree, paths, report_hash: hash(report),
-    coverage, valid: coverage.status === "complete", family: spec.family, executor: spec.executor, model: spec.model, effort: spec.effort,
+    coverage, valid: coverage.status === "complete", family: spec.family, ...(spec.presumed ? { presumed_family: true } : {}),
+    independence: spec.independence ?? independence(run, spec), executor: spec.executor, model: spec.model, effort: spec.effort,
     ...(spec.via ? { via: spec.via } : {}), diff_hash: before, file, findings: report?.findings?.length ?? null, at: new Date().toISOString() };
   const saved = saveRunSnapshot(repo, run, { ...run, ...advance, verdict: null, reviews: [...reviews, entry] });
   if (!saved) return stopRun("review_invalidated", "review");
   if (!report) return stopRun("invalid_review", "review", saved);
   if (!entry.valid) return { code: 8, body: { error: "review_incomplete", review: entry, report,
     next_action: "Confira as limitações e os achados. Obtenha cobertura completa antes do aceite obrigatório." } };
-  return { code: 0, body: { review: entry, report, next_action: "Confira cada achado antes do verdict.", run: { id: saved.id, diff_hash: saved.diff_hash, guard_rebases: saved.guard_rebases } } };
+  const warning = independenceWarning(saved);
+  return { code: 0, body: { review: entry, report, ...(warning ? { warnings: [warning] } : {}), next_action: "Confira cada achado antes do finish.", run: { id: saved.id, diff_hash: saved.diff_hash, guard_rebases: saved.guard_rebases } } };
 }
 
 // Parecer de um subagente Claude (ferramenta Agent dentro do Claude Code), registrado como revisão
 // da execução: o JSON passa pelo schema de revisão e fica preso ao diff e à base atuais.
-function recordReview(opts, repo, run, author) {
+function recordReview(opts, repo, run) {
   if (typeof opts.record !== "string") throw new Error("Use --record <arquivo.json> com o parecer do subagente.");
-  if (typeof opts.model !== "string") throw new Error("--record exige --model com o modelo do subagente.");
+  if (opts.model !== undefined && typeof opts.model !== "string") throw new Error("--model precisa do modelo do subagente.");
   if (opts["follow-up"] || (opts.executor && opts.executor !== "claude")) throw new Error("--record registra uma revisão completa feita pelo Claude: recusa --follow-up e outro --executor.");
-  const spec = { executor: "claude", model: opts.model, effort: typeof opts.effort === "string" ? opts.effort : null, family: familyOf("claude", opts.model), via: "agent_tool" };
-  if (!author || !spec.family || spec.family === author) {
-    return { code: 2, body: { error: "same_family", hint: `O autor é da família ${author}; o revisor ${opts.model} é da família ${spec.family}. Escolha um revisor de outra família.` } };
+  // O subagente da ferramenta Agent só roda modelos da Anthropic: outro id seria família falsa.
+  if (typeof opts.model === "string" && familyOf("claude", opts.model).family !== "anthropic") {
+    throw new Error(`--model ${opts.model} não é um modelo do Claude (${[...CLAUDE_MODELS].join(", ")}).`);
   }
+  const spec = activitySpec("review", { executor: "claude", model: opts.model, effort: opts.effort }, repo);
+  Object.assign(spec, { via: "agent_tool", independence: independence(run, spec) });
   const guard = guardStatus(run);
   if (!guard.ok) return { code: 5, body: { error: "guard_failed", guard, hint: guardHint(guard) } };
   const current = computeDiffHash(run);
@@ -3236,10 +3005,6 @@ function recordReview(opts, repo, run, author) {
     previous: null, raw: null, context: "agent_tool", advance: guard.advance });
 }
 
-// Anexos de texto de uma consulta só-texto: entram no prompt, com o nome do arquivo.
-const TEXT_ATTACH_LIMIT = 200 * 1024;
-const IMAGE_FILE = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|ico|pdf)$/i;
-
 // Grava a resposta num temporário exclusivo da mesma pasta e troca pelo nome final: um link que
 // esteja no lugar é substituído, nunca seguido.
 function writeAnswer(file, text) {
@@ -3253,47 +3018,17 @@ function safeName(value) {
   return String(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "").slice(0, 80) || "x";
 }
 
-function textAttachments(list) {
-  const files = [].concat(list || []).flatMap((item) => String(item).split(",")).map((item) => item.trim()).filter(Boolean);
-  let total = 0;
-  return files.map((file) => {
-    const source = path.resolve(file);
-    if (!fs.existsSync(source) || !fs.statSync(source).isFile()) throw new Error(`Anexo não existe: ${file}`);
-    if (secretAttachment(source)) throw new Error(`Recusa de anexo sensível: ${file}`);
-    if (IMAGE_FILE.test(source)) throw new Error(`--text-only só embute anexos de texto: ${file}. Para imagens, use ask sem --text-only.`);
-    const bytes = fs.readFileSync(fs.realpathSync(source));
-    if (bytes.includes(0)) throw new Error(`--text-only só embute anexos de texto: ${file} parece binário.`);
-    total += bytes.length;
-    if (total > TEXT_ATTACH_LIMIT) throw new Error(`Anexos de texto passam de ${TEXT_ATTACH_LIMIT / 1024} KB no total. Resuma ou mande menos arquivos.`);
-    return { name: path.basename(source), content: bytes.toString("utf8") };
-  });
-}
-
-function withTextAttachments(question, attachments = []) {
-  if (!attachments.length) return question;
-  return [question, ...attachments.map((a) => `\n## Anexo: ${a.name}\n\n\`\`\`\`\n${a.content.replace(/\n$/, "")}\n\`\`\`\``)].join("\n");
-}
-
 // Dentro do Claude Code o Claude não roda como processo: a consulta vira um prompt pronto para o
 // subagente pela ferramenta Agent.
-function claudeHandoff(spec, prompt, textOnly) {
-  const file = path.join(stateRoot(), "handoffs", `ask-${new Date().toISOString().replace(/[:.]/g, "-")}-${spec.model}-${crypto.randomBytes(2).toString("hex")}.md`);
+function claudeHandoff(spec, prompt) {
+  const file = path.join(stateRoot(), "handoffs", `ask-${new Date().toISOString().replace(/[:.]/g, "-")}-${safeName(spec.model || "padrao")}-${crypto.randomBytes(2).toString("hex")}.md`);
   ensureDir(path.dirname(file));
   fs.writeFileSync(file, prompt, { mode: 0o600 });
-  const how = textOnly
-    ? "Peça ao subagente que responda só com o texto do prompt, sem usar ferramentas."
-    : "O subagente lê o código no commit indicado no prompt e não edita nada.";
   return { executor: "claude", model: spec.model, effort: spec.effort, via: "agent_tool", prompt_file: file,
-    next_action: `Chame a ferramenta Agent com subagent_type regente:explore e model ${spec.model}, passando o conteúdo de ${file} como prompt. ${how}` };
+    next_action: `Chame a ferramenta Agent com subagent_type regente:review${spec.model ? ` e model ${spec.model}` : ""}, passando o conteúdo de ${file} como prompt. O subagente lê o código no commit indicado no prompt (git show, git ls-tree) e não edita nada; a resposta é texto livre, não o JSON de revisão.` };
 }
 
 function askContext(opts) {
-  if (opts["text-only"] !== undefined) {
-    if (opts["text-only"] !== true || opts.base || opts.shot || opts["only-attachments"]) {
-      throw new Error("--text-only não usa repositório: recusa --base, --shot e --only-attachments. Anexos de texto (--attach) entram no prompt; para imagens, use ask sem --text-only.");
-    }
-    return { textOnly: true, base: null, attachments: textAttachments(opts.attach) };
-  }
   const top = repoTop(path.resolve(opts.repo || process.cwd()));
   if (opts["only-attachments"]) {
     if (opts.base) throw new Error("--base não se aplica a --only-attachments.");
@@ -3309,39 +3044,20 @@ function askContext(opts) {
     ahead, behind, remote_freshness: "not_fetched" } };
 }
 
-async function panel(opts) {
+// Painel: 2 ou 3 consultas em paralelo, com executor:modelo explícitos (--panel) ou o padrão ask da config.
+async function panel(opts, list) {
   assertFlag(opts, "check");
   if (opts.executor || opts.model || opts["only-attachments"]) throw new Error("Use --panel sem --executor, --model ou --only-attachments: os executores e modelos vêm do próprio --panel. --out, no painel, é uma pasta.");
   if (!opts.question) throw new Error("Use --question - ou --question <arquivo>.");
-  let selected;
-  if (["2", "3"].includes(String(opts.panel))) {
-    if (opts["text-only"]) throw new Error("--text-only no painel exige a lista explícita de modelos Claude (--panel claude:opus,claude:fable). Para outras famílias, rode o painel sem --text-only.");
-    const count = Number(opts.panel);
-    const specs = candidates({ profile: opts.profile || "balanced" });
-    selected = specs.filter((s, i) => specs.findIndex(x => x.family === s.family) === i).slice(0, count);
-    if (selected.length < count) return stopRun("panel_unavailable", "doctor");
-  } else {
-    const entries = String(opts.panel).split(",").map((entry) => entry.trim());
-    if (![2, 3].includes(entries.length) || new Set(entries).size !== entries.length ||
-        entries.some(entry => !/^(claude|cursor|codex|antigravity):[^:,\s]+$/.test(entry) && !/^[a-z0-9][a-z0-9._-]*$/.test(entry))) {
-      throw new Error("Use --panel 2|3 ou uma lista de 2 ou 3 modelos distintos, como apelido (astra,grok) ou executor:modelo.");
-    }
-    selected = entries.map(entry => {
-      if (!entry.includes(":")) {
-        const found = resolveAlias(entry, catalog(currentBins()));
-        return { executor: found.executor, model: found.model };
-      }
-      const [executor, model] = entry.split(":");
-      return { executor, model };
-    });
-    if (new Set(selected.map((s) => `${s.executor}:${s.model}`)).size !== selected.length) throw new Error("O painel repete o mesmo modelo.");
+  const entries = list ?? String(opts.panel === true ? "" : opts.panel).split(",").map((entry) => entry.trim());
+  if (![2, 3].includes(entries.length) || new Set(entries).size !== entries.length) {
+    throw new Error("Use --panel com 2 ou 3 entradas distintas executor:modelo, como codex:gpt-x,cursor:grok-y. O mesmo executor com modelos diferentes vale.");
   }
+  const selected = entries.map((entry) => parseSpec(entry, "--panel"));
   const question = fs.readFileSync(opts.question === "-" ? 0 : opts.question, "utf8").trim();
   if (!question) throw new Error("Pergunta vazia.");
-  if (opts["text-only"] && selected.some(s => s.executor !== "claude")) {
-    throw new Error("Painel com --text-only só aceita modelos Claude: Codex, Cursor e Antigravity precisam de um repositório. Rode o mesmo --panel sem --text-only (cada um lê o HEAD numa worktree só de leitura).");
-  }
   const context = askContext(opts);
+  const specs = selected.map((s) => activitySpec("ask", { ...opts, ...s }, context.top));
   let outDir = opts.out ? path.resolve(opts.out) : null;
   if (outDir && fs.existsSync(outDir) && !fs.statSync(outDir).isDirectory()) throw new Error("--out no painel é uma pasta (uma resposta por modelo).");
   if (outDir && fs.existsSync(outDir)) outDir = fs.realpathSync(outDir);
@@ -3350,15 +3066,10 @@ async function panel(opts) {
     const file = entryOut(s);
     if (file && fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`--out: ${file} é um link. Use uma pasta nova.`);
   }
-  if (opts.shot && insideClaudeCode() && selected.some((s) => s.executor === "claude")) {
-    throw new Error("Dentro do Claude Code, as entradas Claude do painel vão pela ferramenta Agent e não capturam telas: rode shot antes e passe os prints com --attach.");
-  }
   if (opts.check === true) {
-    const entries = selected.map((s) => {
-      const spec = reviewSpec({ ...opts, ...s, effort: opts.effort ?? ASK_EFFORT, profile: opts.profile || "balanced" });
-      return { executor: spec.executor, model: spec.model, effort: spec.effort, via: spec.executor === "claude" && insideClaudeCode() ? "agent_tool" : "cli", ...(outDir ? { out: entryOut(s) } : {}) };
-    });
-    return { code: 0, body: { check: true, entries, text_only: Boolean(context.textOnly), base: context.base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
+    const checked = specs.map((spec) => ({ executor: spec.executor, model: spec.model, effort: spec.effort, family: spec.family,
+      via: spec.executor === "claude" && insideClaudeCode() ? "agent_tool" : "cli", ...(outDir ? { out: entryOut(spec) } : {}) }));
+    return { code: 0, body: { check: true, entries: checked, base: context.base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
   }
   if (outDir) ensureDir(outDir);
   const results = await Promise.allSettled(selected.map((s, i) => ask({ ...opts, ...s, out: entryOut(s) }, context, question, i)));
@@ -3379,17 +3090,25 @@ async function panel(opts) {
       : "Leia as respostas válidas e resuma consenso e divergências." } };
 }
 
+// ask sem --executor nem --panel usa o padrão ask da config: uma entrada vira consulta, duas ou três, painel.
+function askOrPanel(opts) {
+  if (opts.panel !== undefined) return panel(opts);
+  if (!opts.executor && !opts.model && opts["only-attachments"] !== true) {
+    const repo = repoTop(path.resolve(opts.repo || process.cwd()));
+    const list = [].concat(loadConfig(repo).config.defaults?.ask ?? []);
+    if (list.length > 1) return panel(opts, list);
+  }
+  return ask(opts);
+}
+
 function assertFlag(opts, name) {
   if (opts[name] !== undefined && opts[name] !== true) throw new Error(`--${name} não recebe valor: use só --${name}.`);
 }
 
-async function ask(opts, { top, textOnly = false, base, attachments } = askContext(opts), sharedQuestion, panelIndex = 0) {
+async function ask(opts, { top, base } = askContext(opts), sharedQuestion, panelIndex = 0) {
   assertFlag(opts, "check");
-  if (textOnly && opts.executor && opts.executor !== "claude") {
-    throw new Error("--text-only só roda com Claude: Codex, Cursor e Antigravity precisam de um repositório. Rode a mesma consulta sem --text-only (lê o HEAD numa worktree só de leitura).");
-  }
   if (opts["only-attachments"] === true && opts.check === true) {
-    throw new Error("--check não se aplica a --only-attachments: a consulta visual captura as telas ao rodar. Confira os argumentos com shot antes.");
+    throw new Error("--check não se aplica a --only-attachments.");
   }
   if (opts["only-attachments"] === true) {
     const label = `ask-visual-${new Date().toISOString().replace(/[:.]/g, "-")}-${opts.executor}-${crypto.randomBytes(2).toString("hex")}`;
@@ -3397,70 +3116,65 @@ async function ask(opts, { top, textOnly = false, base, attachments } = askConte
     if (outcome.code !== 0) return outcome;
     const out = opts.out ? path.resolve(opts.out) : path.join(repoKey(top).dir, "asks", `${label}.md`);
     ensureDir(path.dirname(out));
-    writeAnswer(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
+    writeAnswer(out, `# ${spec.executor} ${spec.model || "padrão"} (${spec.effort || "padrão"})\n\n${outcome.answer}\n`);
     return { code: 0, body: { answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort } };
   }
-  const spec = reviewSpec({ ...opts, executor: textOnly ? "claude" : opts.executor, effort: opts.effort ?? ASK_EFFORT, profile: opts.profile || "balanced" });
+  const spec = activitySpec("ask", opts, top);
   if (!opts.question) throw new Error("--question <arquivo> é obrigatório.");
   const question = sharedQuestion ?? (opts.question === "-" ? fs.readFileSync(0, "utf8").trim() : fs.readFileSync(path.resolve(opts.question), "utf8").trim());
-  const dir = textOnly ? path.join(stateRoot(), "text") : repoKey(top).dir;
+  const dir = repoKey(top).dir;
   if (!question) throw new Error("Pergunta vazia.");
   const agentTool = spec.executor === "claude" && insideClaudeCode();
-  if (agentTool && !textOnly && opts.shot) throw new Error("Dentro do Claude Code, o Claude recebe a consulta pela ferramenta Agent e não captura telas: rode shot antes e passe os prints com --attach.");
   if (opts.check === true) {
-    return { code: 0, body: { check: true, entries: [{ executor: spec.executor, model: spec.model, effort: spec.effort, via: agentTool ? "agent_tool" : "cli" }],
-      text_only: textOnly, base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
+    return { code: 0, body: { check: true, entries: [{ executor: spec.executor, model: spec.model, effort: spec.effort, family: spec.family, via: agentTool ? "agent_tool" : "cli" }],
+      base, next_action: "A combinação é válida. Rode o mesmo comando sem --check." } };
   }
   if (agentTool) {
     // Cópias privadas dos anexos: o subagente lê o que foi conferido agora, não o que estiver no caminho depois.
     let images = [];
-    if (!textOnly && opts.attach) {
+    if (opts.attach) {
       ensureDir(path.join(stateRoot(), "handoffs"));
       images = copyAttachments(opts.attach, fs.mkdtempSync(path.join(stateRoot(), "handoffs", "anexos-")));
     }
-    const pinned = !textOnly
-      ? `Leia o código como está no commit ${base.resolved_sha} (${base.requested}), com git show ${base.resolved_sha}:<caminho> e git ls-tree: o checkout em ${top} pode ter mudanças locais ou estar em outro commit.`
-      : "";
-    const prompt = textOnly ? withTextAttachments(question, attachments) : [
+    const pinned = `Leia o código como está no commit ${base.resolved_sha} (${base.requested}), com git show ${base.resolved_sha}:<caminho> e git ls-tree: o checkout em ${top} pode ter mudanças locais ou estar em outro commit.`;
+    const prompt = [
       `Responda à pergunta abaixo sobre o repositório em ${top}. ${readOnlyHint("claude")}`,
       pinned,
       "Seja direto: diga o que você recomenda e por quê, os riscos, e o que faria você mudar de ideia. Se discordar da premissa, diga.",
       images.length ? `Imagens anexadas, leia cada uma:\n${images.map((image) => `- ${image}`).join("\n")}` : "",
     ].filter(Boolean).join("\n") + "\n\n" + question;
-    const handoff = claudeHandoff(spec, prompt, textOnly);
-    return { code: 0, body: { answer_ok: false, handoff, executor: "claude", model: spec.model, effort: spec.effort, text_only: textOnly, base, next_action: handoff.next_action } };
+    const handoff = claudeHandoff(spec, prompt);
+    return { code: 0, body: { answer_ok: false, handoff, executor: "claude", model: spec.model, effort: spec.effort, base, next_action: handoff.next_action } };
   }
   const label = `ask-${new Date().toISOString().replace(/[:.]/g, "-")}-${spec.executor}-${crypto.randomBytes(2).toString("hex")}`;
-  const wt = textOnly ? fs.mkdtempSync(path.join(os.tmpdir(), "regente-text-")) : path.join(dir, "asks", label);
-  const before = !textOnly && snapshot(top);
+  const wt = path.join(dir, "asks", label);
+  const before = snapshot(top);
   ensureDir(path.dirname(wt));
-  const dropWorktree = () => textOnly
-    ? fs.rmSync(wt, { recursive: true, force: true })
-    : spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: top, env: gitEnv(), encoding: "utf8" });
+  const dropWorktree = () => spawnSync("git", ["worktree", "remove", "--force", wt], { cwd: top, env: gitEnv(), encoding: "utf8" });
   // Um SIGINT no meio da consulta encerra por process.exit, que pula o finally: a faxina vai junto.
   const unregister = onExit(dropWorktree);
-  if (!textOnly) runGit(top, ["worktree", "add", "--detach", wt, base.resolved_sha]);
+  runGit(top, ["worktree", "add", "--detach", wt, base.resolved_sha]);
   try {
-    const images = textOnly ? [] : collectImages(opts, path.join(wt, ".regente-anexos"));
-    const prompt = textOnly ? withTextAttachments(question, attachments) : [
+    const images = collectImages(opts, path.join(wt, ".regente-anexos"));
+    const prompt = [
       `Responda à pergunta abaixo sobre este repositório. ${readOnlyHint(spec.executor)}`,
       "Seja direto: diga o que você recomenda e por quê, os riscos, e o que faria você mudar de ideia. Se discordar da premissa, diga.",
       images.length ? `Imagens anexadas, leia cada uma:\n${images.map((image) => `- ${image}`).join("\n")}` : "",
       "",
       question,
     ].filter((line) => line !== "").join("\n");
-    const outcome = await runReadOnly({ ...spec, observe: opts, panelIndex, textOnly, prompt, schema: null, images }, {
+    const outcome = await runReadOnly({ ...spec, observe: opts, panelIndex, prompt, schema: null, images }, {
       cwd: wt, logBase: path.join(dir, "logs", label), timeoutSec: Number(opts["timeout-sec"]) || 1800,
     });
     if (outcome.code !== 0) return outcome;
     const out = opts.out ? path.resolve(opts.out) : path.join(dir, "asks", `${label}.md`);
     ensureDir(path.dirname(out));
-    writeAnswer(out, `# ${spec.executor} ${spec.model} (${spec.effort})\n\n${outcome.answer}\n`);
+    writeAnswer(out, `# ${spec.executor} ${spec.model || "padrão"} (${spec.effort || "padrão"})\n\n${outcome.answer}\n`);
     // A resposta já está gravada: a guarda só diz se o checkout principal mudou durante a consulta.
-    const main = textOnly ? null : guardDiff(before, snapshot(top), [], COORDINATOR_DIRS);
-    const guardOk = textOnly || main.clean;
-    const body = { answer_ok: true, answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort, guard_ok: textOnly ? null : guardOk, text_only: textOnly, base,
-      ...(main?.tolerated.length ? toleratedNote({ main }) : {}) };
+    const main = guardDiff(before, snapshot(top), [], COORDINATOR_DIRS);
+    const guardOk = main.clean;
+    const body = { answer_ok: true, answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort, guard_ok: guardOk, base,
+      ...(main.tolerated.length ? toleratedNote({ main }) : {}) };
     if (guardOk) return { code: 0, body };
     return { code: 5, body: { ...body, error: "guard_failed", main,
       next_action: `A resposta está completa em ${out}. O checkout principal mudou durante a consulta (veja main): se as mudanças são suas ou do usuário, a resposta vale; se não, mostre-as ao usuário.` } };
@@ -3572,49 +3286,95 @@ function status(opts) {
         activity.diff_error = error.message;
       }
     }
-    return { code: 0, body: { run, activity, pools: readPools() } };
+    return { code: 0, body: { run, activity, limits: activeLimits(), next_action: nextAction(run) } };
   }
   const runs = runsFor(repo);
   const stale = staleWorktreesSummary(repoTop(repo));
-  return { code: 0, body: { runs: runs.map((run) => withDeadlineForStatus(repo, run)), pools: readPools(), ...(stale ? { stale_worktrees: stale } : {}) } };
+  return { code: 0, body: { runs: runs.map((run) => withDeadlineForStatus(repo, run)), limits: activeLimits(), ...(stale ? { stale_worktrees: stale } : {}) } };
 }
 
-function probe(opts) {
-  const repo = path.resolve(opts.repo || process.cwd());
-  const top = repoTop(repo);
-  const sandbox = (executor, bin) => {
-    if (!bin) return null;
-    const result = [true, executor].includes(opts.canary) && !(executor === "claude" && insideClaudeCode()) ? runCanary(executor) : readCanary(executor);
-    const valid = canaryValid(result, bin);
-    return { ...result, valid, ...(!valid && { next_action: "doctor --canary " + executor }) };
-  };
-  const describe = (bin, args) => {
-    if (!bin) return { available: false };
-    const result = spawnSync(bin, args, { encoding: "utf8", timeout: 5000 });
-    return { available: result.status === 0, detail: (result.stdout || result.stderr || "").trim().slice(0, 500) };
-  };
-  return {
-    code: 0,
-    body: {
-      repo: top,
-      origin: origin(),
-      ...(opts.discover && { models: { cursor: discover("cursor", cursorBin()), antigravity: discover("antigravity", agyBin()) } }),
-      codex: describe(codexBin(), ["--version"]),
-      cursor: describe(cursorBin(), ["--version"]),
-      antigravity: {
-        ...describe(agyBin(), ["--version"]),
-        sandbox: sandbox("antigravity", agyBin()),
-      },
-      claude: {
-        ...describe(claudeBin(), ["--version"]),
-        inside_claude_code: insideClaudeCode(),
-        via: insideClaudeCode() ? "ferramenta Agent (subagentes regente:*)" : "CLI claude -p com sandbox",
-        sandbox: sandbox("claude", claudeBin()),
-      },
-      pools: Object.fromEntries(Object.entries(readPools()).map(([key, pool]) => [key, poolOpen(pool) ? { status: "available" } : pool])),
-      max_writes: MAX_WRITES,
-    },
-  };
+// Login detectável sem chamar a CLI: o Codex guarda a sessão em $CODEX_HOME/auth.json. Nos outros, null.
+function authOf(executor) {
+  if (executor !== "codex") return null;
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  return fs.existsSync(path.join(home, "auth.json")) ? "logged_in" : "not_logged_in";
+}
+
+// Executores que aprovam ferramenta sozinhos e por isso só rodam com o teste de sandbox válido.
+const CANARY_EXECUTORS = ["antigravity", "claude"];
+
+// Por executor: instalado, versão, login (quando detectável), teste da sandbox, limite confirmado
+// e os modelos disponíveis agora, com a família pelo fabricante no id.
+function doctor(opts) {
+  const top = repoTop(path.resolve(opts.repo || process.cwd()));
+  const limits = activeLimits();
+  const executors = {};
+  for (const executor of EXECUTORS) {
+    const bin = BINS[executor]();
+    const entry = { installed: Boolean(bin) };
+    if (bin) {
+      entry.version = toolVersion(bin);
+      entry.auth = authOf(executor);
+      const native = executor === "claude" && insideClaudeCode();
+      if (native) entry.via = "ferramenta Agent (subagentes regente:build e regente:review)";
+      if (CANARY_EXECUTORS.includes(executor) && !native) {
+        const canary = [true, executor].includes(opts.canary) ? runCanary(executor) : readCanary(executor);
+        const valid = canaryValid(canary, bin);
+        entry.sandbox = canary ? { ...canary, valid, ...(!valid && { next_action: `doctor --canary ${executor}` }) }
+          : { valid: false, next_action: `doctor --canary ${executor}` };
+      }
+      Object.assign(entry, modelsOf(executor, bin));
+    }
+    const limited = Object.entries(limits).filter(([key]) => key === executor || key.startsWith(executor + "-"));
+    if (limited.length) entry.limits = Object.fromEntries(limited);
+    executors[executor] = entry;
+  }
+  const effective = loadConfig(top);
+  const families = [...new Set(Object.values(executors).flatMap((entry) => (entry.models || []).filter((m) => !m.presumed).map((m) => m.family)))];
+  return { code: 0, body: { repo: top, origin: origin(), executors, families, config: effective.config, config_files: effective.files,
+    ...(effective.warnings.length ? { warnings: effective.warnings } : {}), max_attempts: MAX_ATTEMPTS,
+    ...(!effective.files.global && !effective.files.repo ? { next_action: "Sem config: rode init para registrar harnesses, proibidos e padrões." } : {}) } };
+}
+
+const INIT_QUESTIONS = [
+  { key: "harnesses", question: "Quais harnesses o Regente pode usar?", flag: "--harnesses a,b" },
+  { key: "never", question: "Algum executor ou modelo nunca deve ser chamado? (executor ou executor:glob, como cursor:claude-*)", flag: "--never x,y" },
+  { key: "implement", question: "Executor e modelo padrão para implementar?", flag: "--implement executor:modelo" },
+  { key: "review", question: "Executor e modelo padrão para revisar?", flag: "--review executor:modelo" },
+  { key: "ask", question: "Um a três executor:modelo padrão para consultar?", flag: "--ask executor:modelo,executor:modelo" },
+];
+
+const list = (value) => [].concat(value).flatMap((item) => String(item).split(",")).map((item) => item.trim()).filter(Boolean);
+
+// init sem flags devolve o que o doctor achou e as perguntas; com flags grava o arquivo (global ou,
+// com --repo-local, o .regente.json do repositório). --show mostra a config efetiva e a origem.
+function init(opts) {
+  const top = repoTop(path.resolve(opts.repo || process.cwd()));
+  if (opts.show === true) {
+    const effective = loadConfig(top);
+    return { code: 0, body: { config: effective.config, sources: effective.sources, files: effective.files,
+      ...(effective.warnings.length ? { warnings: effective.warnings } : {}) } };
+  }
+  const given = ["harnesses", "never", "implement", "review", "ask"].filter((key) => opts[key] !== undefined);
+  if (!given.length) {
+    const found = doctor({ repo: top }).body;
+    const available = Object.fromEntries(Object.entries(found.executors).filter(([, entry]) => entry.installed)
+      .map(([executor, entry]) => [executor, (entry.models || []).map((m) => `${m.id} (${m.family}${m.presumed ? ", presumida" : ""})`)]));
+    return { code: 0, body: { available, families: found.families, current: found.config, questions: INIT_QUESTIONS,
+      next_action: `Faça estas perguntas ao usuário e grave com init ${INIT_QUESTIONS.map((q) => q.flag).join(" ")} [--repo-local].` } };
+  }
+  const file = opts["repo-local"] === true ? path.join(top, REPO_FILE) : globalFile();
+  const config = readConfigFile(file) || {};
+  if (opts.harnesses !== undefined) config.harnesses = list(opts.harnesses);
+  if (opts.never !== undefined) config.never = list(opts.never);
+  for (const key of ["implement", "review", "ask"]) {
+    if (opts[key] === undefined) continue;
+    const values = list(opts[key]);
+    if (key !== "ask" && values.length !== 1) throw new Error(`--${key} recebe um executor:modelo.`);
+    config.defaults = { ...config.defaults, [key]: key === "ask" ? values : values[0] };
+  }
+  writeConfig(file, config);
+  return { code: 0, body: { file, config, next_action: "Config gravada. init --show mostra a config efetiva." } };
 }
 
 // Refaz o retrato do checkout principal depois que o orquestrador ou o usuário mexeram nele de
@@ -3622,7 +3382,6 @@ function probe(opts) {
 function guardRebase(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const run = readRun(repo, opts.run);
-  if (run.isolation !== "worktree") throw new Error("guard-rebase só vale para run em worktree.");
   const guard = guardStatus(run);
   if (!guard.worktree_trusted) return { code: 5, body: { error: "worktree_untrusted", guard, hint: guardHint(guard) } };
   if (guard.ok) return { code: 0, body: { applied: false, guard_ok: true, note: "Nada mudou no checkout principal." } };
@@ -3636,14 +3395,6 @@ function guardRebase(opts) {
   return { code: 0, body: { applied: true, accepted: guard.main, run: { id: saved.id, status: saved.status } } };
 }
 
-function models() {
-  const entries = catalog(currentBins());
-  const defaults = { ask: ASK_EFFORT, review: "high", build: "medium", ui: "high", polish: "high", explore: "low" };
-  return { code: 0, body: { models: entries, effort_defaults: defaults,
-    note: "Use o apelido (astra, grok) em --panel, em --model sem --executor ou no contrato. O apelido aponta para o modelo mais novo da família (latest: true); os outros, pelo id completo. O Codex vem do catálogo dele (~/.codex/models_cache.json; source mostra a origem).",
-    next_action: "Escolha pelo apelido ou por executor:modelo." } };
-}
-
 // Entrega sem commit (protótipo em refs, por exemplo): copia os arquivos do diff da worktree para
 // o checkout principal e refaz o retrato da guarda. Sem --yes, só mostra o que copiaria.
 function deliver(opts) {
@@ -3651,11 +3402,10 @@ function deliver(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   return withLock(repo, () => {
     const run = readRun(repo, opts.run);
-    if (run.isolation !== "worktree") throw new Error("deliver --copy só vale para execução em worktree.");
     const diff = computeDiffHash(run);
     const problem = pending(run, diff, "delivery");
     if (problem) return problem;
-    if (!run.verdict?.accepted || !boundTo(run.verdict, run, diff)) return stopRun("verdict_required", "Aceite o diff atual com verdict --accepted yes antes de entregar.", run);
+    if (!run.verdict?.accepted || !boundTo(run.verdict, run, diff)) return stopRun("verdict_required", "Aceite o diff atual com finish --accepted yes antes de entregar.", run);
     const ack = toleratedAck(run, opts.tolerated);
     if (ack) return ack;
     if (!diff.paths.length) return stopRun("nothing_to_deliver", "O diff está vazio.", run);
@@ -3704,7 +3454,7 @@ function deliver(opts) {
     const before = snapshot(repo);
     const sinceGuard = guardDiff(run.main_snapshot, before, run.guard_ignore || [], runTolerate(run));
     if (!sinceGuard.clean) return { code: 8, body: { error: "guard_failed", main: sinceGuard, run,
-      next_action: "O checkout principal mudou desde o último retrato da guarda. Rode collect e confira as mudanças antes de entregar." } };
+      next_action: "O checkout principal mudou desde o último retrato da guarda. Rode verify e confira as mudanças antes de entregar." } };
     const temps = [];
     const dropTemps = () => { for (const t of temps) fs.rmSync(t.tmp, { force: true }); };
     try {
@@ -3801,31 +3551,22 @@ function stopActive(signal) {
 }
 
 const HELP = {
-  doctor: "doctor --repo <repo> [--canary]  Diagnóstico de provedores, modelos e sandbox.",
-  amend: "amend --run <id> [--allow-path <path>]... [--extra-write] [--approved <hash>]",
-  finish: "finish --run <id> [--accepted yes|no] [--notes <texto>] [--tolerated <hash>] [--cleanup]  Com a entrega já integrada no HEAD ou copiada (deliver --copy), --cleanup remove a worktree e a branch no mesmo passo.",
-  plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]]}. Opcionais role build|ui|polish|explore, profile fast|balanced|deep|visual|vision|review, risk normal|high, executor, model, effort, task_key (liga execuções da mesma tarefa, como o cartão do kondo; o id é a execução e é novo a cada tentativa), setup, isolation, timeout_sec, allow_dirty_base (só para mudança local dentro de allowed_paths), guard_ignore, guard_tolerate (pastas que o coordenador escreve no principal durante a execução, fora de allowed_paths; .kondo/cards/, .kondo/refs/ e .kondo/.cache/ já são toleradas).',
-  run: "run --repo <repo> --approved <plan_id> [--retry-quota]  Só após o ok no chat. Prepara, executa, coleta e verifica.",
-  resume: "resume --repo <repo> --run <id>  Retorna o estado e o próximo passo.",
+  doctor: "doctor [--repo <repo>] [--canary [executor]]  Por executor: instalado, versão, login, teste da sandbox, limite confirmado e modelos disponíveis com a família.",
+  init: "init [--repo <repo>] [--show | --harnesses a,b --never x,y:glob --implement e:m --review e:m --ask e:m,e:m [--repo-local]]  Sem flags devolve o que o doctor achou e as perguntas para o usuário; com flags grava a config.",
+  plan: 'plan --repo <repo> --task -  JSON via stdin. Exemplo {"id":"fix","brief":"Corrija o formulário","allowed_paths":["src/"],"acceptance":[["npm","test"]],"executor":"codex"}. executor é obrigatório sem padrão implement na config. Opcionais model e effort (sem eles vale o padrão da CLI), risk normal|high, task_key (liga execuções da mesma tarefa; o id é a execução), max_attempts (padrão 4 por task_key), timeout_sec, context_files, setup, allow_dirty_base (só para mudança local dentro de allowed_paths), guard_ignore, guard_tolerate (pastas que o coordenador escreve no principal durante a execução, fora de allowed_paths; .kondo/cards/, .kondo/refs/ e .kondo/.cache/ já são toleradas).',
+  run: "run --repo <repo> (--approved <plan_id> | --run <id>)  Só após o ok no chat. --approved prepara a worktree, executa e verifica; --run repete a execução aprovada na mesma worktree e verifica.",
+  status: "status --job <id> | --repo <repo> [--run <id> [--diff]]  Com --run, traz o next_action.",
   verify: "verify --repo <repo> --run <id>  Coleta e verifica o diff atual.",
-  stats: "stats --repo <repo> [--days 30]  Uso local por executor.",
-  probe: "probe --repo <repo> [--canary]  Mostra executores e cotas. --canary roda o teste da sandbox do agy.",
-  prepare: "prepare --repo <repo> --approved <plan_id>  Etapa interna de run.",
-  "note-write": "note-write --repo <repo> --run <id>  Conta uma escrita de subagente e grava o prompt dele (handoff_file); a execução fica em handoff até o verify.",
-  start: "start --repo <repo> --run <id> [--retry-quota]  Repete a execução aprovada na mesma worktree.",
-  extend: "extend --repo <repo> --run <id> [--seconds 1800]  Prorroga o prazo do executor em andamento.",
-  collect: "collect --repo <repo> --run <id>  Diff, arquivos e guarda. Com a guarda reprovada, lista o que mudou no checkout principal.",
-  verdict: "verdict --repo <repo> --run <id> --accepted yes|no [--notes \"...\"] [--tolerated <hash>]  Com mudanças em pastas toleradas, o aceite pede --tolerated com o hash que a recusa mostra.",
-  review: "review --repo <repo> --run <id> [--record <parecer.json> --model <m> [--diff-hash <h>]] [--follow-up] [--executor codex|cursor|antigravity|claude --model <m>] [--effort e] [--focus \"...\"] [--attach a.png --attach b.png | --attach a.png,b.png] [--shot <url> --widths 390,1280 --scheme dark --wait-for <seletor> --wait-ms 1200] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota]  Diff com configuração de agente: o revisor roda numa pasta neutra. Dentro do Claude Code, o Claude volta como handoff.prompt_file; --record registra o JSON do subagente (schema de revisão), preso ao diff e à base.",
-  ask: "ask [--repo <repo>] [--base <ref> | --text-only] [--panel 2|3|executor:modelo,... | --executor <e> --model <m>] [--effort e] --question <arquivo|-> [--out <arquivo; pasta no painel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--retry-quota] [--attach ...] [--shot <url> ...] [--only-attachments]  --check valida e mostra executor, modelo e esforço sem rodar. --text-only: só Claude, sem repositório; --attach de texto (até 200 KB) entra no prompt; recusa --base, --shot, imagem e --only-attachments. --panel: recusa --executor, --model e --only-attachments; com --text-only, só modelos Claude. Dentro do Claude Code, Claude volta como handoff.prompt_file para a ferramenta Agent. O resultado separa answer_ok de guard_ok.",
-  shot: "shot --shot <url> [--repo <repo>] [--run <id>] [--out-dir <pasta>] [--widths 390,1280] [--scheme light|dark] [--wait-for <seletor>] [--wait-ms 1200]",
-  "guard-rebase": "guard-rebase --repo <repo> --run <id> [--yes]  Mostra o que mudou no checkout principal e, com --yes, aceita como mudança sua e refaz o retrato.",
+  amend: "amend --run <id> --allow-path <path>... [--approved <hash>]",
+  review: "review --repo <repo> --run <id> [--executor <e> [--model <m>]] [--effort e] [--follow-up] [--record <parecer.json> [--model <m>] [--diff-hash <h>]] [--focus \"...\"] [--attach a.png,b.png] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout]  Sem --executor usa o padrão review da config. Vale o mesmo executor do autor com outro modelo; a independência (cross_family, same_family_other_model, same_model_clean_context) fica registrada. Dentro do Claude Code, o Claude volta como handoff.prompt_file; --record registra o JSON do subagente.",
+  ask: "ask [--repo <repo>] [--base <ref>] [--panel e:m,e:m[,e:m] | --executor <e> [--model <m>]] [--effort e] --question <arquivo|-> [--out <arquivo; pasta no painel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--attach ...] [--only-attachments]  Sem --executor nem --panel usa o padrão ask da config. --check valida sem rodar. Dentro do Claude Code, Claude volta como handoff.prompt_file. O resultado separa answer_ok de guard_ok.",
+  finish: "finish --run <id> [--accepted yes|no] [--notes <texto>] [--tolerated <hash>] [--cleanup]  Registra o aceite ou a recusa. Com a entrega já integrada no HEAD ou copiada (deliver --copy), --cleanup remove a worktree e a branch no mesmo passo.",
+  deliver: "deliver --repo <repo> --run <id> --copy [--yes] [--tolerated <hash>]  Entrega sem commit: copia os arquivos do diff aceito da worktree para o checkout principal (sem remoções, sem sobrescrever o que mudou no principal). Sem --yes só mostra a lista; com --yes é integração e pede o ok do usuário.",
   "merge-check": "merge-check --repo <repo> --run <id> [--authorized <sha>] [--tolerated <hash>]",
   cleanup: "cleanup --repo <repo> (--list | --merged --yes | --run <id> --yes [--discard] [--delete-branch])  --delete-branch só apaga branch integrada no HEAD; com commits fora dele, exige --discard.",
-  status: "status --job <id> | --repo <repo> [--run <id> [--diff]]",
+  extend: "extend --repo <repo> --run <id> [--seconds 1800]  Prorroga o prazo do executor em andamento.",
+  "guard-rebase": "guard-rebase --repo <repo> --run <id> [--yes]  Mostra o que mudou no checkout principal e, com --yes, aceita como mudança sua e refaz o retrato.",
   "guard-snapshot": "guard-snapshot --repo <repo> --out <arquivo>",
-  deliver: "deliver --repo <repo> --run <id> --copy [--yes] [--tolerated <hash>]  Entrega sem commit: copia os arquivos do diff aceito da worktree para o checkout principal (sem remoções, sem sobrescrever o que mudou no principal). Sem --yes só mostra a lista; com --yes é integração e pede o ok do usuário.",
-  models: "models  Lista executores e modelos com apelido (astra, sol, grok, composer, neon...), família e esforço padrão por papel.",
   "guard-check": "guard-check --repo <repo> --snapshot <arquivo>",
 };
 
@@ -3840,7 +3581,8 @@ async function main() {
     }
     const { cmd, opts } = parseArgs(argv);
     let result;
-    if (cmd === "doctor" || cmd === "probe") result = probe({ ...opts, discover: cmd === "doctor" });
+    if (cmd === "doctor") result = doctor(opts);
+    else if (cmd === "init") result = init(opts);
     else if (cmd === "amend") result = amend(opts);
     else if (cmd === "finish") {
       result = finish(opts);
@@ -3857,19 +3599,10 @@ async function main() {
       await suggestKondo(result.body.run, result, runsFor);
     }
     else if (cmd === "verify") result = verify(opts);
-    else if (cmd === "resume") result = resume(opts);
-    else if (cmd === "stats") result = stats(opts);
-    else if (cmd === "prepare") result = { code: 0, body: prepare(opts) };
-    else if (cmd === "note-write") result = handoff(opts);
-    else if (cmd === "start") result = await start(opts);
     else if (cmd === "extend") result = extend(opts);
-    else if (cmd === "collect") result = collect(opts);
-    else if (cmd === "verdict") result = verdict(opts);
     else if (cmd === "review") result = await observe(stateRoot(), cmd, opts, dispatcherStamp, review);
     // --check só valida: não abre job (o id de --job fica livre para a consulta de verdade).
-    else if (cmd === "ask") result = opts.check === true ? await (opts.panel ? panel : ask)(opts) : await observe(stateRoot(), cmd, opts, dispatcherStamp, opts.panel ? panel : ask);
-    else if (cmd === "shot") result = shot(opts);
-    else if (cmd === "models") result = models();
+    else if (cmd === "ask") result = opts.check === true ? await askOrPanel(opts) : await observe(stateRoot(), cmd, opts, dispatcherStamp, askOrPanel);
     else if (cmd === "deliver") result = deliver(opts);
     else if (cmd === "merge-check") result = mergeCheck(opts);
     else if (cmd === "cleanup") result = cleanup(opts);
@@ -3881,12 +3614,13 @@ async function main() {
       throw new Error("Comando desconhecido. Consulte help.");
     }
     // O histórico completo fica no estado local. Não repita snapshots e logs a cada turno.
-    if (["run", "resume", "verify", "verdict"].includes(cmd) && result.body.run) {
+    if (["run", "verify"].includes(cmd) && result.body.run) {
       const { main_snapshot, git_dir, symlinks, stderr_tail, verification, ...summary } = result.body.run;
       result.body.run = result.body.verification ? summary : { ...summary, verification };
     }
     emit(result.code, result.body);
   } catch (error) {
+    if (error.result) emit(error.result.code, error.result.body);
     if (error.budget) emit(3, { error: "cap_reached", ...error.budget });
     if (error.code === "run_changed_since_snapshot") emit(8, { error: error.code, detail: error.message, next_action: "Outro comando gravou o run ao mesmo tempo. Leia o estado de novo com status --run e repita." });
     emit(2, { error: error?.message || String(error) || error?.name || "erro sem mensagem" });

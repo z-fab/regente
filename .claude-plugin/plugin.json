@@ -7,9 +7,6 @@
   },
   "agents": [
     "./roles/build.md",
-    "./roles/explore.md",
-    "./roles/polish.md",
-    "./roles/review.md",
-    "./roles/ui.md"
+    "./roles/review.md"
   ]
 }

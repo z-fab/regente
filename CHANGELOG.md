@@ -7,7 +7,7 @@
 - `cleanup --run <id> --delete-branch` só apaga branch integrada no HEAD (ou sem commits próprios). Com commits fora dele, recusa com `branch_unmerged` sem remover nada; `--discard` confirma o descarte.
 - Diff que mexe em configuração de agente (`.claude/`, `AGENTS.md`...) não trava mais o aceite com `risk: high`: o `review` roda o revisor numa pasta neutra, só com o diff e o contrato, e registra `context: "neutral"`.
 - Dentro do Claude Code, `review --executor claude` devolve o prompt do subagente (`handoff.prompt_file`, com o diff em arquivo) e `review --run <id> --record <arquivo.json> --model <m> [--diff-hash <h>]` registra o parecer: o JSON passa pelo schema de revisão e fica preso ao diff e à base.
-- A execução pelo Claude dentro do Claude Code fica em `handoff`, com o prompt do subagente em `handoffs/<id>.md` no estado (worktree absoluta, escopo, critérios, modelo); `run`, `start` e `note-write` gravam o mesmo prompt, e o `verify` fecha o ciclo.
+- A execução pelo Claude dentro do Claude Code fica em `handoff`, com o prompt do subagente em `handoffs/<id>.md` no estado (worktree absoluta, escopo, critérios, modelo); `run --run <id>` grava o mesmo prompt, e o `verify` fecha o ciclo.
 - Verificação, revisão e veredito ficam presos ao plano, à base e ao diff: depois de um rebase, mesmo com o diff igual, deixam de valer.
 - A guarda do checkout principal vê mudança só no índice (o blob preparado de cada caminho) e troca de branch no mesmo commit (`branch_changed`).
 - Toda gravação de execução passa por uma trava do run e confere a versão (`rev`): uma gravação sobre uma leitura velha é recusada com `run_changed_since_snapshot`, em vez de apagar a outra.
@@ -24,7 +24,18 @@
 - `brief_path` saiu do contrato.
 - O id de modelo só perde o sufixo de esforço no executor que o põe no nome; `-max` nunca é esforço.
 - Critério que passa do prazo (`ORCHESTRATOR_CHECK_TIMEOUT_SEC`, padrão 300 s) sai como `acceptance_timeout`, e `verification_mutated` lista os arquivos mudados (`mutated`).
-- A aprovação do `amend` vale para a execução, o escopo novo e o diff, e não cai com uma coleta no meio.
+- A aprovação do `amend` vale para a execução, o escopo novo e o diff, e não cai com um `verify` no meio.
+
+### Escolha explícita, config e superfície menor
+- Sem roteamento: o executor vem do contrato ou do padrão `implement` da config; sem nenhum dos dois, o `plan` para em `executor_required` com os executores instalados e sugere `init`. `model` e `effort` são opcionais: sem eles nenhuma CLI recebe `--model` nem esforço, e vale o padrão dela. O `plan` mostra `choice` (executor, modelo ou "padrão da CLI", `why: contract|config`, `review_required`). O `risk` não muda o executor nem o modelo.
+- Saíram do contrato `role`, `profile`, `isolation`, `confirm_inplace`, `base_sha`, `repo` (o `plan` grava a base e o repositório) e `brief_path`, cada um com erro claro; campo desconhecido também é recusado. Toda execução roda em worktree: o modo `inplace` saiu. Novo campo `max_attempts` (1 a 20, padrão 4) por `task_key`; a tentativa extra do `amend` saiu.
+- Papéis: só `roles/build.md` e `roles/review.md`, sem modelo fixo. O `review.md` serve à revisão e à consulta e permite comandos de leitura no Bash. `ui`, `polish` e `explore` saíram.
+- `doctor` absorve `probe` e `models`: por executor, instalação, versão, autenticação quando detectável, teste de sandbox (`doctor --canary [executor]`), limite confirmado com `resets_at` e os modelos disponíveis agora (Codex pelo `models_cache.json`, Cursor e Antigravity pela listagem da CLI, Claude pelos apelidos opus, sonnet, haiku e fable). A família sai do fabricante no id do modelo (`gpt`/`o<n>`/`codex` → openai, `claude`/`opus`/`sonnet`/`haiku`/`fable` → anthropic, `gemini` → google, `grok` → xai); sem fabricante reconhecível fica `"<executor>?"` com `presumed: true`. A lista fixa de modelos do Codex saiu.
+- Cotas: só o limite confirmado pela CLI, com horário de volta, bloqueia o executor. Limite sem horário é informado e não bloqueia. Saíram as estimativas e o `--retry-quota`.
+- `init` e config: `~/.config/regente/config.json` (respeita `XDG_CONFIG_HOME`) com `harnesses`, `never` e `defaults` (`implement`, `review`, `ask`). `init` sem flags devolve o que o `doctor` achou e as perguntas; com `--harnesses --never --implement --review --ask [--repo-local]` grava; `--show` mostra a config efetiva e a origem de cada valor. O `.regente.json` do repositório só restringe (interseção de `harnesses`, união de `never`, padrão do repositório só se o global permitir). `never` e `harnesses` valem em `plan`, `review` e `ask` (`executor_forbidden`). O filtro por palavra no id (premium, paid...) saiu: nada é escolhido sozinho, e o `never` cobre o que não deve ser chamado.
+- Um harness só: `review` e `ask` aceitam o executor do autor com outro modelo. A revisão registra a independência (`cross_family`, `same_family_other_model` ou `same_model_clean_context`). Com `risk: high`, o aceite exige ao menos `same_family_other_model` e avisa quando não é `cross_family`. `review` sem `--executor` usa o padrão da config ou para com as opções.
+- `ask --panel` recebe a lista explícita `executor:modelo` (duas ou três entradas distintas; o mesmo executor com modelos diferentes vale). O painel automático (`--panel 2|3`) e o `ask --text-only` saíram. Sem `--executor` nem `--panel`, o `ask` usa o padrão `ask` da config.
+- Comandos que saíram: `probe`, `models`, `stats`, `shot` (e `--shot`), `verdict` (use `finish --accepted yes|no`), `resume` (o `status --run` traz `next_action`), `prepare` e `start` (use `run --approved` e `run --run <id>`), `collect` (o `verify` coleta), `note-write` e `amend --extra-write`.
 
 ## 0.11.1 — 2026-12-20
 

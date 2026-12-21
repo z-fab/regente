@@ -2,16 +2,16 @@
 
 Peça no chat “delegue a correção da paginação e confira os testes” ou “consulte dois modelos sobre essa decisão”. O agente apresenta o plano, trabalha em uma worktree e resume a entrega na conversa. Você aprova o plano e decide quando integrar.
 
-Use Node.js 20+, Git e uma CLI autenticada de Claude, Cursor, Codex ou Antigravity. Não há arquivo de configuração. A revisão cruzada exige outra família. Painéis automáticos escolhem famílias distintas. O Regente prefere um provedor externo ao da sessão. A disponibilidade e os custos dependem das contas conectadas.
+Use Node.js 20+, Git e uma CLI autenticada de Claude, Cursor, Codex ou Antigravity. Na primeira vez, o agente roda `init` e grava em `~/.config/regente/config.json` os harnesses que você quer usar, o que nunca deve ser chamado e os padrões de cada atividade. Com um harness só, o Regente também funciona: a revisão e a consulta usam outro modelo do mesmo executor e registram o grau de independência. A disponibilidade e os custos dependem das contas conectadas.
 
 O [skill](skills/regente/SKILL.md) orienta o agente. A CLI interna recebe JSON por stdin e devolve JSON. O contrato aprovado fixa a base, o objetivo, o executor, o escopo e os testes. Um hash permite conferir o contrato e não autentica quem deu o ok. O Regente não executa merge, push ou deploy.
 
 ## Como funciona
 
-- A escolha automática consulta os catálogos de Cursor e Antigravity, usa aliases Claude e respeita o padrão da CLI do Codex. Modelos explícitos são validados pelo provedor. Variantes pagas exigem autorização específica. O plano mostra o saldo de quatro tentativas por tarefa. A única tentativa extra por tarefa via `amend` exige nova aprovação no chat.
+- Nada é escolhido sozinho: o executor e o modelo vêm do contrato ou dos padrões da config, e sem modelo vale o padrão da CLI. O `doctor` lista o que está instalado e os modelos disponíveis agora, com a família de cada um. O plano mostra o saldo de tentativas por tarefa (`max_attempts`, padrão 4). Ampliar o escopo com `amend` exige nova aprovação no chat.
 - O agente pode reutilizar dependências ignoradas pelo Git com `setup.symlink` ou copiar arquivos locais ignorados pelo Git com `setup.link`. Não inclua segredos. O setup por comando exige aprovação explícita e roda no ambiente do coordenador.
 - A verificação executa os comandos aprovados na worktree com ambiente reduzido, rede bloqueada e restrições de escrita. Exige `sandbox-exec` no macOS ou `bwrap` no Linux. Se não puder isolar, o aceite fica bloqueado. Essas restrições não impedem toda leitura do sistema de arquivos. Use apenas projetos e comandos confiáveis.
-- Mudanças de risco exigem revisão de outra família sobre o diff atual. A checagem de caminhos complementa a avaliação do agente. O usuário continua responsável por autorizar o compartilhamento com provedores e a integração.
+- Mudanças de risco exigem revisão sobre o diff atual, ao menos por outro modelo; o aceite avisa quando o revisor não é de outra família. A checagem de caminhos complementa a avaliação do agente. O usuário continua responsável por autorizar o compartilhamento com provedores e a integração.
 - Estado e logs ficam em `~/.local/share/regente/state` ou no diretório anterior `~/.claude/orchestrator-state` quando já existe. Execuções antigas podem ser consultadas. Novas escritas exigem um plano do Regente. As worktrees novas ficam em `~/.local/share/regente/worktrees`.
 
 ## Novidades
