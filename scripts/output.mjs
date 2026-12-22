@@ -59,7 +59,7 @@ export const MESSAGES = {
   model_unavailable: "The model is not available.",
   model_not_in_plan: "The model is not included in the account plan.",
   sandbox_unverified: "The executor sandbox test failed: see canary. Do not use this executor until it is fixed.",
-  agent_config_changed: "The worktree has changed agent configuration or instructions. Show them to the user before opening it with another executor.",
+  agent_config_changed: "The worktree has agent configuration or instructions that changed since it was prepared. Show them to the user before opening it with an executor.",
   // Guard
   guard_failed: "The guard blocked: the main checkout changed inside the scope, or the worktree git was tampered with.",
   main_in_scope: "The main checkout changed inside allowed_paths.",
@@ -78,6 +78,7 @@ export const MESSAGES = {
   tests_tampered: "The diff touches coordinator tests (tests.visible), which are read-only.",
   acceptance_tampered: "The diff changes or removes base files cited in the acceptance criteria that allowed_paths does not list by exact path.",
   hidden_test_changed: "The hidden test kept in the state changed. Create a new plan.",
+  hidden_test_conflict: "The run in --with-tests-from writes in the path of a hidden test from the plan or from another run, which is never replaced.",
   tests_run_not_verified: "The run that wrote the tests has not been verified yet.",
   no_test_files: "The given run has no test files in its diff.",
   checks_failed: "An acceptance criterion failed.",

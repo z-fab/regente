@@ -74,6 +74,6 @@ export async function poll(opts, probe, expired) {
 // The full history stays in the local state. Do not repeat snapshots and logs every turn.
 export function summarize(result) {
   if (!result.body.run?.id) return result;
-  const { main_snapshot, git_dir, symlinks, stderr_tail, verification, ...summary } = result.body.run;
+  const { main_snapshot, agent_files, git_dir, symlinks, stderr_tail, verification, ...summary } = result.body.run;
   return { ...result, body: { ...result.body, run: result.body.verification || !verification ? summary : { ...summary, verification } } };
 }

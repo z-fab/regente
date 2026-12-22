@@ -184,9 +184,25 @@ export function processStart(pid) {
   return result.status === 0 ? Date.parse(result.stdout.trim() + " UTC") : NaN;
 }
 
+// Start time of a process in /proc/<pid>/stat, in clock ticks since boot. The name, between parentheses, may
+// have spaces and parentheses.
+export const startTicks = (stat) => stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+
+// Identity of a process: a PID alone may already belong to another. On Linux it comes from /proc, because ps
+// may be missing and only has the second; the boot id keeps a PID from before a restart apart.
+function processIdentity(pid) {
+  if (process.platform !== "linux") return processStart(pid);
+  try {
+    const ticks = startTicks(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+    return Number(ticks) > 0 ? `${fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${ticks}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export function processStamp(pid) {
-  const start = processStart(pid);
-  return Number.isFinite(start) ? crypto.createHash("sha256").update(String(start)).digest("hex").slice(0, 16) : null;
+  const start = processIdentity(pid);
+  return typeof start === "string" || Number.isFinite(start) ? crypto.createHash("sha256").update(String(start)).digest("hex").slice(0, 16) : null;
 }
 
 export const dispatcherStamp = processStamp(process.pid);

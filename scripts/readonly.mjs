@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadConfig } from "./config.mjs";
-import { agyOutcome, canaryNext, chooseSpec, claudeOutcome, errorEvents, readOnlyCommand } from "./executors.mjs";
+import { loadConfig, repoDefaultWarning } from "./config.mjs";
+import { agyOutcome, canaryNext, chooseSpec, claudeOutcome, effectiveModel, errorEvents, readOnlyCommand } from "./executors.mjs";
 import { readInput } from "./input.mjs";
 import { blockingPool, detectAuth, detectLimit, markLimited, modelFailure } from "./limits.mjs";
 import { fail, next } from "./output.mjs";
@@ -27,23 +27,19 @@ function answerFrom(executor, stdout, lastFile) {
   }
 }
 
+// `dest` is a new directory made by Regente: a copy never lands on something that was already there.
 export function copyAttachments(list, dest) {
   // --attach may be repeated (one per file) or separated by commas.
   const files = [].concat(list || []).flatMap((item) => String(item).split(",")).map((item) => item.trim()).filter(Boolean);
   if (files.length === 0) return [];
-  ensureDir(dest);
   return files.map((file, index) => {
     const source = path.resolve(file);
     if (!fs.existsSync(source) || !fs.statSync(source).isFile()) fail("invalid_arguments", `Attachment does not exist: ${file}`, { flag: "--attach" });
     if (secretAttachment(source)) fail("sensitive_file", `Sensitive attachment refused: ${file}`, { flag: "--attach" });
     const target = path.join(dest, `${index + 1}-${path.basename(source)}`);
-    fs.copyFileSync(fs.realpathSync(source), target);
+    fs.copyFileSync(fs.realpathSync(source), target, fs.constants.COPYFILE_EXCL);
     return target;
   });
-}
-
-export function collectImages(opts, dest) {
-  return copyAttachments(opts.attach, dest);
 }
 
 // Runs the executor read-only, records the quota if it reports a limit and returns the answer.
@@ -111,29 +107,7 @@ async function readAttempt(spec, { cwd, logBase, timeoutSec }) {
   if (!answer) {
     return { code: 1, body: { error: "empty_answer", log_stdout: stdoutFile, log_stderr: stderrFile } };
   }
-  let effective_model = null;
-  if (spec.executor === "claude") {
-    const models = Object.keys(claudeOutcome(stdout)?.modelUsage || {});
-    if (models.length === 1) effective_model = models[0];
-  } else {
-    effective_model = modelFromEvents(stdout);
-  }
-  return { code: 0, answer, log_stdout: stdoutFile, effective_model };
-}
-
-// Effective model announced in the CLI events (JSONL from codex and agy, single JSON from cursor):
-// the last one that appears.
-function modelFromEvents(stdout) {
-  let found = null;
-  for (const line of String(stdout || "").split("\n")) {
-    if (!line.trim().startsWith("{")) continue;
-    let event;
-    try { event = JSON.parse(line); } catch { continue; }
-    for (const value of [event.model, event.init?.model, event.result?.model, event.session?.model, event.payload?.model, event.message?.model]) {
-      if (typeof value === "string" && value) found = value;
-    }
-  }
-  return found;
+  return { code: 0, answer, log_stdout: stdoutFile, effective_model: effectiveModel(spec.executor, stdout) };
 }
 
 // In plan mode agy runs no terminal command and stops at the first attempt.
@@ -154,15 +128,20 @@ export function activitySpec(activity, opts, repo) {
   return { ...choice.spec, why: choice.why };
 }
 
+// Adds the warning about a provider the repository chose, when the call named no executor.
+export function warnRepoDefault(activity, explicit, repo, result) {
+  const warnings = explicit ? [] : repoDefaultWarning(loadConfig(repo), activity);
+  return warnings.length ? { ...result, body: { ...result.body, warnings: [...warnings, ...(result.body.warnings || [])] } } : result;
+}
+
 // Image-only review: it does not read the worktree or depend on the guard or on collect, and it runs in an
 // empty directory with just the screenshots, so the executor does not go reading the repository.
-export async function visualOnly(opts, { repo, label, record }) {
-  const spec = activitySpec(record ? "review" : "ask", opts, repo);
+export async function visualOnly(opts, { spec, repo, label, record }) {
   const { dir } = repoKey(repo);
   ensureDir(dir);
   const box = fs.mkdtempSync(path.join(dir, "visual-"));
   try {
-    const images = collectImages(opts, box);
+    const images = copyAttachments(opts.attach, box);
     if (!images.length) fail("invalid_arguments", "--only-attachments needs --attach.", { flag: "--attach" });
     const question = opts.question ? readInput("--question", opts.question).trim() : "";
     const prompt = [
@@ -175,10 +154,9 @@ export async function visualOnly(opts, { repo, label, record }) {
         ? "List concrete visual defects (cut-off text, overlap, misalignment, contrast, spacing, hierarchy) in a JSON object with diff_read false, empty files_reviewed, limitations, summary and findings (severity high|medium|low, file = screenshot name, line null, summary, failure_scenario = the screen or width where it appears)."
         : "Answer directly: what is good, what is bad and what you would change first.",
     ].filter(Boolean).join("\n");
-    const outcome = await runReadOnly({ ...spec, observe: opts, panelIndex: 0, prompt, schema: record ? REVIEW_SCHEMA : null, images }, {
+    return await runReadOnly({ ...spec, observe: opts, panelIndex: 0, prompt, schema: record ? REVIEW_SCHEMA : null, images }, {
       cwd: box, logBase: path.join(dir, "logs", label), timeoutSec: Number(opts["timeout-sec"]) || 1800,
     });
-    return { spec, outcome };
   } finally {
     fs.rmSync(box, { recursive: true, force: true });
   }

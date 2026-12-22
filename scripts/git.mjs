@@ -18,8 +18,12 @@ export function gitEnv(extra = process.env) {
   return clean;
 }
 
+// A diff never runs the external or textconv drivers that .gitattributes, which the executor can write,
+// selects. Filters stay on: Git LFS depends on them.
+export const plainDiff = (args) => (args[0] === "diff" ? ["diff", "--no-ext-diff", "--no-textconv", ...args.slice(1)] : args);
+
 export function runGit(cwd, args, env = process.env) {
-  const result = spawnSync("git", args, { cwd, env: gitEnv(env), encoding: "utf8", maxBuffer: MAX_BUFFER });
+  const result = spawnSync("git", plainDiff(args), { cwd, env: gitEnv(env), encoding: "utf8", maxBuffer: MAX_BUFFER });
   if (result.status !== 0) fail("git_failed", gitFailure(args, result));
   return result.stdout;
 }

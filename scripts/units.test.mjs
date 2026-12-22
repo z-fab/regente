@@ -6,7 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { isolated } from "./checks.mjs";
+import { uncitedHidden } from "./acceptance.mjs";
+import { checkSandbox, isolated } from "./checks.mjs";
+import { processStamp, startTicks } from "./state.mjs";
+import { killSupervised } from "./supervisor.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrors, schemaErrorsFromFile } from "./report.mjs";
 
@@ -26,6 +29,35 @@ test("on Linux, the sandbox covers what is closed before reopening the round's c
   assert(at("--tmpfs", closed) > at("--ro-bind", "/", "/"), args.join(" "));
   assert(at("--ro-bind", "/dev/null", source) > 0, args.join(" "));
   assert(at("--bind", cwd, cwd) > at("--tmpfs", closed) && at("--bind", tmp, tmp) > at("--tmpfs", closed), args.join(" "));
+});
+
+test("the sandbox check says what is missing", () => {
+  const before = process.env.ORCHESTRATOR_STATE_DIR;
+  process.env.ORCHESTRATOR_STATE_DIR = path.join(scratch, "sandbox-state");
+  try {
+    const none = checkSandbox({ platform: "linux", env: { PATH: path.join(scratch, "nothing-here") } });
+    assert.equal(none.ok, false);
+    assert.equal(none.missing, "bwrap");
+    assert.match(none.detail, /bubblewrap/);
+    assert.equal(checkSandbox({ platform: "win32" }).ok, false);
+    assert.deepEqual(fs.readdirSync(path.join(scratch, "sandbox-state-boxes")), []);
+  } finally {
+    if (before === undefined) delete process.env.ORCHESTRATOR_STATE_DIR;
+    else process.env.ORCHESTRATOR_STATE_DIR = before;
+  }
+});
+
+test("on Linux with bwrap, the sandbox check passes", { skip: (process.platform !== "linux" || spawnSync("bwrap", ["--unshare-all", "--ro-bind", "/", "/", "true"]).status !== 0) && "needs Linux with a working bwrap" }, () => {
+  assert.deepEqual(checkSandbox(), { ok: true });
+});
+
+test("a hidden test counts as cited by path, module or folder, not by a neighbor or a general command", () => {
+  const hidden = [{ target: "tests/unit/edge.test.js", names: ["tests/unit/edge.test.js", "tests.unit.edge.test"] }];
+  const cited = (...argv) => uncitedHidden([argv], hidden).length === 0;
+  for (const argv of [["node", "--test", "tests/unit/edge.test.js"], ["pytest", "tests"], ["pytest", "./tests/"], ["sh", "-c", "for t in tests/unit/*.js; do node $t; done"],
+    ["go", "test", "./..."], ["go", "test", "./tests/..."], ["python", "-m", "unittest", "tests.unit.edge.test"], ["pytest", "."]]) assert.ok(cited(...argv), argv.join(" "));
+  for (const argv of [["npm", "test"], ["true"], ["node", "--test", "tests/unit/other.test.js"], ["pytest", "src/tests"], ["pytest", "tests2"]]) assert.ok(!cited(...argv), argv.join(" "));
+  assert.deepEqual(uncitedHidden([["npm", "test"]]), []);
 });
 
 test("isSecret matches a file or directory name by pattern, not a fragment in the middle of the path", () => {
@@ -103,4 +135,57 @@ test("on Linux, a zombie process counts as ended", { skip: process.platform !== 
     parent.stdout.once("data", (data) => setTimeout(() => { console.log(pidAlive(Number(data)), pidAlive(parent.pid)); parent.kill(); }, 300));`;
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: { ...process.env, ORCHESTRATOR_STATE_DIR: path.join(scratch, "zombie") } });
   assert.equal(result.stdout.trim(), "false true", result.stderr);
+});
+
+test("the start time in /proc/<pid>/stat is found after a name with spaces and parentheses", () => {
+  const fields = ["S", ...Array.from({ length: 18 }, (_, i) => i + 4), 987654, 1, 2];
+  assert.equal(startTicks(`42 (a b) c) ${fields.join(" ")}\n`), "987654");
+});
+
+test("on Linux, the stamp of a process comes from /proc and is confirmed without ps", { skip: process.platform !== "linux" && "Linux only" }, async () => {
+  const child = spawn("sleep", ["30"], { stdio: "ignore" });
+  try {
+    const stamp = processStamp(child.pid);
+    assert.match(stamp, /^[a-f0-9]{16}$/);
+    assert.equal(processStamp(child.pid), stamp);
+    // Started in the same second: ps, which only shows the second, gave both the same stamp.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const other = spawn("sleep", ["30"], { stdio: "ignore" });
+    const second = processStamp(other.pid);
+    other.kill("SIGKILL");
+    assert.notEqual(second, stamp);
+  } finally {
+    child.kill("SIGKILL");
+  }
+  assert.equal(processStamp(2 ** 22 + 1), null);
+});
+
+test("a live process gets a signal only when its stamp confirms who it is", async () => {
+  const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true });
+  const gone = once(child, "exit");
+  try {
+    for (const stamp of [null, "0".repeat(16)]) {
+      killSupervised({ pid: child.pid, stamp }, null);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(child.exitCode ?? child.signalCode, null, `signaled with stamp ${stamp}`);
+    }
+    killSupervised({ pid: child.pid, stamp: processStamp(child.pid) }, null);
+    await gone;
+    assert.equal(child.signalCode, "SIGKILL");
+  } finally {
+    child.kill("SIGKILL");
+  }
+});
+
+test("a process being forked when its group is killed does not survive", async () => {
+  const nap = `9875${process.pid}`;
+  const rounds = Array.from({ length: 8 }, () => spawn(process.execPath, ["--input-type=module", "-e", `
+import { spawnSync } from "node:child_process";
+import { killWholeGroup } from ${JSON.stringify(path.join(here, "checks.mjs"))};
+for (let i = 0; i < 25; i += 1) killWholeGroup(spawnSync("sh", ["-c", "(sleep ${nap}; true) >/dev/null 2>&1 & true"], { detached: true }).pid);
+`], { stdio: "ignore" }));
+  await Promise.all(rounds.map((child) => once(child, "exit")));
+  const left = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.endsWith(`sleep ${nap}`));
+  for (const line of left) process.kill(Number.parseInt(line, 10), "SIGKILL");
+  assert.deepEqual(left, []);
 });

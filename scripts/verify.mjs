@@ -1,9 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import { authoredCriteria, runCriteria, storeTests } from "./acceptance.mjs";
+import { authoredCriteria, maskedByHidden, runCriteria, storeTests, uncitedHidden } from "./acceptance.mjs";
 import { checkTask, checkTimeoutSec, overlapsScope, runChecks, sandboxFailed } from "./checks.mjs";
 import { guardFailed, guardStatus, mainChangesNote, statusBeforeGuard } from "./guard.mjs";
-import { authoredWarnings, blockedRun, independenceWarning, interruptedRun, pending, retryNext, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
+import { blockedRun, diffWarnings, independenceWarning, interruptedRun, pending, retryNext, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
 import { fail, step } from "./output.mjs";
 import { readRun } from "./state.mjs";
 import { boundTo, computeDiffHash, resetLinkCaches, trustedGitDir } from "./workspace.mjs";
@@ -70,7 +70,12 @@ function attachTests(repo, run, fromId) {
     tests: { visible, hidden: files.map((target) => ({ source: path.join(from.worktree, target), target })) } };
   checkTask(contract);
   const { tests } = storeTests(repo, run.base_sha, contract, { attached: true });
-  const kept = (run.tests?.hidden || []).filter((item) => !tests.hidden.some((other) => overlapsScope(item.target, other.target)));
+  // Attaching the same run again replaces its tests. Those of the plan and of other runs are never replaced.
+  const kept = (run.tests?.hidden || []).filter((item) => item.from !== from.id);
+  const taken = kept.filter((item) => tests.hidden.some((other) => overlapsScope(item.target, other.target))).map((item) => item.target);
+  if (taken.length) {
+    return { code: 8, body: { error: "hidden_test_conflict", paths: taken, next_action: step.verify(run.id, "Verifies with the hidden tests the run already has.") } };
+  }
   const saved = saveRunSnapshot(repo, run, { ...run, verification: null, verdict: null,
     tests: { visible, hidden: [...kept, ...tests.hidden.map((item) => ({ ...item, from: from.id }))] } });
   return saved ? null : stopRun("run_changed_since_snapshot", step.verify(run.id));
@@ -78,7 +83,8 @@ function attachTests(repo, run, fromId) {
 
 export function verify(opts) {
   const result = verifyRun(opts);
-  const warnings = [...(result.body.warnings || []), ...authoredWarnings(result.body.run)];
+  const attached = opts["with-tests-from"] !== undefined && result.body.run?.tests?.hidden.filter((item) => item.from === opts["with-tests-from"]);
+  const warnings = [...(result.body.warnings || []), ...diffWarnings(result.body.run), ...(attached ? uncitedHidden(result.body.run.acceptance, attached) : [])];
   return warnings.length ? { ...result, body: { ...result.body, warnings } } : result;
 }
 
@@ -111,8 +117,9 @@ function verifyRun(opts) {
   const changed = boxed.length > 0 || after.diff_hash !== diff.diff_hash || !guardAfter.ok;
   const passed = !changed && checks.every(check => check.exit_code === 0);
   const authored = authoredCriteria(run, diff.paths);
+  const masked = maskedByHidden(run, diff.paths);
   const verification = { plan_id: run.plan_id, base_sha: run.base_sha, diff_hash: diff.diff_hash, passed, checks,
-    ...(authored.length ? { authored } : {}), at: new Date().toISOString() };
+    ...(authored.length ? { authored } : {}), ...(masked.length ? { masked } : {}), at: new Date().toISOString() };
   // Without a sandbox there was no verification: the run keeps its status.
   const unavailable = !changed && checks.some(sandboxFailed);
   const saved = saveRunSnapshot(repo, run, { ...run, status: passed ? "verified" : unavailable ? run.status : "failed", feedback: undefined, rejected: undefined, verification, verdict: null });

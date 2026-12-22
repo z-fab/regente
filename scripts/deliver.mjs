@@ -57,6 +57,7 @@ function deliverRun(repo, opts) {
   }
   const problem = pending(run, diff, "delivery");
   if (problem) return problem;
+  let setupWrote;
   let acknowledged = run.verdict.ack_hash;
   const unknown = ackRequired(run, guard, acknowledged, run.verdict.notes);
   if (unknown) return unknown;
@@ -92,6 +93,11 @@ function deliverRun(repo, opts) {
     if (afterPatch) checkoutTree(box, gitDir, made.tree);
     if (setup?.command) {
       assertSetupCommand(setup.command);
+      // The checkout may have changed while the box was created: from here on, only the setup may touch the links.
+      const start = guardStatus(run);
+      if (!start.ok) return guardFailed(run, start);
+      const stale = ackRequired(run, start, acknowledged, run.verdict.notes);
+      if (stale) return stale;
       const before = snapshot(repo);
       const failure = runSetup(setup, box) || (snapshotDiff(before, snapshot(repo)).clean ? null : "The main checkout changed during setup.command.");
       if (failure) {
@@ -99,8 +105,13 @@ function deliverRun(repo, opts) {
           ? [step.deliverAfterPatch(run.id), step.deliver(run.id, "Or runs setup.command before the patch.")]
           : step.deliver(run.id, "Repeats the delivery after the setup is fixed.") });
       }
-      // The setup may write through a setup.symlink directory: that is the user's command, not the executor.
-      if (runLinks(run).length) acknowledged = guardStatus(run).ack_hash;
+      // The setup may write through a setup.symlink directory: the user approved that command. Only this is
+      // acknowledged here, and the result says so. Anything else goes through ackRequired in integrate.
+      const end = guardStatus(run);
+      if (end.ok && end.rest_hash === start.rest_hash && end.ack_hash !== start.ack_hash) {
+        acknowledged = end.ack_hash;
+        setupWrote = end.linked;
+      }
     }
     // What the setup did to tracked files does not count: the criteria check the tree that is delivered.
     if (!afterPatch) checkoutTree(box, gitDir, made.tree);
@@ -116,7 +127,8 @@ function deliverRun(repo, opts) {
         setup?.command && !afterPatch ? [step.deliverAfterPatch(run.id)] : []);
     }
     const delivered = { diff_hash: diff.diff_hash, head, patch_hash: crypto.createHash("sha256").update(made.patch).digest("hex"), files: diff.files_changed,
-      checks: checks.map(({ argv, exit_code, duration_ms }) => ({ argv, exit_code, duration_ms })), at: new Date().toISOString(), after: made.content };
+      checks: checks.map(({ argv, exit_code, duration_ms }) => ({ argv, exit_code, duration_ms })), at: new Date().toISOString(), after: made.content,
+      ...(setupWrote ? { setup_wrote: setupWrote } : {}) };
     return withLock(repo, () => integrate(repo, run, { box, head, acknowledged, patch: made.patch, delivered }));
   } finally {
     unregister();

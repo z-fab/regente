@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCriteria } from "./acceptance.mjs";
 import {
-  agyOutcome, canaryNext, claudeOutcome, commandFor, errorEvents, insideClaudeCode, sessionIdFrom, sessionLost,
+  agyOutcome, canaryNext, claudeOutcome, commandFor, effectiveModel, errorEvents, insideClaudeCode, sessionIdFrom, sessionLost,
   sessionToResume
 } from "./executors.mjs";
 import { gitOk, repoTop, runGit } from "./git.mjs";
@@ -13,7 +13,7 @@ import { dirtySplit, guardFailed, guardStatus, mainChangesNote, snapshot, snapsh
 import { assertFlag } from "./input.mjs";
 import { finishJob, settle } from "./jobs.mjs";
 import { suggestKondo } from "./kondo.mjs";
-import { agentConfigChanges, blockedRun, budget, handoffNext, interruptedRun, nextAction, retryNext, retrySteps, runningState, stopRun, unusableRun, untrackedAgentConfig } from "./lifecycle.mjs";
+import { agentConfigChanges, agentConfigOnDisk, blockedRun, budget, handoffNext, interruptedRun, nextAction, retryNext, retrySteps, runningState, stopRun, unusableRun } from "./lifecycle.mjs";
 import { blockingPool, detectAuth, detectLimit, markLimited, modelFailure } from "./limits.mjs";
 import { complete, errorResult, fail, next, step } from "./output.mjs";
 import { readPlan } from "./plan.mjs";
@@ -90,7 +90,7 @@ function prepare(opts) {
     let gitDir = null;
     let warnings = [];
     let baseline;
-    let agentConfig;
+    let agentFiles;
     try {
       ensureDir(path.dirname(worktree));
       phase("prepare", { worktree });
@@ -116,7 +116,7 @@ function prepare(opts) {
       }
       const measured = baselineOf({ ...task, repo: top }, worktree, gitDir);
       baseline = measured.baseline;
-      agentConfig = untrackedAgentConfig({ worktree, git_dir: gitDir, repo: top });
+      agentFiles = agentConfigOnDisk(worktree);
       warnings = [...submoduleWarnings(worktree), ...measured.warnings];
     } catch (error) {
       if (created) removeCreatedWorktree(top, worktree, `regente/${task.id}`);
@@ -146,7 +146,7 @@ function prepare(opts) {
       acceptance: task.acceptance || [],
       ...(task.tests ? { tests: task.tests } : {}),
       baseline,
-      ...(Object.keys(agentConfig).length ? { agent_config: agentConfig } : {}),
+      agent_files: agentFiles,
       timeout_sec: task.timeout_sec || 3600,
       writes_used: 0,
       exit_code: null,
@@ -200,7 +200,7 @@ function handoff(opts) {
     ensureDir(path.dirname(file));
     fs.writeFileSync(file, handoffPrompt(run, file), { mode: 0o600 });
     const started = writeRun(repo, { ...run, native: true, status: "handoff", termination: null, handoff_file: file,
-      writes_used: run.writes_used + 1, collected_hash: null, verification: null, verdict: null, feedback: feedbackOf(run), ...TAKE_FEEDBACK });
+      writes_used: run.writes_used + 1, effective_model: null, collected_hash: null, verification: null, verdict: null, feedback: feedbackOf(run), ...TAKE_FEEDBACK });
     return { code: 0, body: { run: started, attempts_used: quota.attempts_used + 1,
       handoff: { executor: "claude", model: run.model, effort: run.effort, via: "agent_tool", subagent_type: "regente:build", prompt_file: file }, next_action: handoffNext(started) } };
   });
@@ -236,7 +236,7 @@ function reserve(repo, id, snapshot, command) {
     // Cursor (--trust) and agy load agent config from the directory. In a worktree another executor already
     // changed, that config may have come from it.
     if (["cursor", "antigravity", "claude"].includes(current.executor) && current.status !== "prepared") {
-      const touched = agentConfigChanges(current, computeDiffHash(current).paths);
+      const touched = agentConfigChanges(current);
       if (touched.length) {
         return { code: 7, body: { error: "agent_config_changed", files: touched, run: current } };
       }
@@ -260,7 +260,7 @@ function reserve(repo, id, snapshot, command) {
       termination: null,
       pid: null,
       writes_used: current.writes_used + 1,
-      native: false, collected_hash: null, verification: null, verdict: null,
+      native: false, effective_model: null, collected_hash: null, verification: null, verdict: null,
       feedback: feedbackOf(current), ...TAKE_FEEDBACK, resumed_session: command.session,
     });
     return { code: 0, run, command };
@@ -377,6 +377,7 @@ function finishExecution(repo, run, result) {
     exit_code: result.code,
     permission_denials: denials.length ? denials.map((item) => ({ tool: item.tool_name || item.display_name || item.action, input: item.tool_input?.file_path || item.tool_input?.command || null })) : undefined,
     session_id: sessionIdFrom(stdout) || run.session_id,
+    effective_model: effectiveModel(run.executor, stdout),
     diff_hash: diff.diff_hash,
     files_changed: diff.files_changed,
     verdict: null,

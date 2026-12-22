@@ -90,10 +90,12 @@ function childGroups(pid) {
 }
 
 // Stops the supervisor group and the executor group. The supervisor is frozen before its children are
-// read, so it cannot create another meanwhile. A PID reused by another process is left alone.
+// read, so it cannot create another meanwhile. A live PID gets a signal only if its stamp confirms that it is
+// the same process: one reused by another process, or that cannot be confirmed, is left alone.
 export function killSupervised(job, run) {
   const groups = new Set();
-  if (pidAlive(job.pid, job.stamp) === true) {
+  const confirmed = (pid, stamp) => Boolean(stamp) && processStamp(pid) === stamp;
+  if (confirmed(job.pid, job.stamp) && pidAlive(job.pid) === true) {
     signalGroup(job.pid, "SIGSTOP");
     for (const group of childGroups(job.pid)) groups.add(group);
     groups.add(job.pid);
@@ -101,7 +103,7 @@ export function killSupervised(job, run) {
     // The leader died, but the group (setup, acceptance criteria) may be left over.
     groups.add(job.pid);
   }
-  if (run?.dispatcher_pid === job.pid && run.pid && run.pid_stamp && processStamp(run.pid) === run.pid_stamp) groups.add(run.pid);
+  if (run?.dispatcher_pid === job.pid && run.pid && confirmed(run.pid, run.pid_stamp)) groups.add(run.pid);
   for (const group of groups) signalGroup(group, "SIGKILL");
-  for (let i = 0; i < 100 && pidAlive(job.pid, job.stamp) === true; i += 1) sleepMs(20);
+  if (groups.has(job.pid)) for (let i = 0; i < 100 && pidAlive(job.pid, job.stamp) === true; i += 1) sleepMs(20);
 }

@@ -15,15 +15,15 @@
 
 ### Added
 - `init` and a config with allowed harnesses, `never` rules and defaults per activity. A `.regente.json` in the repository can only restrict it.
-- `doctor` finds the installed CLIs, their models and families, the sandbox test and confirmed usage limits. It replaces `probe` and `models`. `doctor` and `init` also work outside a git repository.
+- `doctor` finds the installed CLIs, their models and families, the sandbox tests (executors and criteria) and confirmed usage limits. It replaces `probe` and `models`. `doctor` and `init` also work outside a git repository.
 - `wait`, `cancel` and `status` with the phase, last line and times. An interrupted or cancelled run keeps its diff.
 - A retry sends the executor the failed criteria, the rejection note, the `deliver` failure and the open findings, and resumes its session when the CLI allows it.
 - Coordinator tests: `tests.visible` (read-only) and `tests.hidden` (not given to the executor). `verify --with-tests-from <run>` uses tests written by another run.
 - Baseline: the criteria run on the base before the executor, and `acceptance_passes_on_base` names those that already pass.
 - Best-of-n: `candidates` runs the same contract with two or three executors. `wait`, `status` and `cancel` accept `--group`, and accepting one candidate rejects the others.
 - `max_attempts` per `task_key`, from 1 to 20.
-- `plan` warnings: `scope_overlap`, `submodules_missing`, `acceptance_file_not_listed`, `acceptance_file_missing` and `hidden_tests_readable`. Files cited in the criteria and created by the executor give `acceptance_authored_by_executor`.
-- Inside Claude Code, runs and reviews by Claude go through subagents, and `review --record` registers the review.
+- `plan` warnings: `scope_overlap`, `submodules_missing`, `acceptance_file_not_listed`, `acceptance_file_missing` `hidden_tests_readable`, `hidden_test_not_cited`, `provider_from_repo`, `effort_assumed` and `effort_ignored`. Files cited in the criteria and created by the executor give `acceptance_authored_by_executor`. A diff in the path of a hidden test gives `hidden_test_masks_diff`.
+- Inside Claude Code, runs and reviews by Claude go through subagents, and `review --record`, with the `--diff-hash` of the handoff, registers the review.
 - Guides in `references/`: contract, review, config, best-of-n, property testing and errors.
 
 ### Changed
@@ -47,7 +47,14 @@
 - The diff of a run that ended in `timeout`, `failed`, `limited`, `needs_auth` or `unavailable` can be verified, and `next_action` no longer suggests `run` when it would be refused.
 - `ack_required` keeps the `--notes` in the suggested command.
 - `cleanup --delete-branch` no longer deletes a branch with commits outside HEAD (`branch_unmerged`).
-- A diff that changes agent configuration no longer blocks acceptance with `risk: high`: the reviewer runs in a neutral directory.
+- The reviewer opens a disposable copy made by git and never the executor's worktree. Agent configuration the diff changes is left out of the copy, and no longer blocks acceptance with `risk: high`.
+- A retry finds changed agent configuration on the disk, also when it is ignored by git, in a nested repository or behind a link.
+- An unknown model no longer counts as another model in a review.
+- `verify --with-tests-from` no longer replaces a hidden test of the plan or of another run.
+- `ask --attach` no longer writes through a link in the commit.
+- A background process that a criterion was starting when it ended no longer survives the round.
+- Large JSON answers are no longer cut when the reader is slow.
+- On Linux, processes are identified by `/proc`, and one that cannot be confirmed gets no signal.
 - Concurrent writes to a run no longer overwrite each other (`run_changed_since_snapshot`).
 - Verification, review and verdict are tied to the plan, the base and the diff.
 - The guard sees staged-only changes and a branch switch on the same commit.
@@ -63,7 +70,7 @@
 - The copies used by the criteria are in a private folder next to the state, and only the output of a round without hidden tests can reach the executor.
 - The process group of each criterion is killed at the end, even if Regente dies.
 - A diff that changes a visible test, copies a hidden one, or changes a base file cited in a criterion fails (`tests_tampered`, `hidden_test_leaked`, `acceptance_tampered`).
-- Agent configuration created by the executor, even if git ignores it, sends the review to a neutral directory and blocks a retry.
+- Agent configuration created by the executor, even if git ignores it, never reaches the reviewer and blocks a retry.
 - `setup.link` only copies files that git ignores, and never overwrites.
 
 ## 0.11.1 — 2026-12-20

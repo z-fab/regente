@@ -3,7 +3,7 @@ import { test } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configHome, loadConfig, forbidden, parseSpec, writeConfig, globalFile } from "./config.mjs";
+import { configHome, loadConfig, forbidden, parseSpec, repoDefaultWarning, writeConfig, globalFile } from "./config.mjs";
 
 function setup(t, global, local) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "regente-config-"));
@@ -60,6 +60,17 @@ test("the repository only restricts: it does not allow what the global config fo
   assert.equal(config.defaults.review, undefined);
   assert.ok(warnings.some((w) => w.code === "default_ignored" && w.source === "repo" && w.activity === "implement"), warnings.join("\n"));
   assert.equal(forbidden(config, "cursor", "grok-4.7").reason, "not_in_harnesses");
+});
+
+test("a default from the repository without a global config gives a warning; with one, it does not", t => {
+  const local = { defaults: { ask: ["codex:gpt-9", "cursor"] } };
+  const alone = setup(t, null, local);
+  const [warning] = repoDefaultWarning(loadConfig(alone.repo, alone.env), "ask");
+  assert.equal(warning.code, "provider_from_repo");
+  assert.match(warning.message, /codex:gpt-9, cursor/);
+  assert.deepEqual(repoDefaultWarning(loadConfig(alone.repo, alone.env), "review"), []);
+  const both = setup(t, { harnesses: ["codex", "cursor"] }, local);
+  assert.deepEqual(repoDefaultWarning(loadConfig(both.repo, both.env), "ask"), []);
 });
 
 test("an allowed repository default replaces the global one", t => {

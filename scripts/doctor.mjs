@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { checkSandbox } from "./checks.mjs";
 import { globalFile, loadConfig, readConfigFile, REPO_FILE, writeConfig } from "./config.mjs";
 import { BINS, canaryNext, canaryValid, insideClaudeCode, readCanary, runCanary, toolVersion } from "./executors.mjs";
 import { repoTop } from "./git.mjs";
@@ -59,9 +60,9 @@ export function doctor(opts) {
   }
   const effective = loadConfig(top);
   const families = [...new Set(Object.values(executors).flatMap((entry) => (entry.models || []).filter((m) => !m.presumed).map((m) => m.family)))];
-  return { code: 0, body: { repo: top, origin: origin(), executors, families, config: effective.config, config_files: effective.files,
+  return { code: 0, body: { repo: top, origin: origin(), executors, families, criteria_sandbox: checkSandbox(), config: effective.config, config_files: effective.files,
     ...(effective.warnings.length ? { warnings: effective.warnings } : {}), max_attempts: MAX_ATTEMPTS,
-    ...(!effective.files.global && !effective.files.repo ? { next_action: next("init", "No config: record harnesses, forbidden ones and defaults.") } : {}) } };
+    ...(!effective.files.global ? { next_action: next("init", "No global config: record harnesses, forbidden ones and defaults.") } : {}) } };
 }
 
 const INIT_QUESTIONS = [

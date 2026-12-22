@@ -134,6 +134,13 @@ export function loadConfig(repo, env = process.env) {
   return { config, sources, files: { global: global ? files.global : null, repo: local ? files.repo : null }, warnings };
 }
 
+// Without a global config, the repository alone decides where the code and the question go: say so.
+export function repoDefaultWarning({ config, sources, files }, activity) {
+  if (files.global || sources[`defaults.${activity}`] !== "repo") return [];
+  const chosen = [].concat(config.defaults[activity]).join(", ");
+  return [{ code: "provider_from_repo", activity, message: `${chosen} came from the repository's ${REPO_FILE}, and there is no global config that allows or forbids it. Confirm the provider with the user, or record their choice with init.` }];
+}
+
 export function writeConfig(file, config) {
   validate(config, file);
   fs.mkdirSync(path.dirname(file), { recursive: true });

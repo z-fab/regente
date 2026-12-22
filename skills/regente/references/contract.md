@@ -15,7 +15,7 @@ Optional:
 | Field | Meaning |
 | --- | --- |
 | `model` | Without it, the CLI uses its own default. |
-| `effort` | `low`, `medium`, `high`, `xhigh` or `max`. Passed to Claude and Codex. On Cursor and Antigravity it only applies to `grok-*` and `gemini-*` models respectively, as a suffix of the model id (`medium` if you give none). Other models there ignore it. |
+| `effort` | `low`, `medium`, `high`, `xhigh` or `max`. Passed to Claude and Codex. On Cursor and Antigravity it only applies to `grok-*` and `gemini-*` models respectively, as a suffix of the model id (`medium` if you give none). Other models there ignore it. `plan` shows the resulting id in `choice.effective_model` and warns with `effort_assumed` or `effort_ignored`. |
 | `risk` | `normal` (default) or `high`. `high` requires a review by at least another model. |
 | `task_key` | Links runs of the same task. Defaults to `id`. |
 | `max_attempts` | 1 to 20 per `task_key`. Default 4. |
@@ -53,10 +53,12 @@ An unknown field is an error.
 **Hidden.** `plan` stores a copy of each `source` and ties its hash to the plan. The executor receives neither the file nor its path: in the prompt and in the feedback, a criterion that cites it becomes a number. You see everything in `verify` and `status`.
 
 - `plan` refuses a hidden test that the executor would see: already in the base, inside `allowed_paths`, in `context_files` or `setup`, or named in the brief.
-- The criteria must run it, by its `target` or by its folder.
+- The criteria must run it, by its `target` or by its folder. If none names either, `plan` warns with `hidden_test_not_cited`.
+- If the diff touches the path of a hidden test, `verify` warns with `hidden_test_masks_diff`: the criteria ran your test, not the file the diff delivers.
+- `verify --with-tests-from <run>` never replaces a hidden test of the plan or of another run (`hidden_test_conflict`). Attaching the same run again replaces its own.
 - Keep the `source` outside the checkout and delete it after `plan`.
 - A diff with an exact copy of a hidden test fails with `hidden_test_leaked`.
-- The note of `finish --accepted no --notes` goes to the executor. Regente removes the names and lines of the hidden tests from it, but not your own description of what they check.
+- The note of `finish --accepted no --notes` goes to the executor. Regente removes the names of the hidden tests and their lines of 8 characters or more. This is best effort: shorter lines and your own description of what they check go through.
 
 With `tests`, the criteria run in a disposable copy with your tests on top. The delivered patch never contains the hidden ones.
 
@@ -93,7 +95,7 @@ Final `status` of a run:
 
 - However the executor stopped, its partial diff stays in the worktree. Use `verify` to keep it, `run --run` to retry, or `cleanup --discard` to drop it, with the user's ok. If it stopped during preparation, the worktree is removed and the same `run --approved` works again.
 - `run --run <id>` sends the executor the failed criteria, your rejection note, the `deliver` failure and the open findings of the last review. It resumes the executor's session when the CLI allows it. If the session is gone, a new one starts within the same attempt.
-- If the diff changed agent configuration (`.claude/`, `.cursor/`, `AGENTS.md`, `.mcp.json` and similar), a retry through the Claude, Cursor or Antigravity CLI stops with `agent_config_changed`, and the reviewer works from a neutral directory.
+- If agent configuration in the worktree (`.claude/`, `.cursor/`, `AGENTS.md`, `CLAUDE.local.md`, `.mcp.json` and similar) changed since it was prepared, a retry through the Claude, Cursor or Antigravity CLI stops with `agent_config_changed`. The check reads the disk, with ignored files, nested repositories and what links point to, but not `node_modules`.
 
 ## Usage limits and changing executor
 

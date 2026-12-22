@@ -120,9 +120,13 @@ export function guardStatus(run) {
     }
   }
   const main_changes = changes.map((item) => item.label);
-  const ack_hash = changes.length ? crypto.createHash("sha256").update(changes.map((item) => item.id).sort().join("\n")).digest("hex") : null;
+  const hashOf = (items) => (items.length ? crypto.createHash("sha256").update(items.map((item) => item.id).sort().join("\n")).digest("hex") : null);
+  const ack_hash = hashOf(changes);
+  // The same without the setup.symlink directories, which the setup.command of a delivery may write to.
+  const linked = changes.filter((item) => item.id.startsWith("link\0"));
+  const rest_hash = hashOf(changes.filter((item) => !linked.includes(item)));
   if (blocking.length) return { ok: false, worktree_trusted: true, reason: "main_in_scope", blocking, main_changes, ack_hash };
-  return { ok: true, worktree_trusted: true, blocking: [], main_changes, ack_hash };
+  return { ok: true, worktree_trusted: true, blocking: [], main_changes, ack_hash, rest_hash, linked: linked.map((item) => item.label) };
 }
 
 // What changed outside the scope, for the coordinator to check before acceptance.

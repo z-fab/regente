@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { tamperError } from "./acceptance.mjs";
+import { contentHash, tamperError } from "./acceptance.mjs";
 import { reviewRequired, scopeError } from "./checks.mjs";
 import { deliveryState, partialDelivery } from "./delivery.mjs";
 import { guardFailed, guardNext, guardStatus } from "./guard.mjs";
@@ -10,7 +10,7 @@ import { MESSAGES, next, quote, step } from "./output.mjs";
 import { failedChecks } from "./prompt.mjs";
 import { hash, pidAlive, runsFor, writeRun } from "./state.mjs";
 import { jobActive, readJob } from "./supervisor.mjs";
-import { boundTo, computeDiffHash, worktreeGit } from "./workspace.mjs";
+import { assertWorktreeGit, boundTo, computeDiffHash } from "./workspace.mjs";
 
 // State of a run: what is missing, the warnings and the next step.
 
@@ -28,17 +28,20 @@ export const AFTER_DELIVERY = "The patch is in the main checkout, without commit
 
 export const weakProof = (risk) => `this proof is weaker, because whoever made the change also wrote what checks it.${risk === "high" ? " With risk high, prefer your own tests in tests.hidden or tests.visible, in a new plan." : ""}`;
 
-// Warnings of a run: those from prepare and the one about criteria files created by the executor, which
-// applies to the last verified diff.
-export function authoredWarnings(run) {
-  const paths = run?.verification?.authored;
-  return paths ? [{ code: "acceptance_authored_by_executor", paths,
-    message: `The executor created ${paths.join(", ")}, cited in the acceptance criteria: ${weakProof(run.risk)}` }] : [];
+// Warnings about the last verified diff: criteria files the executor created and paths where a hidden test
+// took the place of what the diff delivers.
+export function diffWarnings(run) {
+  const { authored, masked } = run?.verification || {};
+  return [...(authored ? [{ code: "acceptance_authored_by_executor", paths: authored,
+    message: `The executor created ${authored.join(", ")}, cited in the acceptance criteria: ${weakProof(run.risk)}` }] : []),
+  ...(masked ? [{ code: "hidden_test_masks_diff", paths: masked,
+    message: `The diff touches ${masked.join(", ")}, where a hidden test goes: the criteria ran with the hidden test in its place, so the version the diff delivers was not checked. Read it before you accept.` }] : [])];
 }
 
+// All the warnings of a run: those from prepare and those about the diff.
 export function runWarnings(run) {
   const partial = run && deliveryState(run) === "stopped" ? [{ code: "delivery_incomplete", message: MESSAGES.delivery_incomplete, ...partialDelivery(run) }] : [];
-  const warnings = [...(run?.warnings || []), ...authoredWarnings(run), ...partial];
+  const warnings = [...(run?.warnings || []), ...diffWarnings(run), ...partial];
   return warnings.length ? { warnings } : {};
 }
 
@@ -210,29 +213,65 @@ export function nextAction(run) {
 }
 
 // Files an agent loads as configuration or instructions when it opens the directory: MCP server,
-// rules, hooks. Written by another agent, they must not be opened by a reviewer with --trust.
-// Case-insensitive (APFS treats .Cursor and .cursor as the same directory) and with the raw git
-// path (-z), without the quotes git puts around names with accents.
-const AGENT_CONFIG = /(^|\/)(\.cursor|\.codex|\.gemini|\.agents|\.agent|\.claude|\.vscode|\.antigravity|\.windsurf)(\/|$)|(^|\/)(\.mcp\.json|\.cursorrules|\.windsurfrules|AGENTS\.md|GEMINI\.md|CLAUDE\.md)$/i;
+// rules, hooks. Written by another agent, they must not be opened by an agent with --trust.
+// Case-insensitive (APFS treats .Cursor and .cursor as the same directory).
+const AGENT_CONFIG = /(^|\/)(\.cursor|\.codex|\.gemini|\.agents|\.agent|\.claude|\.vscode|\.antigravity|\.windsurf)(\/|$)|(^|\/)(\.mcp\.json|\.cursorrules|\.windsurfrules|(CLAUDE|AGENTS|GEMINI)(\.[^/]+)?\.md)$/i;
 
-const isAgentConfig = (file) => AGENT_CONFIG.test(String(file).normalize("NFC"));
+export const isAgentConfig = (file) => AGENT_CONFIG.test(String(file).normalize("NFC"));
 
-// Agent config outside git in the worktree, ignored files included (.claude/settings.local.json), which
-// the diff does not show. Prepare records what already existed, so only new or changed files count.
-export function untrackedAgentConfig(run) {
-  const files = worktreeGit(run, ["ls-files", "--others", "-z"]).split("\0").filter((file) => file && isAgentConfig(file));
-  return Object.fromEntries(files.map((file) => {
-    const full = path.join(run.worktree, file);
-    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
-    // A directory here is a nested git repository: git does not open it, so it never counts as unchanged.
-    const print = stat?.isSymbolicLink() ? `link:${fs.readlinkSync(full)}` : stat?.isFile() ? hash(fs.readFileSync(full)) : null;
-    return [file, print];
-  }));
+// Agent config on the worktree disk, with a fingerprint of each file. It reads the disk and not git, whose
+// index the executor can change (git add -f hides an ignored file), enters nested repositories and does not
+// follow links while searching. A link counts with what it points to: inside the worktree, the content;
+// outside, only the path. It does not enter .git or node_modules.
+export function agentConfigOnDisk(worktree) {
+  const root = fs.realpathSync(worktree);
+  const lstat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+  const skipped = (name, stat) => stat?.isDirectory() && [".git", "node_modules"].includes(name);
+  const targets = new Map(); // Each link target is read once, which also ends a loop of links.
+  const print = (full) => {
+    try {
+      const stat = lstat(full);
+      if (stat?.isSymbolicLink()) return `link:${fs.readlinkSync(full)}:${targetPrint(full)}`;
+      if (stat?.isDirectory()) {
+        return hash(fs.readdirSync(full).sort().filter((name) => !skipped(name, lstat(path.join(full, name)))).map((name) => [name, print(path.join(full, name))]));
+      }
+      return stat?.isFile() ? contentHash(path.dirname(full), path.basename(full)) : "special";
+    } catch {
+      return "unreadable";
+    }
+  };
+  const targetPrint = (link) => {
+    let real;
+    try { real = fs.realpathSync(link); } catch { return "missing"; }
+    if (real !== root && !real.startsWith(root + path.sep)) return real;
+    if (!targets.has(real)) {
+      targets.set(real, "loop");
+      targets.set(real, print(real));
+    }
+    return targets.get(real);
+  };
+  const found = {};
+  const visit = (dir, rel) => {
+    let names;
+    try { names = fs.readdirSync(dir).sort(); } catch { found[`${rel}/`] = "unreadable"; return; }
+    for (const name of names) {
+      const full = path.join(dir, name);
+      const file = rel ? `${rel}/${name}` : name;
+      const stat = lstat(full);
+      if (skipped(name, stat)) continue;
+      if (stat?.isDirectory()) visit(full, file);
+      else if (isAgentConfig(file)) found[file] = print(full);
+    }
+  };
+  visit(root, "");
+  return found;
 }
 
-// Agent config the executor created or changed in the worktree, in the diff or outside it.
-export function agentConfigChanges(run, paths) {
-  const known = run.agent_config || {};
-  const outside = Object.entries(untrackedAgentConfig(run)).filter(([file, print]) => print === null || known[file] !== print).map(([file]) => file);
-  return [...new Set([...(paths || []).filter(isAgentConfig), ...outside].map((file) => file.normalize("NFC")))];
+// Agent config created, changed or removed in the worktree since prepare, which recorded what was there.
+export function agentConfigChanges(run) {
+  assertWorktreeGit(run);
+  const known = run.agent_files || {};
+  const current = agentConfigOnDisk(run.worktree);
+  const changed = Object.keys({ ...known, ...current }).filter((file) => known[file] !== current[file]);
+  return [...new Set(changed.map((file) => file.normalize("NFC")))].sort();
 }

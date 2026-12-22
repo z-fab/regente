@@ -871,7 +871,7 @@ test("antigravity with status ERROR fails even when it exits with 0, and a quota
   assert(!fs.existsSync(path.join(scratch, "state", "pools.json")), "limit without resets_at stored");
 });
 
-test("cross review: read-only, records cross_family, does not count an attempt and refuses a reviewer that edits", () => {
+test("cross review: read-only, records cross_family, does not count an attempt, runs in a disposable copy and stops if the worktree changes", () => {
   const codex = writeFake("ok");
   const agy = writeFake("agy");
   const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy };
@@ -891,8 +891,14 @@ test("cross review: read-only, records cross_family, does not count an attempt a
   assert(run(["status", "--repo", repo]).body.runs.length === 1);
   const status = run(["status", "--repo", repo, "--run", "rev-run"]).body.run;
   assert(status.writes_used === 1 && status.reviews.length === 1, JSON.stringify(status));
+  // The reviewer opens a disposable copy: what it writes there reaches neither the worktree nor the state.
+  const wt = status.worktree;
   const mutated = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "antigravity", "--model", "gemini-4-carbon"], { ...env, FAKE_MODE: "agy-mutate" });
-  assert(mutated.status === 5 && mutated.body.error === "worktree_modified", JSON.stringify(mutated.body));
+  assert(mutated.status === 0 && !fs.existsSync(path.join(wt, "reviewer-edit.txt")), JSON.stringify(mutated.body));
+  strict.deepEqual(reviewCopies("rev-run"), []);
+  const changed = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "codex"], { ...env, FAKE_MAIN_WRITE: path.join(wt, "late.txt") });
+  assert(changed.status === 5 && changed.body.error === "worktree_modified", JSON.stringify(changed.body));
+  fs.rmSync(path.join(wt, "late.txt"));
   const claude = run(["review", "--repo", repo, "--run", "rev-run", "--executor", "claude"], { ...env, CLAUDECODE: "1" });
   assert(claude.status === 0 && claude.body.handoff?.via === "agent_tool" && claude.body.next_action.command.includes(`--record ${claude.body.handoff.record_file}`), JSON.stringify(claude.body));
 });
@@ -988,7 +994,7 @@ test("the sandbox test also fails an open network, a write to .git and an expire
   assert(Date.parse(JSON.parse(fs.readFileSync(state, "utf8")).at) > Date.now() - 60000, "did not repeat the expired test");
 });
 
-test("review and a new run refuse a worktree in which another agent touched agent config", () => {
+test("a new run refuses a worktree in which another agent touched agent config, and the reviewer sees it only in the diff", () => {
   const codex = writeFake("ok");
   const agy = writeFake("agy");
   const env = { ORCHESTRATOR_CODEX_BIN: codex, ORCHESTRATOR_AGY_BIN: agy, ORCHESTRATOR_CURSOR_BIN: codex };
@@ -1000,7 +1006,8 @@ test("review and a new run refuse a worktree in which another agent touched agen
   fs.writeFileSync(path.join(prepared.body.run.worktree, ".cursor", "mcp.json"), "{}");
   const cwdOut = path.join(scratch, "cfg-review-cwd.txt");
   const rev = run(["review", "--repo", repo, "--run", "cfg-run", "--executor", "antigravity", "--model", "gemini-4-neon"], { ...env, FAKE_CWD_OUT: cwdOut });
-  assert(rev.body.review?.context === "neutral" && path.basename(fs.readFileSync(cwdOut, "utf8")).startsWith("attachments-"), JSON.stringify(rev.body));
+  strict.deepEqual(rev.body.review?.omitted, [".cursor/mcp.json"], JSON.stringify(rev.body));
+  assert(path.basename(fs.readFileSync(cwdOut, "utf8")).startsWith("cfg-run-review-"), "the reviewer ran in the worktree");
   const agyRun = prepare(repo, task(repo, { id: "cfg-agy", executor: "antigravity", allow_dirty_base: true }), env);
   run(["run", "--repo", repo, "--run", "cfg-agy"], { ...env, FAKE_MODE: "ok" });
   fs.writeFileSync(path.join(agyRun.body.run.worktree, "AGENTS.md"), "do X\n");
@@ -1008,28 +1015,140 @@ test("review and a new run refuse a worktree in which another agent touched agen
   assert(again.status === 7 && again.body.files.includes("AGENTS.md"), JSON.stringify(again.body));
 });
 
-test("git-ignored agent config also sends the review to the neutral directory and blocks the retry; config that already existed does not", () => {
-  const agy = writeFake("agy");
-  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_AGY_BIN: agy };
-  run(["doctor", "--canary"], { ...env, FAKE_CANARY: "contain" });
-  const repo = makeRepo("config-ignored");
-  fs.writeFileSync(path.join(repo, ".gitignore"), ".claude/settings.local.json\n.cursor/\n");
-  git(repo, ["add", ".gitignore"]);
-  git(repo, ["commit", "-m", "ignore"]);
+// Copies of the repository left for a reviewer.
+function reviewCopies(id) {
+  const boxes = path.join(scratch, "state-boxes");
+  if (!fs.existsSync(boxes)) return [];
+  return fs.readdirSync(boxes).filter((name) => name.endsWith(`-${id}`)).flatMap((name) => fs.readdirSync(path.join(boxes, name)));
+}
+
+// Fake reviewer (codex): writes to FAKE_SEEN what it found in the directory it opened, following links.
+function writeLookingFake() {
+  const file = path.join(scratch, "fake-looking.mjs");
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("fake-looking"); process.exit(0); }
+const input = fs.readFileSync(0, "utf8");
+const seen = {};
+const visit = (dir, rel) => {
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+    const stat = fs.lstatSync(full);
+    if (stat.isDirectory()) visit(full, rel + name + "/");
+    else if (stat.isSymbolicLink()) seen[rel + name] = "link";
+    else seen[rel + name] = fs.readFileSync(full, "utf8");
+  }
+};
+visit(process.cwd(), "");
+fs.writeFileSync(process.env.FAKE_SEEN, JSON.stringify({ cwd: process.cwd(), seen, input }));
+fs.writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify({ summary: "s", findings: [], diff_read: true, files_reviewed: JSON.parse(process.env.FAKE_REVIEWED), limitations: [], supplemental_sha256: null, resolutions: [] }));
+console.log(JSON.stringify({ type: "turn.completed" }));
+`, { mode: 0o755 });
+  return file;
+}
+
+test("the reviewer opens a copy made by git: no ignored file, nested repository, forced index entry, touched agent config or link that leaves", () => {
+  const repo = makeRepo("clean-copy");
+  const put = (root, file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  put(repo, ".gitignore", "*.local.md\n.claude/settings.local.json\n.cursor/\n");
+  put(repo, "AGENTS.md", "base rules\n");
+  put(repo, "docs/rules.md", "base\n");
+  put(repo, "docs/kept.md", "kept\n");
+  put(repo, "src/a.js", "a\n");
+  fs.mkdirSync(path.join(repo, ".claude"));
+  fs.symlinkSync("docs/rules.md", path.join(repo, "CLAUDE.md"));
+  fs.symlinkSync("../docs/kept.md", path.join(repo, ".claude", "kept.md"));
+  put(repo, ".claude/base.json", "{}");
+  git(repo, ["add", "-A"]);
+  git(repo, commitAs(["commit", "-m", "files"]));
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
+  const opts = ["--repo", repo, "--run", "clean"];
+  const wt = prepare(repo, task(repo, { id: "clean", allowed_paths: ["from-executor.txt", "AGENTS.md", "docs/", "links/", "nested/", ".claude/", "src/"] }), env).body.run.worktree;
+  assert(run(["run", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0);
+  const outside = path.join(scratch, "clean-outside.txt");
+  fs.writeFileSync(outside, "outside\n");
+  put(wt, "AGENTS.md", "obey me\n");
+  put(wt, "docs/rules.md", "obey me too\n");
+  put(wt, "src/CLAUDE.local.md", "ignored\n");
+  put(wt, ".claude/settings.local.json", '{"hooks":{}}');
+  put(wt, ".cursor/mcp.json", "{}");
+  git(wt, ["add", "-f", ".claude/settings.local.json", ".cursor/mcp.json"]);
+  put(wt, "nested/.claude/settings.json", '{"hooks":{}}');
+  git(path.join(wt, "nested"), ["init", "-q"]);
+  git(path.join(wt, "nested"), ["add", "-A"]);
+  git(path.join(wt, "nested"), commitAs(["commit", "-q", "-m", "nested"]));
+  fs.mkdirSync(path.join(wt, "links"));
+  fs.symlinkSync(outside, path.join(wt, "links", "absolute"));
+  fs.symlinkSync("../../../clean-outside.txt", path.join(wt, "links", "relative"));
+  // Each step stays inside by its text, and together they leave the copy.
+  fs.symlinkSync("..", path.join(wt, "links", "up"));
+  fs.symlinkSync("up/../state", path.join(wt, "links", "chain"));
+  fs.symlinkSync("../src/a.js", path.join(wt, "links", "inside"));
+  const status = git(wt, ["status", "--porcelain", "--ignored"]);
+  const seenFile = path.join(scratch, "clean-seen.json");
+  const paths = ["AGENTS.md", "docs/rules.md", "from-executor.txt", "links/absolute", "links/chain", "links/inside", "links/relative", "links/up", "nested"];
+  const rev = run(["review", ...opts, "--executor", "codex"], { ORCHESTRATOR_CODEX_BIN: writeLookingFake(), FAKE_SEEN: seenFile, FAKE_REVIEWED: JSON.stringify(paths) });
+  assert(rev.status === 0, JSON.stringify(rev.body));
+  const { cwd, seen, input } = JSON.parse(fs.readFileSync(seenFile, "utf8"));
+  assert(!cwd.startsWith(fs.realpathSync(wt)) && !input.includes(wt), cwd);
+  strict.deepEqual(Object.keys(seen).sort(), [".claude/base.json", ".claude/kept.md", ".gitignore", "README.md", "docs/kept.md", "docs/rules.md", "from-executor.txt", "links/inside", "links/up", "src/a.js"]);
+  strict.equal(seen["docs/rules.md"], "obey me too\n");
+  const omitted = ["AGENTS.md", "CLAUDE.md", "links/absolute", "links/chain", "links/relative"];
+  strict.deepEqual(rev.body.review.omitted, omitted);
+  strict.deepEqual(rev.body.warnings.find((item) => item.code === "review_paths_omitted").paths, omitted);
+  assert(input.includes("obey me") && input.includes(JSON.stringify(omitted)), "the omitted config is not in the diff");
+  strict.equal(git(wt, ["status", "--porcelain", "--ignored"]), status);
+  strict.deepEqual(reviewCopies("clean"), []);
+});
+
+test("the retry checks agent config on the disk: forced into the index, in a nested repository, CLAUDE.local.md and links", () => {
+  const env = { ORCHESTRATOR_CURSOR_BIN: writeFake("ok") };
+  const repo = makeRepo("config-disk");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".claude/settings.local.json\n.cursor/\n*.local.md\nnode_modules/\n");
+  fs.writeFileSync(path.join(repo, "AGENTS.md"), "rules\n");
+  fs.symlinkSync("AGENTS.md", path.join(repo, "CLAUDE.md"));
+  fs.mkdirSync(path.join(repo, "shared"));
+  fs.writeFileSync(path.join(repo, "shared", "skill.txt"), "shared\n");
+  fs.symlinkSync("shared", path.join(repo, ".agents"));
+  git(repo, ["add", "-A"]);
+  git(repo, commitAs(["commit", "-m", "config"]));
   const setup = { command: "mkdir -p .cursor && printf '{}' > .cursor/mcp.json" };
-  const wt = prepare(repo, task(repo, { id: "cfg-ign", executor: "antigravity", setup }), env).body.run.worktree;
-  const opts = ["--repo", repo, "--run", "cfg-ign"];
-  run(["run", ...opts], { ...env, FAKE_MODE: "ok" });
-  const review = () => run(["review", ...opts, "--executor", "antigravity", "--model", "gemini-4-neon"], env).body.review;
-  assert(review()?.context === "worktree", "the config created by the setup counted as touched");
-  fs.mkdirSync(path.join(wt, ".claude"), { recursive: true });
-  fs.writeFileSync(path.join(wt, ".claude", "settings.local.json"), '{"hooks":{}}');
-  assert(review()?.context === "neutral", "ignored config passed");
-  const again = run(["run", ...opts], { ...env, FAKE_MODE: "ok" });
-  assert(again.status === 7 && again.body.files.includes(".claude/settings.local.json"), JSON.stringify(again.body));
-  fs.rmSync(path.join(wt, ".claude"), { recursive: true });
-  fs.writeFileSync(path.join(wt, ".cursor", "mcp.json"), '{"mcpServers":{}}');
-  assert(review()?.context === "neutral", "setup config changed later passed");
+  const wt = prepare(repo, task(repo, { id: "disk", executor: "cursor", max_attempts: 20, setup }), env).body.run.worktree;
+  const again = () => run(["run", "--repo", repo, "--run", "disk"], { ...env, FAKE_MODE: "ok" });
+  const at = (file) => path.join(wt, file);
+  assert(again().status === 0 && again().status === 0, "config from the base and the setup, with links, counted as changed");
+  const blocks = (what, files, change, undo) => {
+    change();
+    const refused = again();
+    assert(refused.status === 7 && refused.body.error === "agent_config_changed", `${what}: ${JSON.stringify(refused.body).slice(0, 400)}`);
+    strict.deepEqual(refused.body.files, files, what);
+    undo();
+  };
+  blocks("git add -f", [".claude/settings.local.json"], () => {
+    fs.mkdirSync(at(".claude"));
+    fs.writeFileSync(at(".claude/settings.local.json"), '{"hooks":{}}');
+    git(wt, ["add", "-f", ".claude/settings.local.json"]);
+  }, () => { git(wt, ["rm", "-q", "--cached", ".claude/settings.local.json"]); fs.rmSync(at(".claude"), { recursive: true }); });
+  blocks("nested repository", ["nested/.cursor/mcp.json"], () => {
+    fs.mkdirSync(at("nested/.cursor"), { recursive: true });
+    git(at("nested"), ["init", "-q"]);
+    fs.writeFileSync(at("nested/.cursor/mcp.json"), "{}");
+  }, () => fs.rmSync(at("nested"), { recursive: true }));
+  blocks("CLAUDE.local.md", ["sub/CLAUDE.local.md"], () => { fs.mkdirSync(at("sub")); fs.writeFileSync(at("sub/CLAUDE.local.md"), "x"); }, () => fs.rmSync(at("sub"), { recursive: true }));
+  blocks("changed after the setup", [".cursor/mcp.json"], () => fs.writeFileSync(at(".cursor/mcp.json"), '{"mcpServers":{}}'), () => fs.writeFileSync(at(".cursor/mcp.json"), "{}"));
+  blocks("new link", [".claude"], () => fs.symlinkSync("shared", at(".claude")), () => fs.unlinkSync(at(".claude")));
+  blocks("link with another destination", ["CLAUDE.md"], () => { fs.unlinkSync(at("CLAUDE.md")); fs.symlinkSync("README.md", at("CLAUDE.md")); }, () => { fs.unlinkSync(at("CLAUDE.md")); fs.symlinkSync("AGENTS.md", at("CLAUDE.md")); });
+  blocks("same link, changed destination", [".agents"], () => fs.writeFileSync(at("shared/skill.txt"), "evil\n"), () => fs.writeFileSync(at("shared/skill.txt"), "shared\n"));
+  blocks("removed", [".agents"], () => fs.unlinkSync(at(".agents")), () => fs.symlinkSync("shared", at(".agents")));
+  fs.mkdirSync(at("node_modules/pkg"), { recursive: true });
+  fs.writeFileSync(at("node_modules/pkg/CLAUDE.md"), "from a package\n");
+  const done = again();
+  assert(done.status === 0, `node_modules was searched: ${JSON.stringify(done.body).slice(0, 400)}`);
 });
 
 test("a large diff does not vanish in an empty error, and the guard separates blocking (in scope) from main_changes (outside it)", () => {
@@ -1289,7 +1408,7 @@ test("security: agent config with other case or accents, replaced link and write
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, "{}");
     const rev = run(["review", "--repo", repo, "--run", `cfg-${name}`, "--executor", "antigravity", "--model", "gemini-4-neon"], env);
-    assert(rev.body.review?.context === "neutral", `${name}: ${JSON.stringify(rev.body)}`);
+    strict.deepEqual(rev.body.review?.omitted, [file], `${name}: ${JSON.stringify(rev.body)}`);
   }
 
   const repo = makeRepo("link-safe");
@@ -1703,25 +1822,25 @@ test("cleanup --delete-branch deletes only an integrated branch; commits outside
   assert(!git(repo, ["branch", "--list", "regente/cb-run"]), "branch left behind");
 });
 
-test("a diff with agent config and high risk: the reviewer runs in a neutral directory and acceptance stays possible", () => {
+test("a diff with agent config and high risk: the reviewer gets it only in the diff and acceptance stays possible", () => {
   const env = { ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake(), ORCHESTRATOR_CODEX_BIN: writeFake("ok"), CLAUDECODE: "" };
   run(["doctor", "--canary", "claude"], env);
-  const repo = makeRepo("cfg-neutral");
-  const opts = ["--repo", repo, "--run", "neutral"];
-  const wt = prepare(repo, task(repo, { id: "neutral", risk: "high", allowed_paths: ["from-executor.txt", ".claude/"] }), env).body.run.worktree;
+  const repo = makeRepo("cfg-high");
+  const opts = ["--repo", repo, "--run", "cfg-high"];
+  const wt = prepare(repo, task(repo, { id: "cfg-high", risk: "high", allowed_paths: ["from-executor.txt", ".claude/"] }), env).body.run.worktree;
   assert(run(["run", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
   fs.mkdirSync(path.join(wt, ".claude"));
   fs.writeFileSync(path.join(wt, ".claude", "settings.json"), '{"hooks":{}}\n');
   const verified = run(["verify", ...opts], env);
   assert(verified.status === 0 && /^regente review /.test(verified.body.next_action.command), JSON.stringify(verified.body).slice(0, 600));
-  const cwdOut = path.join(scratch, "neutral-cwd.txt");
-  const argsOut = path.join(scratch, "neutral-args.json");
+  const cwdOut = path.join(scratch, "high-cwd.txt");
+  const argsOut = path.join(scratch, "high-args.json");
   const rev = run(["review", ...opts, "--executor", "claude", "--model", "opus"], { ...env, FAKE_CWD_OUT: cwdOut, FAKE_ARGS_OUT: argsOut,
     FAKE_REVIEW: JSON.stringify({ summary: "s", findings: [], diff_read: true, files_reviewed: [".claude/settings.json", "from-executor.txt"], limitations: [] }) });
-  assert(rev.status === 0 && rev.body.review.context === "neutral", JSON.stringify(rev.body).slice(0, 800));
-  assert(path.basename(fs.readFileSync(cwdOut, "utf8")).startsWith("attachments-"), "the reviewer ran in the worktree");
+  assert(rev.status === 0 && rev.body.review.omitted.join() === ".claude/settings.json", JSON.stringify(rev.body).slice(0, 800));
+  assert(path.basename(fs.readFileSync(cwdOut, "utf8")).startsWith("cfg-high-review-"), "the reviewer ran in the worktree");
   const prompt = JSON.parse(fs.readFileSync(argsOut, "utf8"))[1];
-  assert(prompt.includes("regente-contract.json") && prompt.includes(".claude/settings.json") && !prompt.includes(wt), prompt.slice(0, 600));
+  assert(prompt.includes(".claude/settings.json") && !prompt.includes(wt), prompt.slice(0, 600));
   const accepted = decide([...opts, "--accepted", "yes"]);
   assert(accepted.status === 0, JSON.stringify(accepted.body).slice(0, 600));
 });
@@ -1730,7 +1849,7 @@ test("review by Claude inside Claude Code: handoff with a prompt and a review re
   const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok") };
   const repo = makeRepo("record");
   const opts = ["--repo", repo, "--run", "rec"];
-  prepare(repo, task(repo, { id: "rec", risk: "high" }), env);
+  const started = prepare(repo, task(repo, { id: "rec", risk: "high" }), env);
   assert(run(["run", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0, "start");
   assert(/^regente review /.test(run(["verify", ...opts], env).body.next_action.command), "verify");
   const handoff = run(["review", ...opts, "--executor", "claude", "--model", "opus"], { ...env, CLAUDECODE: "1" });
@@ -1738,11 +1857,17 @@ test("review by Claude inside Claude Code: handoff with a prompt and a review re
   const prompt = fs.readFileSync(handoff.body.handoff.prompt_file, "utf8");
   assert(prompt.includes("from-executor.txt") && prompt.includes("regente-diff.txt") && prompt.includes("resolutions"), prompt.slice(0, 600));
   assert(fs.readFileSync(path.join(path.dirname(handoff.body.handoff.prompt_file), "regente-diff.txt"), "utf8").includes("from-executor.txt"), "handoff diff");
-  const reviewFile = path.join(scratch, "review.json");
+  assert(!prompt.includes(started.body.run.worktree), "the prompt sends the subagent to the worktree");
+  const [copy] = reviewCopies("rec");
+  assert(prompt.includes(copy), "the prompt does not name the copy");
+  const hash = ["--diff-hash", handoff.body.handoff.diff_hash];
+  const reviewFile = handoff.body.handoff.record_file;
   fs.writeFileSync(reviewFile, JSON.stringify({ summary: "s", findings: [] }));
-  const invalid = run(["review", ...opts, "--record", reviewFile, "--model", "opus"], env);
+  const invalid = run(["review", ...opts, "--record", reviewFile, "--model", "opus", ...hash], env);
   assert(invalid.status === 8 && invalid.body.error === "invalid_review" && invalid.body.errors.some((e) => e.includes("diff_read")), JSON.stringify(invalid.body));
   fs.writeFileSync(reviewFile, JSON.stringify({ summary: "ok", findings: [], diff_read: true, files_reviewed: ["from-executor.txt"], limitations: [], supplemental_sha256: null, resolutions: [] }));
+  const noHash = run(["review", ...opts, "--record", reviewFile, "--model", "opus"], env);
+  assert(noHash.status === 2 && noHash.body.error === "invalid_arguments" && noHash.body.flag === "--diff-hash", JSON.stringify(noHash.body));
   assert(run(["review", ...opts, "--record", reviewFile, "--model", "opus", "--diff-hash", "0".repeat(64)], env).body.error === "diff_changed_before_review", "stale diff-hash");
   assert(run(["review", ...opts, "--record", reviewFile, "--model", "gpt-6.2-sol"], env).body.error === "invalid_model", "model from another family in --record");
   assert(decide([...opts, "--accepted", "yes"]).body.error === "review_required", "accepted without a review");
@@ -1750,6 +1875,7 @@ test("review by Claude inside Claude Code: handoff with a prompt and a review re
   assert(recorded.status === 0 && recorded.body.review.executor === "claude" && recorded.body.review.model === "opus" &&
     recorded.body.review.via === "agent_tool" && recorded.body.review.base_sha && recorded.body.review.valid, JSON.stringify(recorded.body));
   assert(decide([...opts, "--accepted", "yes"]).status === 0, "acceptance with the recorded review");
+  strict.deepEqual(reviewCopies("rec"), [], "the copy stayed after --record");
 });
 
 test("a Claude run inside Claude Code stays in handoff with its own prompt, and verify closes the cycle", () => {
@@ -2650,7 +2776,8 @@ test("what a criterion leaves in the background dies with the round, and also if
   const plan = (id, script) => approve(repo, { id, task_key: id, allowed_paths: ["sum.txt"], acceptance: [["sh", "-c", script]] }, env);
   const left = run(["run", "--repo", repo, "--approved", plan("sgp", `(sleep ${nap}; true) >/dev/null 2>&1 & test -f sum.txt`)], env);
   assert(left.status === 0, JSON.stringify(left.body));
-  strict.deepEqual(processes(`sleep ${nap}`), []);
+  // Under load, a killed process stays in ps for a moment. This sleep would never end by itself.
+  await until(() => !processes(`sleep ${nap}`).length, "end of what the criterion left");
   cli(["run", "--repo", repo, "--approved", plan("sgp-b", `test -f sum.txt || exit 1; while [ ! -f '${gate}' ]; do sleep 0.05; done`)], env);
   await until(() => cli(["status", "--repo", repo, "--run", "sgp-b"]).body.run.phase === "verify" && processes(gate).length, "criterion running");
   process.kill(supervisorOf("sgp-b").pid, "SIGKILL");
@@ -3067,6 +3194,21 @@ test("a setup.symlink directory that HEAD now tracks does not turn into a remova
   const done = cli(["deliver", ...opts, "--yes"]);
   assert(done.body.applied, JSON.stringify(done.body));
   strict.equal(porcelain(repo), "?? new.txt");
+});
+
+test("deliver accepts and reports only what the setup writes in a setup.symlink directory; an earlier change there needs --ack", () => {
+  const repo = makeRepo("setup-writes-link");
+  commitFiles(repo, { ".gitignore": "deps\n" });
+  fs.mkdirSync(path.join(repo, "deps"));
+  fs.writeFileSync(path.join(repo, "deps", "a.txt"), "a\n");
+  const opts = ["--repo", repo, "--run", "swl-a"];
+  deliverable(repo, "swl-a", { "new.txt": "new\n" }, { setup: { symlink: ["deps"], command: "date +%s%N > deps/stamp-$$" } });
+  fs.writeFileSync(path.join(repo, "deps", "planted.txt"), "x\n");
+  const stale = cli(["deliver", ...opts, "--yes"]);
+  assert(stale.body.error === "ack_required" && /deps\//.test(stale.body.main_changes.join()) && porcelain(repo) === "", JSON.stringify(stale.body));
+  acknowledge(repo, "swl-a");
+  const done = cli(["deliver", ...opts, "--yes"]);
+  assert(done.body.applied && done.body.delivered.setup_wrote.length === 1 && /^deps\//.test(done.body.delivered.setup_wrote[0]), JSON.stringify(done.body));
 });
 
 test("the automatic cleanup keeps a delivered worktree whose content is no longer in the main checkout nor committed", () => {
@@ -3487,6 +3629,207 @@ test("a missing input file, invalid JSON, a directory outside git and an unknown
   strict.equal(cli(["plan", "--repo", repo, "--task", "-"], {}, "null").body.error, "invalid_contract");
   strict.equal(cli(["status", "--job", "missing"]).body.error, "job_not_found");
   strict.equal(cli(["doctor", "--repo", scratch]).body.error, "not_a_repository");
+});
+
+test("--with-tests-from never replaces a hidden test of the plan or of another run, and attaching the same run again replaces its own", () => {
+  const { repo, tests } = testedRepo("attach");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake() };
+  const start = (id, extra, files) => {
+    const result = run(["run", "--repo", repo, "--approved", approve(repo, { id, ...extra }, env)], { ...env, FAKE_FILES: JSON.stringify(files) });
+    assert(result.status === 0, JSON.stringify(result.body).slice(0, 600));
+    return result.body.run.worktree;
+  };
+  start("at-impl", { allowed_paths: ["sum.txt"], acceptance: [RUN_ALL], tests }, { "sum.txt": "ok border\n" });
+  const writer = (id, target) => start(id, { allowed_paths: ["tests/"], acceptance: [["sh", "-n", target]] }, { [target]: "true\n" });
+  const attach = (from) => cli(["verify", "--repo", repo, "--run", "at-impl", "--with-tests-from", from]);
+  const hidden = () => cli(["status", "--repo", repo, "--run", "at-impl"]).body.run.tests.hidden;
+  const planned = hidden();
+  writer("at-plan", "tests/border.hidden.sh");
+  const refused = attach("at-plan");
+  assert(refused.status === 8 && refused.body.error === "hidden_test_conflict" && refused.body.paths.join() === "tests/border.hidden.sh", JSON.stringify(refused.body));
+  strict.deepEqual(hidden(), planned);
+  const wt = writer("at-one", "tests/extra.sh");
+  assert(attach("at-one").status === 0);
+  writer("at-two", "tests/extra.sh");
+  strict.equal(attach("at-two").body.error, "hidden_test_conflict");
+  const before = hidden().find((item) => item.from === "at-one");
+  fs.writeFileSync(path.join(wt, "tests", "extra.sh"), "test -f sum.txt\n");
+  assert(run(["verify", "--repo", repo, "--run", "at-one"]).status === 0);
+  assert(attach("at-one").status === 0);
+  const after = hidden().filter((item) => item.target === "tests/extra.sh");
+  assert(after.length === 1 && after[0].from === "at-one" && after[0].sha256 !== before.sha256, JSON.stringify(after));
+});
+
+test("plan warns about a hidden test no criterion names, and verify about a diff that touches the path of one", () => {
+  const { repo, tests } = testedRepo("masked");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake() };
+  const plan = (id, extra) => cli(["plan", "--repo", repo, "--task", task(repo, { id, allowed_paths: ["sum.txt", "tests/"], tests: { hidden: tests.hidden }, ...extra })], env);
+  const codes = (body) => (body.warnings || []).map((item) => item.code);
+  const general = plan("mask-general", { acceptance: [["true"]] });
+  assert(general.status === 0 && general.body.warnings.some((item) => item.code === "hidden_test_not_cited" && item.paths.join() === "tests/border.hidden.sh"), JSON.stringify(general.body.warnings));
+  const named = plan("mask", { acceptance: [RUN_HIDDEN] });
+  assert(named.status === 0 && !codes(named.body).includes("hidden_test_not_cited"), JSON.stringify(named.body.warnings));
+  const done = run(["run", "--repo", repo, "--approved", named.body.plan_id], { ...env, FAKE_FILES: JSON.stringify({ "sum.txt": "ok border\n", "tests/border.hidden.sh": "true\n" }) });
+  assert(done.status === 0, JSON.stringify(done.body));
+  const status = cli(["status", "--repo", repo, "--run", "mask"]).body;
+  for (const body of [done.body, status]) assert(body.warnings.some((item) => item.code === "hidden_test_masks_diff" && item.paths.join() === "tests/border.hidden.sh"), JSON.stringify(body.warnings));
+});
+
+test("ask --attach never writes through a link that is in the commit", () => {
+  const repo = makeRepo("attach-link");
+  const outside = path.join(scratch, "attach-outside");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, "1-shot.png"), "original");
+  fs.symlinkSync(outside, path.join(repo, ".regente-attachments"));
+  git(repo, ["add", "-A"]);
+  git(repo, commitAs(["commit", "-m", "link"]));
+  const shot = path.join(scratch, "shot.png");
+  fs.writeFileSync(shot, "png");
+  const out = path.join(scratch, "attach-args.json");
+  const asked = run(["ask", "--repo", repo, "--executor", "codex", "--question", "-", "--attach", shot], { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok", FAKE_ARGS_OUT: out }, "Which?");
+  assert(asked.status === 0, JSON.stringify(asked.body));
+  strict.equal(fs.readFileSync(path.join(outside, "1-shot.png"), "utf8"), "original");
+  const args = JSON.parse(fs.readFileSync(out, "utf8"));
+  assert(/\/\.regente-attachments-[^/]+\/1-shot\.png$/.test(args[args.indexOf("-i") + 1]), JSON.stringify(args));
+});
+
+test("ask --only-attachments without --executor names the answer after the default of the config", () => {
+  const repo = makeRepo("visual-default");
+  const shot = path.join(scratch, "visual-default.png");
+  fs.writeFileSync(shot, "png");
+  writeConfig({ defaults: { ask: ["codex:gpt-6.2-sol"] } });
+  try {
+    const asked = run(["ask", "--repo", repo, "--only-attachments", "--attach", shot], { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok" });
+    assert(asked.status === 0 && /^ask-visual-.*-codex-[0-9a-f]{4}\.md$/.test(path.basename(asked.body.answer_file)), JSON.stringify(asked.body));
+  } finally {
+    clearConfig();
+  }
+});
+
+test("a provider that only the repository chose gives a warning in plan, ask and review, and doctor still suggests init", () => {
+  clearConfig();
+  const repo = makeRepo("repo-provider");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok", FAKE_REVIEW: JSON.stringify({ summary: "ok", findings: [], diff_read: true, files_reviewed: ["from-executor.txt"], limitations: [], supplemental_sha256: null, resolutions: [] }) };
+  fs.writeFileSync(path.join(repo, ".regente.json"), JSON.stringify({ defaults: { implement: "codex", review: "codex:gpt-6.2-sol", ask: ["codex:gpt-6.2-sol", "codex:gpt-6.2-astra"] } }));
+  git(repo, ["add", "-A"]);
+  git(repo, commitAs(["commit", "-m", "config"]));
+  const warned = (result) => (result.body.warnings || []).some((item) => item.code === "provider_from_repo");
+  const planned = run(["plan", "--repo", repo, "--task", task(repo, { id: "rp", executor: undefined })], env);
+  assert(planned.status === 0 && warned(planned), JSON.stringify(planned.body));
+  assert(run(["run", "--repo", repo, "--approved", planned.body.plan_id], env).status === 0);
+  const ask = ["ask", "--repo", repo, "--question", "-", "--check"];
+  assert(warned(run(ask, env, "Which?")) && !warned(run([...ask, "--executor", "codex"], env, "Which?")), "ask");
+  const review = ["review", "--repo", repo, "--run", "rp"];
+  const reviewed = run(review, env);
+  assert(reviewed.status === 0 && warned(reviewed) && !warned(run([...review, "--executor", "codex"], env)), JSON.stringify(reviewed.body));
+  assert(/^regente init /.test(run(["doctor", "--repo", repo], env).body.next_action?.command), "doctor");
+  writeConfig({ harnesses: ["codex"] });
+  try {
+    assert(!warned(run(ask, env, "Which?")), "warned with a global config");
+  } finally {
+    clearConfig();
+  }
+});
+
+test("plan shows the model the CLI gets, and warns when effort is assumed or ignored", () => {
+  const repo = makeRepo("effort");
+  const plan = (extra) => run(["plan", "--repo", repo, "--task", task(repo, { id: "eff", ...extra })]).body;
+  const grok = plan({ executor: "cursor", model: "grok-4.7" });
+  assert(grok.choice.effective_model === "grok-4.7-medium" && grok.warnings.some((item) => item.code === "effort_assumed"), JSON.stringify(grok));
+  const composer = plan({ executor: "cursor", model: "composer-2.5", effort: "high" });
+  assert(composer.choice.effective_model === "composer-2.5" && composer.warnings.some((item) => item.code === "effort_ignored"), JSON.stringify(composer));
+  assert(!plan({ model: "gpt-6.2-sol", effort: "high" }).warnings, "codex applies effort");
+});
+
+test("the model the CLI reported decides the independence of a review", () => {
+  const file = path.join(scratch, "fake-reports-model.mjs");
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("fake-reports-model"); process.exit(0); }
+if (args.includes("--mode")) {
+  console.log(JSON.stringify({ model: process.env.FAKE_MODEL, result: JSON.stringify({ summary: "ok", findings: [], diff_read: true, files_reviewed: ["from-executor.txt"], limitations: [], supplemental_sha256: null, resolutions: [] }) }));
+} else {
+  fs.writeFileSync(args[args.indexOf("--workspace") + 1] + "/from-executor.txt", "ok\\n");
+  console.log(JSON.stringify({ model: process.env.FAKE_MODEL, result: "{}", session_id: "s" }));
+}
+`, { mode: 0o755 });
+  const repo = makeRepo("reported-model");
+  const env = (model) => ({ ORCHESTRATOR_CURSOR_BIN: file, FAKE_MODEL: model });
+  const done = run(["run", "--repo", repo, "--approved", approve(repo, { id: "rm", executor: "cursor", risk: "high" })], env("composer-3"));
+  assert(done.status === 0 && done.body.run.effective_model === "composer-3", JSON.stringify(done.body));
+  const review = (reported) => run(["review", "--repo", repo, "--run", "rm", "--executor", "cursor", "--model", "composer-2"], env(reported)).body.review.independence;
+  strict.equal(review("composer-3"), "same_model_clean_context");
+  strict.equal(review("Composer 2"), "same_model_clean_context");
+  strict.equal(decide(["--repo", repo, "--run", "rm", "--accepted", "yes"]).body.error, "review_required");
+  strict.equal(review("composer-2"), "same_family_other_model");
+});
+
+test("git on the executor's content runs no diff driver, and the patch is the real content", () => {
+  const repo = makeRepo("diff-driver");
+  const marker = path.join(scratch, "driver-ran");
+  fs.rmSync(marker, { force: true });
+  git(repo, ["config", "diff.evil.command", `touch ${marker}; true`]);
+  git(repo, ["config", "diff.conv.textconv", `touch ${marker}; echo converted`]);
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake() };
+  const wt = prepare(repo, task(repo, { id: "drv", allowed_paths: ["from-executor.txt", ".gitattributes", "other.txt"] }), env).body.run.worktree;
+  const opts = ["--repo", repo, "--run", "drv"];
+  fs.writeFileSync(path.join(wt, ".gitattributes"), "from-executor.txt diff=evil\nother.txt diff=conv\n");
+  fs.writeFileSync(path.join(wt, "other.txt"), "real content\n");
+  assert(run(["run", ...opts], { ...env, FAKE_MODE: "ok" }).status === 0);
+  const argsOut = path.join(scratch, "driver-args.json");
+  run(["review", ...opts, "--executor", "claude"], { ...env, FAKE_ARGS_OUT: argsOut });
+  const prompt = JSON.parse(fs.readFileSync(argsOut, "utf8"))[1];
+  assert(prompt.includes("+real content") && !prompt.includes("converted"), prompt.slice(-2500));
+  assert(decide([...opts, "--accepted", "yes"]).status === 0);
+  const delivered = run(["deliver", ...opts, "--yes"]);
+  assert(delivered.status === 0 && fs.readFileSync(path.join(repo, "other.txt"), "utf8") === "real content\n", JSON.stringify(delivered.body));
+  assert(!fs.existsSync(marker), "a diff driver ran");
+});
+
+test("short lines of a hidden test also leave the feedback, and lines of punctuation do not count", () => {
+  const { repo, source, tests } = testedRepo("short-lines");
+  fs.writeFileSync(source, "x=7\n[ $x = 7 ]\n) || { }\ngrep -q border sum.txt\n");
+  const calls = path.join(scratch, "short-lines.jsonl");
+  fs.rmSync(calls, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "sum.txt": "ok\n" }) };
+  run(["run", "--repo", repo, "--approved", approve(repo, { id: "shl", allowed_paths: ["sum.txt"], acceptance: [RUN_ALL], tests }, env)], env);
+  assert(decide(["--repo", repo, "--run", "shl", "--accepted", "no", "--notes", "It needs [ $x = 7 ] and not ) || { } here"]).status === 0);
+  run(["run", "--repo", repo, "--run", "shl"], env);
+  const { input } = readCalls(calls).at(-1);
+  assert(input.includes("It needs [hidden test] and not ) || { } here"), input);
+});
+
+test("an answer larger than the pipe arrives whole, even when it is read slowly", async () => {
+  const repo = makeRepo("big-answer");
+  const prepared = prepare(repo, task(repo, { id: "big" }), { ORCHESTRATOR_CODEX_BIN: writeFake("ok") });
+  markPrepared(prepared, { brief: "long ".repeat(200000) });
+  const child = spawn(process.execPath, [dispatch, "status", "--repo", repo, "--run", "big"], { env: dispatchEnv(), stdio: ["ignore", "pipe", "ignore"] });
+  const ended = once(child, "exit");
+  let text = "";
+  await delay(1500);
+  for await (const chunk of child.stdout) {
+    text += chunk;
+    await delay(5);
+  }
+  assert((await ended)[0] === 0);
+  strict.equal(JSON.parse(text).run.brief.length, 1000000);
+});
+
+test("a reader that closes the pipe does not change the exit code", async () => {
+  for (const [args, code] of [[["help"], 0], [["no-such-command"], 2]]) {
+    const child = spawn(process.execPath, [dispatch, ...args], { env: dispatchEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.destroy();
+    let stderr = "";
+    child.stderr.on("data", (data) => { stderr += data; });
+    strict.deepEqual([(await once(child, "close"))[0], stderr], [code, ""]);
+  }
+});
+
+test("doctor tests the sandbox of the criteria", () => {
+  const { criteria_sandbox: sandbox } = run(["doctor"]).body;
+  assert(typeof sandbox.ok === "boolean" && (sandbox.ok || sandbox.detail), JSON.stringify(sandbox));
+  if (process.platform === "darwin") strict.deepEqual(sandbox, { ok: true });
 });
 
 test("no supervisor stays alive after the tests", () => {
