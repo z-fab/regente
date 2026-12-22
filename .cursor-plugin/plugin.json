@@ -6,5 +6,6 @@
   "author": {
     "name": "Fabricio Zillig"
   },
-  "skills": "./skills/"
+  "skills": "./skills/",
+  "logo": "assets/icon.svg"
 }

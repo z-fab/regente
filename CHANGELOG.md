@@ -25,6 +25,7 @@
 - `plan` warnings: `scope_overlap`, `submodules_missing`, `acceptance_file_not_listed`, `acceptance_file_missing` `hidden_tests_readable`, `hidden_test_not_cited`, `provider_from_repo`, `effort_assumed` and `effort_ignored`. Files cited in the criteria and created by the executor give `acceptance_authored_by_executor`. A diff in the path of a hidden test gives `hidden_test_masks_diff`.
 - Inside Claude Code, runs and reviews by Claude go through subagents, and `review --record`, with the `--diff-hash` of the handoff, registers the review.
 - Guides in `references/`: contract, review, config, best-of-n, property testing and errors.
+- A logo, used in the README and in the Codex and Cursor plugin lists.
 
 ### Changed
 - One guard rule: a change in the main checkout inside `allowed_paths`, or in the worktree's git, blocks. Any other change is listed in `main_changes` and accepting needs `--ack <hash>`.
