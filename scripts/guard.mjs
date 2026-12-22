@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import { contentHash } from "./acceptance.mjs";
 import { inScope } from "./checks.mjs";
 import { gitEnv, repoTop, runGit } from "./git.mjs";
-import { next, step } from "./output.mjs";
+import { next, quote, step } from "./output.mjs";
 import { assertWorktreeGit, linkPrint, porcelainZ, runLinks, worktreeGit } from "./workspace.mjs";
 
 // Guard of the main checkout and the worktree: snapshot, comparison and acknowledgement.
@@ -132,11 +132,12 @@ export function mainChangesNote(guard) {
     main_changes_hint: "The main checkout changed outside the scope since prepare. Check that the changes come from you or the user, not from the executor: acceptance requires --ack with ack_hash." };
 }
 
-// Acceptance requires --ack equal to the current hash of the set of changes outside the scope.
-export function ackRequired(run, guard, given) {
+// Acceptance requires --ack equal to the current hash of the set of changes outside the scope, and deliver
+// requires that the acceptance acknowledged the current set. The suggested command keeps the notes given.
+export function ackRequired(run, guard, given, notes) {
   if (!guard.ack_hash || given === guard.ack_hash) return null;
   return { code: 8, body: { error: "ack_required", main_changes: guard.main_changes, ack_hash: guard.ack_hash, ...(given !== undefined ? { ack_stale: true } : {}),
-    next_action: next(`finish --run ${run.id} --accepted yes --ack ${guard.ack_hash}`, "Accepts the diff and acknowledges the changes in main_changes, after you have checked them.") } };
+    next_action: next(`finish --run ${run.id} --accepted yes${typeof notes === "string" && notes ? ` --notes ${quote(notes)}` : ""} --ack ${guard.ack_hash}`, "Accepts the diff and acknowledges the changes in main_changes, after you have checked them.") } };
 }
 
 // Blob of the path in the index (empty if it is not there).

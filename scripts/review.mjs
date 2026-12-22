@@ -4,7 +4,7 @@ import path from "node:path";
 import { criterionName } from "./acceptance.mjs";
 import { insideClaudeCode } from "./executors.mjs";
 import { guardFailed, guardMessage, guardStatus } from "./guard.mjs";
-import { agentCall, agentConfigChanges, independenceWarning, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
+import { agentCall, agentConfigChanges, blockedRun, independenceWarning, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
 import { CLAUDE_MODELS } from "./limits.mjs";
 import { familyOf, independence } from "./models.mjs";
 import { fail, MESSAGES, next, quote, step } from "./output.mjs";
@@ -85,7 +85,8 @@ const fullReview = (run, spec) => next(`review --run ${run.id} --executor ${spec
 export async function review(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const run = readRun(repo, opts.run);
-  if (runningState(run) === "active") return stopRun("run_still_running", step.wait(run.id), run);
+  const blocked = blockedRun(run);
+  if (blocked) return blocked;
   if (opts["only-attachments"] === true) {
     if (opts["follow-up"]) fail("invalid_arguments", "--follow-up requires a code review.", { flag: "--follow-up" });
     const reviews = run.reviews || [];

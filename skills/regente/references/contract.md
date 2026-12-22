@@ -30,7 +30,7 @@ An unknown field is an error.
 
 - The worktree starts at HEAD. Local changes inside `allowed_paths` block the plan with `dirty_checkout`. Use `allow_dirty_base: true` only with the user's ok: the executor will not see those changes. Changes outside the scope are listed in `dirty_outside_scope`.
 - `setup.symlink` reuses dependencies that git ignores, such as `node_modules`. `setup.link` copies single files that git ignores. Both refuse sensitive files.
-- `setup.command` runs outside the sandbox, in your environment, before the executor and again in `deliver`. Always show it to the user.
+- `setup.command` runs outside the sandbox, in your environment, before the executor and again in `deliver`, there on the current HEAD without the patch. Always show it to the user.
 - A review is also required when a path has a sensitive name as a segment: auth, security, permissions, migrations, payments, billing, wallet, secrets, credentials or production. Without `risk: high`, any level of independence is enough.
 - To widen the scope, `amend --run <id> --allow-path <path>` returns a proposal and its hash. Repeat with `--approved <hash>` only after the user's ok. The previous verification, reviews and verdict stop counting.
 
@@ -91,7 +91,7 @@ Final `status` of a run:
 
 `termination` keeps how the executor stopped.
 
-- After `cancelled` or `interrupted`, the partial diff stays in the worktree. Use `verify` to keep it, `run --run` to retry, or `cleanup --discard` to drop it, with the user's ok. If it stopped during preparation, the worktree is removed and the same `run --approved` works again.
+- However the executor stopped, its partial diff stays in the worktree. Use `verify` to keep it, `run --run` to retry, or `cleanup --discard` to drop it, with the user's ok. If it stopped during preparation, the worktree is removed and the same `run --approved` works again.
 - `run --run <id>` sends the executor the failed criteria, your rejection note, the `deliver` failure and the open findings of the last review. It resumes the executor's session when the CLI allows it. If the session is gone, a new one starts within the same attempt.
 - If the diff changed agent configuration (`.claude/`, `.cursor/`, `AGENTS.md`, `.mcp.json` and similar), a retry through the Claude, Cursor or Antigravity CLI stops with `agent_config_changed`, and the reviewer works from a neutral directory.
 
@@ -106,10 +106,18 @@ If a run stops with partial work, keep the diff and ask the user before changing
 `run` takes a snapshot of the main checkout before the executor starts. There is one rule:
 
 - **Blocks** `verify`, `review`, `finish --accepted yes` and `deliver`: a change in the main checkout inside `allowed_paths` (on disk, staged, untracked, or the source of a rename), or a change to the `.git` or HEAD of the worktree from inside it (commit, reset, checkout). See `guard.blocking`. Once the change in the main checkout is undone, the guard passes again. If the worktree's git was changed, discard the run.
-- **Asks for acknowledgement**: any other change in the main checkout (outside the scope, a new HEAD, another branch, writes through a `setup.symlink` folder). It appears in `main_changes` with an `ack_hash`, and accepting requires `--ack <ack_hash>`. If the set changes later, the old hash is refused with `ack_stale`.
+- **Asks for acknowledgement**: any other change in the main checkout (outside the scope, a new HEAD, another branch, writes through a `setup.symlink` folder). It appears in `main_changes` with an `ack_hash`, and accepting requires `--ack <ack_hash>`. If the set changes later, the old hash is refused with `ack_stale`. `deliver` checks the same thing before it applies the patch: a commit made after the acceptance needs a new `--ack`.
 
 ## Delivery
 
-`deliver` only works on an accepted run whose diff did not change. Without `--yes` it only lists the files. With `--yes`, in a disposable worktree at the current HEAD, it applies the patch, runs `setup.command` again and runs the criteria. Only then does it apply the result to the main checkout, with no commit and no staging. New commits in the main checkout are fine as long as the patch still applies.
+`deliver` only works on an accepted run whose diff did not change. Without `--yes` it only lists the files. With `--yes`, in a disposable worktree at the current HEAD, it runs `setup.command` again, puts the patch on top and runs the criteria. Only then does it check the guard again and apply the same patch to the main checkout, with no commit and no staging. New commits in the main checkout are fine as long as you acknowledged them and the patch still applies. Other runs can go on during the setup and the criteria.
 
-If a check fails, nothing is applied: `deliver_conflict` (the patch does not apply), `deliver_setup_failed` or `deliver_acceptance_failed`.
+The setup runs before the patch because it is outside the sandbox: the executor's code does not run there. If the criteria need the setup to see the patch, such as new dependencies, `deliver_acceptance_failed` suggests `deliver --yes --setup-after-patch`. That runs code from the executor outside the sandbox: show the user the files in the diff that control the installation and wait for their ok.
+
+If Regente dies while it writes to the main checkout, the next command that takes the run compares the files on disk: with everything written the run becomes `delivered`, with nothing written it stays accepted, and in between it stops with `delivery_incomplete`.
+
+If a check fails, nothing is applied: `deliver_conflict` (the patch does not apply), `deliver_setup_failed`, `deliver_setup_changed_files` or `deliver_acceptance_failed`.
+
+## Cleanup
+
+`cleanup --merged --yes`, and `cleanup --run <id> --yes` without `--discard`, only remove a worktree with nothing to lose. A delivered one counts only while the delivered content is in the main checkout or in a commit; otherwise its state is `delivery_lost`. Content that is only in the worktree's index gives `staged_changes`, and a commit on a detached HEAD gives `unmerged`. These need `--discard`, with the user's ok.

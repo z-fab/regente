@@ -136,6 +136,14 @@ function decide(args, env = {}) {
   return run(["finish", ...args], env);
 }
 
+// Accepts again, acknowledging what changed in the main checkout (a new commit, for example).
+function acknowledge(repo, id) {
+  const opts = ["--repo", repo, "--run", id, "--accepted", "yes"];
+  const asked = decide(opts);
+  strict.equal(asked.body.error, "ack_required", JSON.stringify(asked.body));
+  strict.equal(decide([...opts, "--ack", asked.body.ack_hash]).status, 0);
+}
+
 function task(repo, extra) {
   const file = path.join(scratch, `${extra.id}.json`);
   fs.writeFileSync(file, JSON.stringify({
@@ -413,6 +421,9 @@ test("deliver refuses when the current HEAD breaks the acceptance criteria or th
   accept("dlx-run", { acceptance: [["test", "-f", "README.md"]] }, (wt) => fs.writeFileSync(path.join(wt, "new.txt"), "new\n"));
   git(repo, ["rm", "-q", "README.md"]);
   git(repo, ["commit", "-m", "no readme"]);
+  // The acceptance did not know about this commit.
+  assert(run(["deliver", "--repo", repo, "--run", "dlx-run", "--yes"]).body.error === "ack_required");
+  acknowledge(repo, "dlx-run");
   const broken = run(["deliver", "--repo", repo, "--run", "dlx-run", "--yes"]);
   assert(broken.status === 8 && broken.body.error === "deliver_acceptance_failed" && broken.body.failed.length === 1, JSON.stringify(broken.body).slice(0, 600));
   assert(!fs.existsSync(path.join(repo, "new.txt")) && run(["status", "--repo", repo, "--run", "dlx-run"]).body.run.status !== "delivered", "delivered");
@@ -420,6 +431,7 @@ test("deliver refuses when the current HEAD breaks the acceptance criteria or th
   accept("dly-run", { acceptance: [["test", "-f", "config.txt"]] }, (wt) => fs.writeFileSync(path.join(wt, "config.txt"), "a\nb from executor\nc\n"));
   fs.writeFileSync(path.join(repo, "config.txt"), "a\nb from main\nc\n");
   git(repo, ["commit", "-qam", "config in main"]);
+  acknowledge(repo, "dly-run");
   const conflict = run(["deliver", "--repo", repo, "--run", "dly-run", "--yes"]);
   assert(conflict.status === 8 && conflict.body.error === "deliver_conflict" && conflict.body.detail, JSON.stringify(conflict.body).slice(0, 600));
   strict.equal(fs.readFileSync(path.join(repo, "config.txt"), "utf8"), "a\nb from main\nc\n");
@@ -2715,6 +2727,7 @@ test("deliver_conflict enters the feedback of the next attempt", () => {
   assert(decide([...opts, "--accepted", "yes"]).status === 0);
   fs.writeFileSync(path.join(repo, "README.md"), "something else\n");
   git(repo, ["commit", "-am", "another"]);
+  acknowledge(repo, "cfb");
   assert(cli(["deliver", ...opts, "--yes"]).body.error === "deliver_conflict");
   run(["run", ...opts], env);
   assert(/does not apply cleanly to the current HEAD[^]*README\.md/.test(readCalls(calls)[1].input), readCalls(calls)[1].input);
@@ -2839,6 +2852,426 @@ test("verify --with-tests-from uses as hidden the tests written by another run",
   fs.writeFileSync(path.join(checked.body.run.worktree, "sum.txt"), "ok border\n");
   const again = cli(["verify", "--repo", repo, "--run", "par-impl"]);
   assert(again.status === 0 && again.body.run.files_changed.join() === "A\tsum.txt", JSON.stringify(again.body));
+});
+
+// A git that runs `before` and `after` once, around the first call whose arguments contain `when`.
+function hookedGit(name, when, { before = ":", after = ":" }) {
+  const bin = path.join(scratch, `${name}-bin`);
+  fs.rmSync(bin, { recursive: true, force: true });
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+case " $* " in *"${when}"*) if mkdir '${bin}/hit' 2>/dev/null; then
+  ${before}
+  /usr/bin/git "$@"; code=$?
+  ${after}
+  exit $code
+fi;; esac
+exec /usr/bin/git "$@"
+`, { mode: 0o755 });
+  return { PATH: `${bin}:/usr/bin:/bin` };
+}
+
+// The call that writes the accepted patch to the main checkout.
+const MAIN_APPLY = " apply --whitespace=nowarn ";
+const DIES = "kill -9 $PPID; exit 1";
+const callFrom = (args) => `'${process.execPath}' '${dispatch}' ${args.map((arg) => `'${arg}'`).join(" ")} >/dev/null`;
+// A call that is killed midway, so without an answer.
+const killed = (args, env) => strict.equal(spawnSync(process.execPath, [dispatch, ...args], { env: dispatchEnv(env), encoding: "utf8" }).signal, "SIGKILL");
+
+function background(args, env = {}) {
+  const child = spawn(process.execPath, [dispatch, ...args], { env: dispatchEnv(env), stdio: ["ignore", "pipe", "inherit"] });
+  let output = "";
+  child.stdout.on("data", (data) => { output += data; });
+  return once(child, "close").then(([status]) => ({ status, body: JSON.parse(output) }));
+}
+
+function commitFiles(repo, files, message = "files") {
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true });
+    fs.writeFileSync(path.join(repo, name), text);
+  }
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-q", "-m", message]);
+}
+
+const runFile = (saved) => path.join(path.dirname(path.dirname(saved.log_stdout)), "runs", `${saved.id}.json`);
+const runOf = (repo, id) => cli(["status", "--repo", repo, "--run", id]).body.run;
+function editRun(repo, id, change) {
+  const file = runFile(runOf(repo, id));
+  fs.writeFileSync(file, JSON.stringify(change(JSON.parse(fs.readFileSync(file, "utf8")))));
+}
+
+// A verified run with these files in its diff, accepted unless told otherwise. Returns its worktree.
+function deliverable(repo, id, files, extra = {}, { accept = true } = {}) {
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify(files) };
+  const done = run(["run", "--repo", repo, "--approved", approve(repo, { id, allowed_paths: Object.keys(files), ...extra }, env)], env);
+  assert(done.status === 0, JSON.stringify(done.body));
+  if (accept) assert(decide(["--repo", repo, "--run", id, "--accepted", "yes"]).status === 0, "accept");
+  return done.body.run.worktree;
+}
+
+const porcelain = (repo) => git(repo, ["status", "--porcelain", "--untracked-files=all"]);
+
+test("deliver killed between the intention and the apply leaves nothing behind, and the next command clears the intention", () => {
+  const repo = makeRepo("die-before");
+  const opts = ["--repo", repo, "--run", "die-a"];
+  deliverable(repo, "die-a", { "README.md": "changed\n", "new.txt": "new\n" });
+  killed(["deliver", ...opts, "--yes"], hookedGit("die-before", MAIN_APPLY, { before: DIES }));
+  strict.equal(porcelain(repo), "");
+  const file = runFile(supervisorOf("die-a").result.body.run);
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert(stored.delivering.pid && stored.delivering.before["new.txt"] === null && /^100644 /.test(stored.delivering.after["new.txt"]), JSON.stringify(stored.delivering));
+  const after = cli(["status", ...opts]).body;
+  assert(!after.run.delivering && after.run.verdict.accepted && commandsOf(after)[0] === command(repo, "deliver", "--run die-a --yes"), JSON.stringify(after));
+  strict.equal(git(repo, ["worktree", "list"]).split("\n").length, 2, "the disposable worktree was left registered");
+  assert(cli(["deliver", ...opts, "--yes"]).body.applied);
+});
+
+test("deliver killed between the apply and the record is recognized as delivered", () => {
+  const repo = makeRepo("die-after");
+  fs.writeFileSync(path.join(repo, "gone.txt"), "x\n");
+  commitFiles(repo, {});
+  const opts = ["--repo", repo, "--run", "die-b"];
+  const wt = deliverable(repo, "die-b", { "README.md": "changed\n", "new.txt": "new\n" }, { allowed_paths: ["README.md", "new.txt", "gone.txt"] }, { accept: false });
+  fs.rmSync(path.join(wt, "gone.txt"));
+  assert(cli(["verify", ...opts]).status === 0 && decide([...opts, "--accepted", "yes"]).status === 0);
+  killed(["deliver", ...opts, "--yes"], hookedGit("die-after", MAIN_APPLY, { after: DIES }));
+  assert(porcelain(repo).includes("new.txt"), "the patch was not applied");
+  const again = cli(["deliver", ...opts, "--yes"]);
+  assert(again.body.error === "already_delivered" && again.body.run.delivered.head && !again.body.run.delivering, JSON.stringify(again.body));
+  strict.deepEqual(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned.map((item) => [item.id, item.state]), [["die-b", "delivered"]]);
+});
+
+test("a delivery applied halfway stops every command with the list of files, and closes once the files agree", () => {
+  const repo = makeRepo("die-half");
+  const opts = ["--repo", repo, "--run", "die-c"];
+  const wt = deliverable(repo, "die-c", { "README.md": "changed\n", "new.txt": "new\n" });
+  killed(["deliver", ...opts, "--yes"], hookedGit("die-half", MAIN_APPLY, { after: DIES }));
+  git(repo, ["checkout", "README.md"]);
+  for (const args of [["verify"], ["review", "--executor", "codex"], ["finish"], ["finish", "--accepted", "no"], ["amend", "--allow-path", "x"], ["run"], ["deliver", "--yes"], ["cleanup", "--yes"]]) {
+    const { body } = cli([args[0], ...opts, ...args.slice(1)], { ORCHESTRATOR_CODEX_BIN: writeFake("ok") });
+    assert(body.error === "delivery_incomplete" && body.files.join() === "README.md" && body.applied.join() === "new.txt", `${args.join(" ")}: ${JSON.stringify(body)}`);
+  }
+  const shown = cli(["status", ...opts]).body;
+  assert(shown.warnings.some((item) => item.code === "delivery_incomplete" && item.files.join() === "README.md"), JSON.stringify(shown.warnings));
+  assert(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.skipped[0].state === "delivering" && fs.existsSync(wt));
+  fs.writeFileSync(path.join(repo, "README.md"), "changed\n");
+  strict.equal(runOf(repo, "die-c").status, "delivered");
+});
+
+test("while deliver writes to the main checkout, no other command uses the run", async () => {
+  const repo = makeRepo("deliver-live");
+  const gate = gateFile("deliver-live");
+  const opts = ["--repo", repo, "--run", "dlv-a"];
+  deliverable(repo, "dlv-a", { "new.txt": "new\n" });
+  const delivery = background(["deliver", ...opts, "--yes"], hookedGit("deliver-live", MAIN_APPLY, { before: `while [ ! -e '${gate}' ]; do sleep 0.05; done` }));
+  try {
+    await until(() => runOf(repo, "dlv-a").delivering, "intention recorded");
+    for (const args of [["verify"], ["review", "--executor", "codex"], ["finish"], ["finish", "--accepted", "no"], ["run"]]) {
+      const { body } = cli([args[0], ...opts, ...args.slice(1)], { ORCHESTRATOR_CODEX_BIN: writeFake("ok") });
+      assert(body.error === "delivery_in_progress", `${args.join(" ")}: ${JSON.stringify(body)}`);
+    }
+  } finally {
+    fs.writeFileSync(gate, "");
+  }
+  assert((await delivery).body.applied);
+  strict.equal(runOf(repo, "dlv-a").status, "delivered");
+});
+
+test("a refusal, a change in the scope or a change outside it during the criteria stops deliver before the main checkout is touched", () => {
+  const during = (name, before) => hookedGit(name, " worktree add --detach ", { before });
+  const repo = makeRepo("deliver-race");
+  const opts = ["--repo", repo, "--run", "drc-a"];
+  deliverable(repo, "drc-a", { "src/new.txt": "new\n" }, { allowed_paths: ["src/"] });
+  const refused = cli(["deliver", ...opts, "--yes"], during("race-refusal", callFrom(["finish", ...opts, "--accepted", "no", "--notes", "wrong"])));
+  assert(refused.status === 8 && refused.body.error === "run_changed_since_snapshot" && porcelain(repo) === "", JSON.stringify(refused.body));
+  assert(runOf(repo, "drc-a").verdict.accepted === false);
+
+  assert(decide([...opts, "--accepted", "yes", "--notes", "it's fine"]).status === 0);
+  const inScope = path.join(repo, "src", "mine.txt");
+  const blocked = cli(["deliver", ...opts, "--yes"], during("race-scope", `mkdir -p '${path.dirname(inScope)}'; echo x > '${inScope}'`));
+  assert(blocked.body.error === "guard_failed" && porcelain(repo) === "?? src/mine.txt", JSON.stringify(blocked.body));
+  fs.rmSync(path.join(repo, "src"), { recursive: true });
+
+  const outside = cli(["deliver", ...opts, "--yes"], during("race-outside", `echo x > '${path.join(repo, "outside.txt")}'`));
+  assert(outside.body.error === "ack_required" && porcelain(repo) === "?? outside.txt", JSON.stringify(outside.body));
+  // The suggested command keeps the notes, and its acknowledgement is enough for deliver.
+  assert(outside.body.next_action.command.includes("--notes 'it'\\''s fine'"), outside.body.next_action.command);
+  const line = outside.body.next_action.command.replace(/^regente /, '"$NODE" "$DISPATCH" ');
+  assert(JSON.parse(spawnSync("/bin/sh", ["-c", line], { encoding: "utf8", env: { ...dispatchEnv(), NODE: process.execPath, DISPATCH: dispatch } }).stdout).ok);
+  strict.equal(runOf(repo, "drc-a").verdict.notes, "it's fine");
+  assert(cli(["deliver", ...opts, "--yes"]).body.applied);
+});
+
+test("the criteria of a delivery do not hold the repository: another run starts meanwhile", async () => {
+  const repo = makeRepo("deliver-lock");
+  const gate = gateFile("deliver-lock");
+  const held = path.join(scratch, "deliver-lock.held");
+  fs.rmSync(held, { force: true });
+  deliverable(repo, "dlk-a", { "new.txt": "new\n" }, { setup: { command: `[ ! -e '${held}.on' ] || { touch '${held}'; while [ ! -e '${gate}' ]; do sleep 0.05; done; }` } });
+  fs.writeFileSync(`${held}.on`, "");
+  const delivery = background(["deliver", "--repo", repo, "--run", "dlk-a", "--yes"]);
+  try {
+    await until(() => fs.existsSync(held), "setup of the delivery");
+    deliverable(repo, "dlk-b", { "other.txt": "other\n" });
+  } finally {
+    fs.writeFileSync(gate, "");
+  }
+  const done = await delivery;
+  assert(done.body.applied, JSON.stringify(done.body));
+});
+
+test("in deliver, setup.command runs before the patch; --setup-after-patch is offered and runs it after", () => {
+  const repo = makeRepo("setup-order");
+  commitFiles(repo, { ".gitignore": "built/\n", "install.sh": "mkdir -p built; echo base > built/who\n" });
+  const marker = path.join(scratch, "setup-order.marker");
+  fs.rmSync(marker, { force: true });
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "install.sh": `mkdir -p built; echo patched > built/who; touch '${marker}'\n`, "built/who": "patched\n" }) };
+  const opts = ["--repo", repo, "--run", "sto-a"];
+  const plan = approve(repo, { id: "sto-a", allowed_paths: ["install.sh"], setup: { command: "sh install.sh" }, acceptance: [["grep", "-q", "patched", "built/who"]] }, env);
+  assert(run(["run", "--repo", repo, "--approved", plan], env).status === 0);
+  assert(decide([...opts, "--accepted", "yes"]).status === 0);
+  const before = cli(["deliver", ...opts, "--yes"]);
+  assert(before.body.error === "deliver_acceptance_failed" && !fs.existsSync(marker), "the executor's code ran outside the sandbox");
+  const offered = before.body.next_action.find((item) => item.command.endsWith("--yes --setup-after-patch"));
+  assert(offered && /outside the sandbox/.test(offered.why) && /approval/.test(offered.why), JSON.stringify(before.body.next_action));
+  assert(cli(["deliver", ...opts, "--yes", "--setup-after-patch"]).body.applied && fs.existsSync(marker));
+});
+
+test("what deliver applies is what the criteria checked, even when the setup rewrites tracked files", () => {
+  const repo = makeRepo("setup-tracked");
+  commitFiles(repo, { "gen.txt": "old\n", "lock.txt": "old\n" });
+  const on = path.join(scratch, "setup-tracked.on");
+  fs.rmSync(on, { force: true });
+  const opts = ["--repo", repo, "--run", "stt-a"];
+  deliverable(repo, "stt-a", { "gen.txt": "from executor\n" }, { setup: { command: `[ ! -e '${on}' ] || { echo regenerated > gen.txt; echo touched > lock.txt; }` },
+    acceptance: [["grep", "-q", "executor", "gen.txt"]] });
+  fs.writeFileSync(on, "");
+  const after = cli(["deliver", ...opts, "--yes", "--setup-after-patch"]);
+  assert(after.body.error === "deliver_setup_changed_files" && after.body.files.join() === "gen.txt,lock.txt" && porcelain(repo) === "", JSON.stringify(after.body));
+  assert(cli(["deliver", ...opts, "--yes"]).body.applied);
+  strict.equal(fs.readFileSync(path.join(repo, "gen.txt"), "utf8"), "from executor\n");
+  strict.equal(porcelain(repo), "M gen.txt");
+});
+
+test("a setup.symlink directory that HEAD now tracks does not turn into a removal in the delivery", () => {
+  const repo = makeRepo("link-tracked");
+  commitFiles(repo, { ".gitignore": "deps\n" });
+  fs.mkdirSync(path.join(repo, "deps"));
+  fs.writeFileSync(path.join(repo, "deps", "manifest.json"), "{}\n");
+  const opts = ["--repo", repo, "--run", "lkt-a"];
+  deliverable(repo, "lkt-a", { "new.txt": "new\n" }, { setup: { symlink: ["deps"] } }, { accept: false });
+  git(repo, ["add", "-f", "deps/manifest.json"]);
+  git(repo, ["commit", "-q", "-m", "track deps"]);
+  acknowledge(repo, "lkt-a");
+  const done = cli(["deliver", ...opts, "--yes"]);
+  assert(done.body.applied, JSON.stringify(done.body));
+  strict.equal(porcelain(repo), "?? new.txt");
+});
+
+test("the automatic cleanup keeps a delivered worktree whose content is no longer in the main checkout nor committed", () => {
+  const repo = makeRepo("delivery-lost");
+  const stateOf = (id) => cli(["cleanup", "--repo", repo, "--list"]).body.worktrees.find((item) => item.id === id);
+  const wt = deliverable(repo, "dls-a", { "README.md": "changed\n", "new.txt": "new\n" });
+  assert(cli(["deliver", "--repo", repo, "--run", "dls-a", "--yes"]).body.applied);
+  strict.equal(stateOf("dls-a").state, "delivered");
+  // A run delivered by an older version has no content map: the diff of the worktree is used.
+  editRun(repo, "dls-a", ({ delivered: { after, ...delivered }, ...saved }) => ({ ...saved, delivered }));
+  strict.equal(stateOf("dls-a").state, "delivered");
+  git(repo, ["checkout", "README.md"]);
+  strict.equal(stateOf("dls-a").state, "delivery_lost");
+  assert(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned.length === 0 && fs.existsSync(wt));
+  for (const args of [["cleanup", "--yes"], ["finish", "--cleanup"]]) {
+    const { body } = cli([args[0], "--repo", repo, "--run", "dls-a", ...args.slice(1)]);
+    assert(body.error === "discard_required" && body.state === "delivery_lost" && /README\.md/.test(body.message), JSON.stringify(body));
+  }
+  // Committed, on a branch of the user, and changed again later: nothing to lose.
+  git(repo, ["checkout", "-q", "-b", "feature"]);
+  commitFiles(repo, { "README.md": "changed\n" }, "delivery");
+  commitFiles(repo, { "README.md": "newer\n", "new.txt": "newer\n" }, "later");
+  strict.equal(stateOf("dls-a").state, "delivered");
+  git(repo, ["checkout", "-q", "main"]);
+  strict.deepEqual(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned.map((item) => item.id), ["dls-a"]);
+});
+
+test("the automatic cleanup keeps a refused worktree with content only in its index", () => {
+  const repo = makeRepo("index-only");
+  const wt = deliverable(repo, "ixo-a", { "new.txt": "new\n" }, {}, { accept: false });
+  assert(decide(["--repo", repo, "--run", "ixo-a", "--accepted", "no"]).status === 0);
+  fs.writeFileSync(path.join(wt, "new.txt"), "work kept in the index\n");
+  git(wt, ["add", "new.txt"]);
+  fs.writeFileSync(path.join(wt, "new.txt"), "new\n");
+  const { body } = cli(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(body.cleaned.length === 0 && body.skipped[0].state === "staged_changes" && /new\.txt/.test(body.skipped[0].reason), JSON.stringify(body));
+  git(wt, ["add", "new.txt"]);
+  strict.equal(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned[0].state, "refused");
+});
+
+test("cleanup --run follows the same rule as the batch: a detached commit requires --discard", () => {
+  const repo = makeRepo("detached-one");
+  const { worktree } = prepare(repo, task(repo, { id: "dto-a" })).body.run;
+  git(worktree, ["checkout", "-q", "--detach"]);
+  commitFiles(worktree, { "loose.txt": "loose\n" });
+  const refused = cli(["cleanup", "--repo", repo, "--run", "dto-a", "--yes"]);
+  assert(refused.status === 8 && refused.body.error === "discard_required" && refused.body.state === "unmerged" && fs.existsSync(worktree), JSON.stringify(refused.body));
+  assert(cli(["cleanup", "--repo", repo, "--run", "dto-a", "--yes", "--discard"]).status === 0 && !fs.existsSync(worktree));
+  // A worktree never used goes without --discard.
+  markPrepared(prepare(repo, task(repo, { id: "dto-b" })));
+  assert(cli(["cleanup", "--repo", repo, "--run", "dto-b", "--yes"]).status === 0);
+});
+
+test("cleanup removes nothing through a worktree directory replaced by a link, not even with --discard", () => {
+  const repo = makeRepo("root-link");
+  commitFiles(repo, { ".gitignore": "node_modules/\n" });
+  fs.mkdirSync(path.join(repo, "node_modules", "pkg"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "node_modules", "pkg", "index.js"), "x\n");
+  const { worktree } = prepare(repo, task(repo, { id: "rtl-a", setup: { symlink: ["node_modules"] } })).body.run;
+  fs.renameSync(worktree, `${worktree}-moved`);
+  fs.symlinkSync(repo, worktree);
+  for (const extra of [[], ["--discard"]]) {
+    const { status, body } = cli(["cleanup", "--repo", repo, "--run", "rtl-a", "--yes", ...extra]);
+    assert(status === 8 && body.error === "worktree_replaced", JSON.stringify(body));
+  }
+  assert(fs.existsSync(path.join(repo, "node_modules", "pkg", "index.js")) && fs.lstatSync(worktree).isSymbolicLink());
+  strict.equal(cli(["cleanup", "--repo", repo, "--list"]).body.worktrees[0].state, "untrusted");
+  // Once the user deletes the link, the run closes.
+  fs.unlinkSync(worktree);
+  fs.rmSync(`${worktree}-moved`, { recursive: true });
+  assert(cli(["cleanup", "--repo", repo, "--run", "rtl-a", "--yes"]).status === 0);
+});
+
+test("a worktree whose .git the executor replaced can still be discarded", () => {
+  const repo = makeRepo("hijack-discard");
+  const { worktree } = prepare(repo, task(repo, { id: "hjd-a" })).body.run;
+  fs.writeFileSync(path.join(worktree, ".git"), "gitdir: /nowhere\n");
+  strict.equal(cli(["cleanup", "--repo", repo, "--run", "hjd-a", "--yes"]).body.error, "discard_required");
+  assert(cli(["cleanup", "--repo", repo, "--run", "hjd-a", "--yes", "--discard", "--delete-branch"]).body.run.branch_deleted);
+  assert(!fs.existsSync(worktree) && git(repo, ["worktree", "list"]).split("\n").length === 1);
+});
+
+test("a setup that fails in prepare does not drop the record of a user's worktree that is out of reach", () => {
+  const repo = makeRepo("prune-local");
+  const external = path.join(scratch, "prune-local-external");
+  git(repo, ["worktree", "add", "-q", "--detach", external]);
+  fs.renameSync(external, `${external}-away`);
+  const failed = run(["run", "--repo", repo, "--approved", approve(repo, { id: "prl-a", setup: { command: "exit 3" } })], { ORCHESTRATOR_CODEX_BIN: writeFake("ok") });
+  strict.equal(failed.body.error, "setup_failed");
+  const listed = git(repo, ["worktree", "list", "--porcelain"]);
+  assert(listed.includes("prune-local-external") && !listed.includes("prl-a"), listed);
+});
+
+test("an old run made in the main checkout is only shown and closed", () => {
+  const repo = makeRepo("old-inplace");
+  prepare(repo, task(repo, { id: "ipl-a" }));
+  const opts = ["--repo", repo, "--run", "ipl-a"];
+  editRun(repo, "ipl-a", (saved) => ({ ...saved, isolation: "inplace", worktree: fs.realpathSync(repo), branch: null, status: "completed", termination: "completed", writes_used: 1 }));
+  const calls = path.join(scratch, "ipl-calls.json");
+  fs.rmSync(calls, { force: true });
+  for (const args of [["run"], ["verify"], ["review", "--executor", "codex"], ["finish"], ["finish", "--accepted", "yes"], ["finish", "--accepted", "no"], ["deliver", "--yes"], ["amend", "--allow-path", "x"]]) {
+    const { body } = run([args[0], ...opts, ...args.slice(1)], { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_ARGS_OUT: calls });
+    strict.equal(body.error, "new_plan_required", args.join(" "));
+  }
+  assert(!fs.existsSync(calls), "the executor ran in the main checkout");
+  assert(/^regente plan /.test(commandsOf(cli(["status", ...opts]).body)[0]));
+  assert(cli(["cleanup", ...opts, "--yes"]).body.run.status === "cleaned" && fs.existsSync(path.join(repo, "README.md")));
+});
+
+test("best-of-n: of two acceptances at the same time only one stands, and work done after the collection survives the refusal", async () => {
+  const { repo } = testedRepo("group-choice");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), ORCHESTRATOR_CURSOR_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "sum.txt": "ok\n" }) };
+  const contract = { id: "gch", executor: undefined, candidates: ["codex:gpt-6.2-sol", "cursor:composer-2.5"], allowed_paths: ["sum.txt"], acceptance: [["sh", "tests/visible.sh"]] };
+  assert(run(["run", "--repo", repo, "--approved", approve(repo, contract, env)], env).status === 0);
+  const accept = (id, extra) => background(["finish", "--repo", repo, "--run", id, "--accepted", "yes"], extra);
+  // The first one stops between the check of the group and the record; the second starts meanwhile.
+  const gate = gateFile("group-choice");
+  const slow = hookedGit("group-choice", " rev-parse --abbrev-ref HEAD ", { before: `while [ ! -e '${gate}' ]; do sleep 0.05; done` });
+  const first = accept("gch-a", slow);
+  await until(() => fs.existsSync(path.join(scratch, "group-choice-bin", "hit")), "first acceptance");
+  const second = accept("gch-b");
+  await delay(300);
+  fs.writeFileSync(gate, "");
+  const results = await Promise.all([first, second]);
+  strict.deepEqual(results.map((item) => item.status).sort(), [0, 8], JSON.stringify(results));
+  strict.equal(results.find((item) => item.status).body.error, "group_already_accepted");
+  strict.equal(["gch-a", "gch-b"].filter((id) => runOf(repo, id).verdict?.accepted).length, 1);
+
+  // Switching the choice: refuse the accepted one, then accept the other. The refused one was changed by hand.
+  const [chosen, other] = runOf(repo, "gch-a").verdict.accepted ? ["gch-a", "gch-b"] : ["gch-b", "gch-a"];
+  assert(decide(["--repo", repo, "--run", chosen, "--accepted", "no"]).status === 0);
+  editRun(repo, chosen, (saved) => ({ ...saved, verdict: null }));
+  const { worktree } = runOf(repo, chosen);
+  fs.writeFileSync(path.join(worktree, "sum.txt"), "ok\nfixed by hand\n");
+  strict.deepEqual(decide(["--repo", repo, "--run", other, "--accepted", "yes"]).body.refused, [chosen]);
+  const { body } = cli(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(!body.cleaned.some((item) => item.id === chosen) && fs.existsSync(worktree), JSON.stringify(body));
+});
+
+// Fake executor that does the work and then ends with the error in FAKE_END.
+function writeBadEnd() {
+  const file = path.join(scratch, "fake-bad-end.mjs");
+  fs.writeFileSync(file, `#!${process.execPath}
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) { console.log("fake-bad-end"); process.exit(0); }
+if (!process.env.FAKE_NO_WORK) fs.writeFileSync(args[args.indexOf("-C") + 1] + "/done.txt", "ok\\n");
+if (process.env.FAKE_END === "timeout") await new Promise((r) => setTimeout(r, 60000));
+console.error(process.env.FAKE_END);
+process.exit(1);
+`, { mode: 0o755 });
+  return file;
+}
+
+test("work left by an executor that stopped badly can be verified and accepted, and at the attempt limit nothing suggests run", () => {
+  const repo = makeRepo("bad-end");
+  const suggested = (id) => commandsOf(cli(["status", "--repo", repo, "--run", id]).body).map((item) => item.split(" ")[1]);
+  const ends = [["timeout", "timeout"], ["crashed", "failed"], ["not logged in", "needs_auth"], ["model x is not available", "unavailable"], ["usage_limit_reached resets_at=2099-01-01T00:00:00Z", "limited"]];
+  ends.forEach(([text, status], i) => {
+    const id = `bde-${i}`;
+    const env = { ORCHESTRATOR_CODEX_BIN: writeBadEnd(), FAKE_END: text };
+    const ended = run(["run", "--repo", repo, "--approved", approve(repo, { id, max_attempts: 1, timeout_sec: status === "timeout" ? 2 : 30, acceptance: [["test", "-f", "done.txt"]] }, env)], env);
+    strict.equal(ended.body.run.status, status, JSON.stringify(ended.body));
+    strict.deepEqual(commandsOf(ended.body).map((item) => item.split(" ")[1]), ["verify", "cleanup"]);
+    strict.deepEqual(suggested(id), ["verify", "cleanup"]);
+    fs.rmSync(path.join(scratch, "state", "pools.json"), { force: true });
+    const refused = run(["run", "--repo", repo, "--run", id], env);
+    assert(refused.body.error === "cap_reached" && !commandsOf(refused.body).some((item) => / run /.test(` ${item.split(" ")[1]} `)), JSON.stringify(refused.body));
+    const verified = cli(["verify", "--repo", repo, "--run", id]);
+    assert(verified.status === 0 && verified.body.run.status === "verified", `${status}: ${JSON.stringify(verified.body)}`);
+    assert(decide(["--repo", repo, "--run", id, "--accepted", "yes"]).status === 0, status);
+  });
+  // Without a diff there is nothing to verify.
+  const env = { ORCHESTRATOR_CODEX_BIN: writeBadEnd(), FAKE_END: "crashed", FAKE_NO_WORK: "1" };
+  run(["run", "--repo", repo, "--approved", approve(repo, { id: "bde-none", max_attempts: 1 }, env)], env);
+  strict.equal(cli(["verify", "--repo", repo, "--run", "bde-none"]).body.error, "execution_required");
+  strict.deepEqual(suggested("bde-none"), ["cleanup"]);
+});
+
+test("the way out of pool_limited works: use the partial diff, or discard it and plan with another executor", () => {
+  const repo = makeRepo("pool-exit");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeBadEnd(), FAKE_END: "usage_limit_reached resets_at=2099-01-01T00:00:00Z", ORCHESTRATOR_CURSOR_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "done.txt": "ok\n" }) };
+  run(["run", "--repo", repo, "--approved", approve(repo, { id: "plx-a" }, env)], env);
+  const limited = run(["run", "--repo", repo, "--run", "plx-a"], env);
+  assert(limited.body.error === "pool_limited", JSON.stringify(limited.body));
+  strict.deepEqual(commandsOf(limited.body), [command(repo, "verify", "--run plx-a"), command(repo, "cleanup", "--run plx-a --yes --discard")]);
+  const other = approve(repo, { id: "plx-b", task_key: "plx-a", executor: "cursor", model: "composer-2.5" }, env);
+  const pending = run(["run", "--repo", repo, "--approved", other], env);
+  assert(pending.body.error === "previous_work_pending", JSON.stringify(pending.body));
+  strict.deepEqual(commandsOf(pending.body), commandsOf(limited.body));
+  assert(cli(["verify", "--repo", repo, "--run", "plx-a"]).status === 0);
+  assert(cli(["cleanup", "--repo", repo, "--run", "plx-a", "--yes", "--discard"]).status === 0);
+  assert(run(["run", "--repo", repo, "--approved", other], env).status === 0);
+  fs.rmSync(path.join(scratch, "state", "pools.json"), { force: true });
+});
+
+test("once the change that blocked the guard is undone, status points to verify, which recovers the run", () => {
+  const repo = makeRepo("guard-back");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), FAKE_MODE: "ok" };
+  prepare(repo, task(repo, { id: "gbk-a" }));
+  fs.writeFileSync(path.join(repo, "done.txt"), "in the scope\n");
+  strict.equal(run(["run", "--repo", repo, "--run", "gbk-a"], env).body.run.status, "guard_failed");
+  fs.rmSync(path.join(repo, "done.txt"));
+  strict.deepEqual(commandsOf(cli(["status", "--repo", repo, "--run", "gbk-a"]).body), [command(repo, "verify", "--run gbk-a")]);
+  strict.equal(cli(["verify", "--repo", repo, "--run", "gbk-a"]).body.run.status, "verified");
 });
 
 test("best-of-n: one candidate passes the hidden test and the other does not; the ranking says why and accepting one refuses the other", async () => {

@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { tamperError } from "./acceptance.mjs";
 import { reviewRequired, scopeError } from "./checks.mjs";
+import { deliveryState, partialDelivery } from "./delivery.mjs";
 import { guardFailed, guardNext, guardStatus } from "./guard.mjs";
+import { blockingPool } from "./limits.mjs";
 import { INDEPENDENCE, independence } from "./models.mjs";
 import { MESSAGES, next, quote, step } from "./output.mjs";
 import { failedChecks } from "./prompt.mjs";
@@ -35,7 +37,8 @@ export function authoredWarnings(run) {
 }
 
 export function runWarnings(run) {
-  const warnings = [...(run?.warnings || []), ...authoredWarnings(run)];
+  const partial = run && deliveryState(run) === "stopped" ? [{ code: "delivery_incomplete", message: MESSAGES.delivery_incomplete, ...partialDelivery(run) }] : [];
+  const warnings = [...(run?.warnings || []), ...authoredWarnings(run), ...partial];
   return warnings.length ? { warnings } : {};
 }
 
@@ -81,25 +84,69 @@ export function stopRun(error, next_action, run, message = MESSAGES[error]) {
   return { code: 8, body: { error, message, next_action, run } };
 }
 
+// Old runs in the checkout itself (a removed mode): their "worktree" is the main checkout.
+export function legacyInplace(run) {
+  return run.isolation === "inplace";
+}
+
+// A delivery that has not finished: its process is still at it, or died with part of the files written.
+export function deliveryProblem(run) {
+  const state = deliveryState(run);
+  if (state === "active") return stopRun("delivery_in_progress", step.status(run.id, "Shows whether the delivery finished."), run);
+  if (state !== "stopped") return null;
+  return { code: 8, body: { error: "delivery_incomplete", ...partialDelivery(run), run, next_action: [
+    step.status(run.id, "First show files and applied to the user. Once files have the delivered content (as in the run worktree), or applied are back to what they were, this command closes the delivery."),
+    step.discard(run.id)] } };
+}
+
+// The run cannot be used, whatever its executor is doing: an old run in the main checkout or a delivery that
+// has not finished.
+export function unusableRun(run) {
+  if (legacyInplace(run)) return stopRun("new_plan_required", step.plan("This run was made in the main checkout, a removed mode: check the local work and create a new plan."), run, "Old run in the main checkout: only status and cleanup accept it.");
+  return deliveryProblem(run);
+}
+
+// What stops every command that uses the work of a run. Writing the run checks the delivery again.
+export function blockedRun(run) {
+  return runningState(run) === "active" ? stopRun("run_still_running", step.wait(run.id), run) : unusableRun(run);
+}
+
+const asNext = (steps) => (steps.length === 1 ? steps[0] : steps);
+
+// Another attempt or, when it would be refused (no attempts left, or the executor at its usage limit), what
+// can be done with the diff left in the worktree. Always a list.
+export function retrySteps(run, why) {
+  const { remaining } = budget(run.repo, run);
+  if (remaining && !blockingPool(run.executor, run.model)) return [step.retry(run.id, why)];
+  const kept = run.files_changed?.length;
+  return [
+    ...(kept ? [step.verify(run.id, "No other attempt is possible now. Checks the diff left in the worktree, as it is or after you fix it there.")] : []),
+    step.discard(run.id, `${kept ? "Or discards the worktree with its diff: show it to the user and run this only with their approval." : "The worktree has no diff to use."}${remaining ? " Then a new plan with the same task_key can use another executor." : ""}`),
+  ];
+}
+
+export const retryNext = (run, why) => asNext(retrySteps(run, why));
+
 export function pending(run, diff, stage) {
   if (!run.plan_id || !run.acceptance?.length) return stopRun("new_plan_required", step.plan(), run);
-  if (runningState(run) === "active") return stopRun("run_still_running", step.wait(run.id), run);
-  // termination says how the executor stopped; the status also covers what verification found.
-  if (!run.writes_used || !(run.native || ["completed", "interrupted", "cancelled"].includes(run.termination))) {
-    return stopRun("execution_required", step.retry(run.id, "Executes the task in the worktree already prepared."), run);
-  }
+  const blocked = blockedRun(run);
+  if (blocked) return blocked;
+  // termination says how the executor stopped; the status also covers what verification found. One that
+  // stopped badly (time limit, usage limit, error) may still have left the work done.
+  const ended = run.native || ["completed", "interrupted", "cancelled"].includes(run.termination) || (run.termination && diff.paths.length > 0);
+  if (!run.writes_used || !ended) return stopRun("execution_required", retryNext(run, "Executes the task in the worktree already prepared."), run);
   const guard = guardStatus(run);
   if (!guard.ok || run.status === "guard_failed") return guardFailed(run, guard);
   if (run.collected_hash !== diff.diff_hash) return stopRun("collect_pending", step.verify(run.id), run);
   const tampered = tamperError(run, diff);
   if (tampered) {
-    const undo = step.retry(run.id, "The executor receives the list in files to undo the change.");
-    const next_action = { hidden_test_leaked: step.discard(run.id), tests_tampered: undo,
-      acceptance_tampered: [undo, next(`amend --run ${run.id} ${tampered.files.map((file) => `--allow-path ${quote(file)}`).join(" ")}`, "If the change is legitimate, proposes adding the exact path to the scope.")] }[tampered.error];
+    const undo = retrySteps(run, "The executor receives the list in files to undo the change.");
+    const next_action = { hidden_test_leaked: step.discard(run.id), tests_tampered: asNext(undo),
+      acceptance_tampered: [...undo, next(`amend --run ${run.id} ${tampered.files.map((file) => `--allow-path ${quote(file)}`).join(" ")}`, "If the change is legitimate, proposes adding the exact path to the scope.")] }[tampered.error];
     return { code: 8, body: { ...tampered, next_action, run } };
   }
   const scope = scopeError(run, diff.paths);
-  if (scope === "empty_diff") return stopRun(scope, step.retry(run.id), run);
+  if (scope === "empty_diff") return stopRun(scope, retryNext(run), run);
   if (scope) {
     const files = diff.paths.filter((file) => scopeError(run, [file]));
     return { code: 8, body: { error: scope, message: `${MESSAGES[scope]} Fix the diff within the approved scope or propose extending it.`, files, next_action: [step.verify(run.id, "After removing from the diff what is in files."),
@@ -139,17 +186,24 @@ export function independenceWarning(run) {
 // Next step of a run, shown in status. A closed run has no next step.
 export function nextAction(run) {
   if (run.status === "cleaned") return undefined;
+  const unfinished = unusableRun(run);
+  if (unfinished) return unfinished.body.next_action;
   if (!run.plan_id) return step.plan("Old run without a plan: check the local work and create a new plan.");
   if (runningState(run) === "active") return step.wait(run.id);
   if (run.status === "delivered") return step.cleanup(run.id, AFTER_DELIVERY);
   const guard = guardStatus(run);
   if (!guard.ok) return guardNext(run, guard);
   if (run.status === "handoff") return handoffNext(run);
+  // The change that blocked the guard is gone: verify brings back the status from before it.
+  if (run.status === "guard_failed") return step.verify(run.id, "The guard passes again: checks the current diff.");
   if (!run.writes_used) return step.retry(run.id, "Executes the task in the worktree already prepared.");
-  if (["limited", "timeout", "cancelled"].includes(run.status) || (run.status === "failed" && run.termination !== "completed")) {
-    return step.retry(run.id, "Check the partial diff before retrying in the same worktree.");
+  if (["limited", "timeout", "cancelled", "needs_auth", "unavailable"].includes(run.status) || (run.status === "failed" && run.termination !== "completed")) {
+    const steps = retrySteps(run, "Check the partial diff before retrying in the same worktree.");
+    // The diff may be good even though the executor stopped badly.
+    if (steps[0].command === step.retry(run.id).command && run.files_changed?.length) steps.push(step.verify(run.id, "Or uses the diff left in the worktree."));
+    return asNext(steps);
   }
-  if (run.status === "failed" && failedChecks(run).length) return step.retry(run.id);
+  if (run.status === "failed" && failedChecks(run).length) return retryNext(run);
   const diff = computeDiffHash(run);
   return pending(run, diff, "delivery")?.body.next_action ||
     (run.verdict?.accepted && boundTo(run.verdict, run, diff) ? step.deliver(run.id) : step.decide(run.id));

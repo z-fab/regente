@@ -3,7 +3,7 @@ import { classifyCleanup, removeRunWorktree } from "./cleanup.mjs";
 import { repoTop } from "./git.mjs";
 import { groupProblem, refuseSiblings } from "./group.mjs";
 import { ackRequired, guardStatus } from "./guard.mjs";
-import { AFTER_DELIVERY, independenceWarning, interruptedRun, pending, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
+import { AFTER_DELIVERY, blockedRun, independenceWarning, interruptedRun, pending, retrySteps, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
 import { fail, step } from "./output.mjs";
 import { readRun, withLock } from "./state.mjs";
 import { verify } from "./verify.mjs";
@@ -15,7 +15,9 @@ import { boundTo, computeDiffHash } from "./workspace.mjs";
 // --cleanup, it only gives the command.
 function withCleanup(repo, run, opts, result) {
   const state = classifyCleanup(repo, run);
-  if (!state.safe_to_clean || state.state !== "delivered") return result;
+  if (state.state !== "delivered") {
+    return opts.cleanup === true ? { code: 8, body: { error: "discard_required", message: `${state.reason} Nothing was removed.`, state: state.state, run, next_action: step.discard(run.id) } } : result;
+  }
   if (opts.cleanup !== true) {
     result.body.cleanup = { safe: true, state: state.state, command: step.cleanup(run.id).command };
     return result;
@@ -43,7 +45,8 @@ function finishRun(opts) {
   if (opts.accepted !== undefined && !["yes", "no"].includes(opts.accepted)) fail("invalid_arguments", "--accepted yes or no.", { flag: "--accepted" });
   if (opts.accepted === "no") return recordVerdict(opts);
   let run = readRun(repo, opts.run);
-  if (runningState(run) === "active") return stopRun("run_still_running", step.wait(run.id), run);
+  const blocked = blockedRun(run);
+  if (blocked) return blocked;
   if (run.status === "cleaned") return { code: 0, body: { run, message: "Run closed: the worktree is already gone." } };
   if (run.status === "delivered") {
     return withCleanup(repo, run, opts, { code: 0, body: { delivered: run.delivered, run,
@@ -68,12 +71,16 @@ function finishRun(opts) {
 // main checkout changed outside the scope.
 function recordVerdict(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
+  const { group } = readRun(repo, opts.run);
+  // One choice at a time in best-of-n: two acceptances at once would refuse each other.
+  return opts.accepted === "yes" && group ? withLock(repo, () => decide(repo, opts), `group-${group}.lock`) : decide(repo, opts);
+}
+
+function decide(repo, opts) {
   const initialRun = readRun(repo, opts.run);
-  const execution = runningState(initialRun);
-  const run = execution === "interrupted" ? interruptedRun(initialRun) : initialRun;
-  if (execution === "active") {
-    return stopRun("run_still_running", step.wait(run.id), run);
-  }
+  const blocked = blockedRun(initialRun);
+  if (blocked) return blocked;
+  const run = runningState(initialRun) === "interrupted" ? interruptedRun(initialRun) : initialRun;
   const diff = computeDiffHash(run);
   if (run.diff_hash && run.diff_hash !== diff.diff_hash) {
     return { code: 8, body: { error: "diff_changed_since_collect", expected: run.diff_hash, actual: diff.diff_hash, next_action: step.verify(run.id) } };
@@ -83,10 +90,10 @@ function recordVerdict(opts) {
   if (accepted) {
     const problem = pending({ ...run, review_notes: opts.notes }, diff, "verdict");
     if (problem) return problem;
-    const blocked = groupProblem(repo, run);
-    if (blocked) return blocked;
+    const taken = groupProblem(repo, run);
+    if (taken) return taken;
     const guard = guardStatus(run);
-    const ack = ackRequired(run, guard, opts.ack);
+    const ack = ackRequired(run, guard, opts.ack, opts.notes);
     if (ack) return ack;
     ackHash = guard.ack_hash;
   }
@@ -110,5 +117,5 @@ function recordVerdict(opts) {
   const refused = accepted && run.group ? refuseSiblings(repo, saved) : [];
   return { code: 0, body: { run: saved, ...(refused.length ? { refused } : {}), ...(accepted
     ? { next_action: step.deliver(saved.id) }
-    : { next_action: [step.retry(saved.id, "To fix it in the same worktree: the executor receives the rejection note."), step.cleanup(saved.id, "To close it: removes the refused worktree and branch.")] }) } };
+    : { next_action: [...retrySteps(saved, "To fix it in the same worktree: the executor receives the rejection note."), step.cleanup(saved.id, "To close it: removes the refused worktree and branch.")] }) } };
 }

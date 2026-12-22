@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { repoTop } from "./git.mjs";
 import { guardStatus } from "./guard.mjs";
 import { closeJob, poll, settle } from "./jobs.mjs";
-import { handoffNext, nextAction, runningState, runWarnings, stopRun } from "./lifecycle.mjs";
+import { handoffNext, nextAction, retrySteps, runningState, runWarnings, stopRun } from "./lifecycle.mjs";
 import { errorResult, fail, MESSAGES, next, step } from "./output.mjs";
 import { readRun, runPath, runsFor, updateRun, validId } from "./state.mjs";
 import { jobActive, jobsFor, killSupervised, readJob, withJobLock } from "./supervisor.mjs";
@@ -64,7 +64,7 @@ export function groupStatus(repo, group) {
   const next_action = chosen ? nextAction(chosen.run)
     : eligible.length > 1 ? eligible.map((id) => step.review(id, "More than one candidate passed: review each one, read the diffs and accept one with finish, which refuses the others."))
     : eligible.length ? nextAction(members.find((item) => item.id === eligible[0]).run)
-    : [...members.filter((item) => item.run && !["cleaned", "delivered"].includes(item.run.status)).map((item) => step.retry(item.id)), step.plan("Or create the plan again, with what the ranking showed.")];
+    : [...members.filter((item) => item.run && !["cleaned", "delivered"].includes(item.run.status)).flatMap((item) => retrySteps(item.run)), step.plan("Or create the plan again, with what the ranking showed.")];
   return { code: 0, body: { ...body, ranking, next_action } };
 }
 
@@ -87,21 +87,19 @@ export function groupProblem(repo, run) {
     return stopRun("group_still_running", [step.waitGroup(run.group), release], run);
   }
   const delivered = others.find((item) => item.run?.delivered);
-  return delivered ? stopRun("group_already_delivered", step.refuse(run.id, `Candidate ${delivered.id} was already delivered: refuse this one.`), run) : null;
+  if (delivered) return stopRun("group_already_delivered", step.refuse(run.id, `Candidate ${delivered.id} was already delivered: refuse this one.`), run);
+  const chosen = others.find((item) => item.run?.verdict?.accepted && item.run.status !== "cleaned");
+  return chosen ? stopRun("group_already_accepted", [step.status(chosen.id, "Shows the next step of the accepted candidate."), step.refuse(chosen.id, "To switch: refuse the accepted candidate and then accept this one.")], run) : null;
 }
 
+// The refusal covers the diff already collected: work done in the worktree after that was not judged, and
+// keeps it out of the automatic cleanup.
 export function refuseSiblings(repo, run) {
   const refused = [];
   for (const { id, run: other } of groupMembers(repo, run.group)) {
     if (id === run.id || !other || other.status === "cleaned" || other.verdict?.accepted === false) continue;
-    let diff = null;
-    try {
-      diff = computeDiffHash(other);
-    } catch {
-      // Untrusted worktree: its cleanup requires --discard.
-    }
-    updateRun(repo, id, (current) => ({ ...current, ...(diff && { diff_hash: diff.diff_hash, files_changed: diff.files_changed }),
-      verdict: { accepted: false, plan_id: current.plan_id, base_sha: current.base_sha, diff_hash: diff?.diff_hash ?? null,
+    updateRun(repo, id, (current) => ({ ...current,
+      verdict: { accepted: false, plan_id: current.plan_id, base_sha: current.base_sha, diff_hash: current.diff_hash ?? null,
         notes: `Refused automatically: ${run.id} was accepted in best-of-n ${run.group}.`, at: new Date().toISOString() } }));
     refused.push(id);
   }

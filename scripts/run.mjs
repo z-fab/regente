@@ -13,9 +13,9 @@ import { dirtySplit, guardFailed, guardStatus, mainChangesNote, snapshot, snapsh
 import { assertFlag } from "./input.mjs";
 import { finishJob, settle } from "./jobs.mjs";
 import { suggestKondo } from "./kondo.mjs";
-import { agentConfigChanges, budget, handoffNext, interruptedRun, runningState, stopRun, untrackedAgentConfig } from "./lifecycle.mjs";
+import { agentConfigChanges, blockedRun, budget, handoffNext, interruptedRun, nextAction, retryNext, retrySteps, runningState, stopRun, unusableRun, untrackedAgentConfig } from "./lifecycle.mjs";
 import { blockingPool, detectAuth, detectLimit, markLimited, modelFailure } from "./limits.mjs";
-import { complete, errorResult, fail, MESSAGES, next, step } from "./output.mjs";
+import { complete, errorResult, fail, next, step } from "./output.mjs";
 import { readPlan } from "./plan.mjs";
 import { active, phase, runBounded, supervising } from "./process.mjs";
 import { feedbackOf, promptFor, TAKE_FEEDBACK } from "./prompt.mjs";
@@ -51,7 +51,9 @@ function checkPrepare(top, task) {
   if (base !== resolveSha(top, "HEAD")) fail("base_changed", "The base changed. Create the plan again for HEAD.");
   for (const previous of runsFor(top).filter(r => r.task_key === task.task_key && r.status !== "cleaned" && r.executor !== task.executor && !(task.group && r.group === task.group))) {
     if (runningState(previous) || computeDiffHash(previous).paths.length) {
-      fail("previous_work_pending", "This task has earlier work. Resume " + previous.id + " before switching executors.", { run: previous.id, next_action: step.retry(previous.id) });
+      const done = previous.status === "delivered" || previous.verdict?.accepted === false;
+      fail("previous_work_pending", `This task has earlier work in ${previous.id}. Finish or clean it up before switching executors.`, { run: previous.id,
+        next_action: runningState(previous) === "active" ? step.wait(previous.id) : done ? step.cleanup(previous.id) : [...retrySteps(previous).filter((item) => item.command === step.retry(previous.id).command), step.verify(previous.id, "Uses the diff left in the worktree."), step.discard(previous.id)] });
     }
   }
   const worktree = path.join(runWorktreesDir(top), task.id);
@@ -187,11 +189,13 @@ function handoff(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   return withLock(repo, () => {
     const run = readRun(repo, opts.run);
+    const blocked = blockedRun(run);
+    if (blocked) return blocked;
     if (!run.plan_id || run.executor !== "claude" || !STARTABLE.has(run.status)) {
       return stopRun("write_not_allowed", step.status(run.id), run);
     }
     const quota = budget(repo, run);
-    if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota, run } };
+    if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota, next_action: retryNext(run), run } };
     const file = path.join(repoKey(repo).dir, "handoffs", `${run.id}.md`);
     ensureDir(path.dirname(file));
     fs.writeFileSync(file, handoffPrompt(run, file), { mode: 0o600 });
@@ -212,6 +216,8 @@ function reserve(repo, id, snapshot, command) {
     if (snapshot && hash(current) !== snapshot) return stopRun("run_changed_since_snapshot", step.status(current.id), current);
     const before = hash(current);
     if (!current.plan_id) return stopRun("new_plan_required", step.plan(), current);
+    const unusable = unusableRun(current);
+    if (unusable) return unusable;
     if (current.status === "running") {
       if (pidAlive(current.dispatcher_pid, current.dispatcher_stamp) !== false || pidAlive(current.pid, current.pid_stamp) !== false) {
         return { code: 2, body: { error: "already_running", pid: current.pid, next_action: step.wait(current.id), run: current } };
@@ -223,10 +229,10 @@ function reserve(repo, id, snapshot, command) {
     }
     const blocked = blockingPool(current.executor, current.model);
     if (blocked) {
-      return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, resets_at: blocked.pool.until, message: `${MESSAGES.pool_limited} Check the diff before planning another run with the same task_key and another executor.`, run: current } };
+      return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, resets_at: blocked.pool.until, next_action: retryNext(current), run: current } };
     }
     const quota = budget(repo, current);
-    if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota } };
+    if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota, next_action: retryNext(current) } };
     // Cursor (--trust) and agy load agent config from the directory. In a worktree another executor already
     // changed, that config may have come from it.
     if (["cursor", "antigravity", "claude"].includes(current.executor) && current.status !== "prepared") {
@@ -384,7 +390,7 @@ function finishExecution(repo, run, result) {
       accepted: false,
       guard_ok: guardOk,
       ...mainChangesNote(guard),
-      ...(guardOk ? {} : { ...guardFailed(saved, guard).body }),
+      ...(guardOk ? (code ? { next_action: nextAction(saved) } : {}) : guardFailed(saved, guard).body),
       log_stdout: saved.log_stdout,
       log_stderr: saved.log_stderr,
     },
@@ -443,6 +449,8 @@ export async function launch(opts) {
     return result;
   }
   if (again) {
+    const unusable = unusableRun(task);
+    if (unusable) return unusable;
     const preflight = reserve(repo, id);
     if (!preflight.snapshot) return preflight;
   }

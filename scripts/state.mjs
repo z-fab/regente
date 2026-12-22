@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { repoTop } from "./git.mjs";
-import { fail } from "./output.mjs";
+import { fail, step } from "./output.mjs";
 
 export function stateRoot() {
   const legacy = path.join(os.homedir(), ".claude", "orchestrator-state");
@@ -131,6 +131,15 @@ function currentRun(file) {
 
 const runLock = (id) => `run-${id}.lock`;
 
+// While a delivery has its intention recorded, only its own process writes the run. Once it is dead, a write
+// must close the intention: otherwise what is in the main checkout would lose its only record.
+function assertNotDelivering(current, next) {
+  const item = current?.delivering;
+  if (!item || (item.pid === process.pid && item.stamp === dispatcherStamp)) return;
+  const live = pidAlive(item.pid, item.stamp) !== false;
+  if (live || next.delivering) fail(live ? "delivery_in_progress" : "delivery_incomplete", undefined, { exit: 8, next_action: step.status(next.id) });
+}
+
 // Every run write goes through here: under the run lock and only if nobody wrote since the read (the
 // object's `rev` is the file's). Otherwise it refuses instead of losing the other change.
 export function writeRun(repo, run) {
@@ -141,6 +150,7 @@ export function writeRun(repo, run) {
     if ((run.rev ?? 0) !== actual) {
       fail("run_changed_since_snapshot", `Run ${run.id} changed since it was read (version ${run.rev ?? 0}, current ${actual}). Read the state again and retry.`, { exit: 8 });
     }
+    assertNotDelivering(current, run);
     return persistRun(file, run, actual);
   }, runLock(run.id));
 }
@@ -152,7 +162,9 @@ export function updateRun(repo, id, change) {
     const current = currentRun(file);
     if (!current) fail("run_not_found", `Run not found: ${id}`, { run: id });
     const next = change(current);
-    return next ? persistRun(file, next, current.rev ?? 0) : current;
+    if (!next) return current;
+    assertNotDelivering(current, next);
+    return persistRun(file, next, current.rev ?? 0);
   }, runLock(id));
 }
 

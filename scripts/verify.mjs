@@ -3,7 +3,7 @@ import path from "node:path";
 import { authoredCriteria, runCriteria, storeTests } from "./acceptance.mjs";
 import { checkTask, checkTimeoutSec, overlapsScope, runChecks, sandboxFailed } from "./checks.mjs";
 import { guardFailed, guardStatus, mainChangesNote, statusBeforeGuard } from "./guard.mjs";
-import { authoredWarnings, independenceWarning, interruptedRun, pending, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
+import { authoredWarnings, blockedRun, independenceWarning, interruptedRun, pending, retryNext, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
 import { fail, step } from "./output.mjs";
 import { readRun } from "./state.mjs";
 import { boundTo, computeDiffHash, resetLinkCaches, trustedGitDir } from "./workspace.mjs";
@@ -59,7 +59,8 @@ function collect(opts) {
 function attachTests(repo, run, fromId) {
   if (typeof fromId !== "string" || fromId === run.id) fail("invalid_arguments", "--with-tests-from requires the id of the run that wrote the tests.", { flag: "--with-tests-from" });
   const from = readRun(repo, fromId);
-  if (runningState(from) === "active") return stopRun("run_still_running", step.wait(from.id), from);
+  const blocked = blockedRun(from);
+  if (blocked) return blocked;
   const diff = computeDiffHash(from);
   if (!from.verification?.passed || !boundTo(from.verification, from, diff)) return stopRun("tests_run_not_verified", step.verify(from.id), from);
   const files = diff.paths.filter((file) => fs.lstatSync(path.join(from.worktree, file), { throwIfNoEntry: false })?.isFile());
@@ -84,7 +85,8 @@ export function verify(opts) {
 function verifyRun(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const initial = readRun(repo, opts.run);
-  if (runningState(initial) === "active") return stopRun("run_still_running", step.wait(initial.id), initial);
+  const blocked = blockedRun(initial);
+  if (blocked) return blocked;
   if (opts["with-tests-from"] !== undefined) {
     const refused = attachTests(repo, initial, opts["with-tests-from"]);
     if (refused) return refused;
@@ -129,7 +131,7 @@ function verifyRun(opts) {
     return { code: 8, body: { error: "verification_mutated", mutated, ...(guardAfter.ok ? {} : { main_changed: guardAfter.blocking }),
       next_action: step.verify(saved.id), run: saved } };
   }
-  if (!passed) return stopRun("checks_failed", step.retry(saved.id, "Retries in the same worktree: the executor receives the failed acceptance criteria."), saved);
+  if (!passed) return stopRun("checks_failed", retryNext(saved, "Retries in the same worktree: the executor receives the failed acceptance criteria."), saved);
   const missing = pending(saved, diff, "delivery");
   const warning = !missing && independenceWarning(saved);
   return { code: 0, body: { run: saved, verification, accepted: false, guard_ok: true, ...mainChangesNote(guardAfter),

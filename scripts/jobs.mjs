@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import { settleDelivery } from "./delivery.mjs";
 import { sessionIdFrom } from "./executors.mjs";
-import { interruptedRun } from "./lifecycle.mjs";
+import { interruptedRun, retrySteps } from "./lifecycle.mjs";
 import { complete, fail, MESSAGES, next, step } from "./output.mjs";
 import { dropBoxes, readRun, readText, runPath, updateRun } from "./state.mjs";
 import { jobDead, killSupervised, readJob, withJobLock, writeJob } from "./supervisor.mjs";
@@ -35,16 +36,17 @@ export function closeJob(repo, job, status) {
     removeCreatedWorktree(repo, job.worktree, `regente/${job.id}`);
   }
   const next_action = run
-    ? [step.verify(run.id, "Uses the partial diff left in the worktree."), step.retry(run.id), step.discard(run.id)]
+    ? [step.verify(run.id, "Uses the partial diff left in the worktree."), ...retrySteps(run).filter((item) => item.command === step.retry(run.id).command), step.discard(run.id)]
     : next(`run --approved ${job.approved}`, "It stopped during prepare and the worktree is gone: the same plan can be repeated.");
   const body = { run: run || { id: job.id, status }, next_action };
   finishJob(repo, job, { code: 8, body: { error: status, message: MESSAGES[status], ...body } });
   return body;
 }
 
-// A supervisor that died without closing its record: stops what is left of it and marks interrupted. Runs
-// at the start of every command that takes --run.
+// A supervisor that died without closing its record: stops what is left of it and marks interrupted; a
+// delivery that died midway: closes it. Runs at the start of every command that takes --run.
 export function settle(repo, id) {
+  settleDelivery(repo, id);
   if (!jobDead(readJob(repo, id))) return;
   withJobLock(repo, id, () => {
     const job = readJob(repo, id);
