@@ -1,5 +1,6 @@
 {
   "name": "regente",
-  "version": "0.11.1",
-  "description": "Delega tarefas entre Claude, Cursor, Codex e Antigravity. Verifica o resultado na worktree e resume a entrega no chat."
+  "version": "1.0.0",
+  "license": "MIT",
+  "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it only after your approval."
 }

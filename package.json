@@ -1,0 +1,19 @@
+{
+  "name": "regente",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it only after your approval.",
+  "license": "MIT",
+  "author": "Fabricio Zillig",
+  "repository": "github:z-fab/regente",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "regente": "scripts/dispatch.mjs"
+  },
+  "scripts": {
+    "test": "node --test scripts/*.test.mjs"
+  }
+}

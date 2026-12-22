@@ -4,17 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const visual = ["antigravity", "codex", "claude", "cursor"];
-const routes = {
-  fast: ["cursor", "antigravity", "claude", "codex"],
-  balanced: ["cursor", "claude", "antigravity", "codex"],
-  deep: ["claude", "codex", "antigravity", "cursor"],
-  visual, vision: visual, review: visual,
-};
-const levels = ["low", "medium", "high", "xhigh", "max"];
+export const EXECUTORS = ["claude", "codex", "cursor", "antigravity"];
+export const LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const suffix = /-(low|medium|high|xhigh|max)(?:-fast)?$/;
-const excluded = /\b(?:fast|premium|credits?|paid|unavailable|orchestrator|disabled|legacy|deprecated)\b/i;
+const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
+// The coordinator's harness: used for the native handoff and to avoid recursion; it excludes no executor.
 export function origin(env = process.env) {
   if (env.CLAUDECODE === "1") return "claude";
   if (env.CURSOR_AGENT || env.CURSOR_TRACE_ID) return "cursor";
@@ -23,38 +18,54 @@ export function origin(env = process.env) {
   return null;
 }
 
-function profileFor(role, profile) {
-  const key = profile ?? ({ explore: "fast", ui: "visual", polish: "visual", review: "review" }[role] || "balanced");
-  if (typeof key !== "string" || !Object.hasOwn(routes, key)) throw new Error("Perfil inválido. Use " + Object.keys(routes).join(", "));
-  return key;
+export function validModel(id) {
+  return typeof id === "string" && MODEL_ID.test(id);
 }
 
-export function choices(role, profile) {
-  return [...routes[profileFor(role, profile)]];
-}
+// Family from the vendor in the model id, not from the executor: a Cursor with grok and gpt has a
+// cross review on its own. Without a recognizable vendor (or without a model, on the CLI default), the
+// family is presumed from the executor and blocks nothing.
+const SINGLE_VENDOR = { codex: "openai", claude: "anthropic" };
 
 export function familyOf(executor, model) {
-  if (executor === "codex" && (model == null || /^(?:gpt|codex|o\d+)(?:-|$)/.test(model))) return "openai";
-  if (executor === "claude" && /^(?:claude|haiku|sonnet|opus|fable)(?:-|$)/.test(model)) return "anthropic";
-  if (executor === "antigravity" && /^gemini-/.test(model)) return "google";
-  if (executor === "cursor" && /^grok-/.test(model)) return "xai";
-  if (executor === "cursor" && /^composer(?:-|$)/.test(model)) return "cursor";
-  return null;
+  const id = String(model || "").toLowerCase();
+  const vendor = /^(?:gpt|o\d+|codex)(?:[-.]|$)/.test(id) ? "openai"
+    : /^(?:claude|opus|sonnet|haiku|fable)(?:[-.]|$)/.test(id) ? "anthropic"
+    : /^gemini(?:[-.]|$)/.test(id) ? "google"
+    : /^grok(?:[-.]|$)/.test(id) ? "xai" : null;
+  if (vendor) return { family: vendor, presumed: false };
+  // Codex and Claude run only their own vendor's models: without a model (CLI default) the family is certain.
+  if (!id && SINGLE_VENDOR[executor]) return { family: SINGLE_VENDOR[executor], presumed: false };
+  return { family: `${executor}?`, presumed: true };
 }
 
-// Na escolha explícita, o provedor valida a disponibilidade. Família sem
-// mapeamento permanece nula e não habilita revisão cruzada.
-function explicitModel(executor, id) {
-  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9._-]{0,127}$/.test(id)) return false;
-  if (executor === "antigravity" && /^(?:claude|gpt-oss)(?:-|$)/.test(id)) return false;
-  return !excluded.test(executor === "cursor" ? id.replace(/-fast$/, "") : id);
+// Id without the effort suffix, only in executors that put the effort in the name (grok-4.7-high -> grok-4.7
+// in Cursor, gemini-4-neon-high -> gemini-4-neon in Antigravity). In the others, -max is part of the id.
+const nameEffort = /-(low|medium|high|xhigh)$/;
+export function baseModel(id, executor) {
+  if (executor === "cursor") return String(id).replace(/-fast$/, "").replace(nameEffort, "");
+  if (executor === "antigravity") return String(id).replace(nameEffort, "");
+  return String(id);
 }
 
-function eligible(executor, id) {
-  return typeof id === "string" && /^[a-z0-9][a-z0-9.-]{0,127}$/.test(id) && !excluded.test(id) && familyOf(executor, id);
+// Independence level of a review relative to the author. When the same CLI said which model it used on both
+// sides, that counts, not the requested one. A model that is unknown on one side (CLI default) may be the
+// same as the other: in the same executor or family, it proves nothing and gets the lowest level.
+export function independence(author, reviewer) {
+  const sameExecutor = author.executor === reviewer.executor;
+  const effective = sameExecutor && author.effective_model && reviewer.effective_model;
+  const [am, rm] = [author, reviewer].map((spec) => (effective ? spec.effective_model : spec.model));
+  const a = familyOf(author.executor, am);
+  const r = familyOf(reviewer.executor, rm);
+  if (!a.presumed && !r.presumed && a.family !== r.family) return "cross_family";
+  const sameModel = am && rm ? baseModel(am, author.executor) === baseModel(rm, reviewer.executor)
+    : sameExecutor || (!a.presumed && !r.presumed);
+  return sameModel ? "same_model_clean_context" : "same_family_other_model";
 }
 
-// Cache apenas durante a chamada do dispatcher. Não persiste preferências nem credenciais.
+export const INDEPENDENCE = ["same_model_clean_context", "same_family_other_model", "cross_family"];
+
+// Cached only during the dispatcher call. Preferences and credentials are not persisted.
 const catalogs = new Map();
 export function discover(executor, bin) {
   if (!bin || !["cursor", "antigravity"].includes(executor)) return [];
@@ -62,9 +73,8 @@ export function discover(executor, bin) {
   if (!catalogs.has(key)) {
     const { status, stdout } = spawnSync(bin, ["models"], { encoding: "utf8", timeout: 5000, killSignal: "SIGKILL" });
     const lines = status === 0 ? stripVTControlCharacters(stdout).split(/\r?\n/) : [];
-    const ids = lines.filter(line => !excluded.test(line))
-      .map(line => line.match(/^[\s*•✓>-]*([a-z0-9][a-z0-9.-]*)(?=\s|:|$)/)?.[1])
-      .filter(id => eligible(executor, id));
+    const ids = lines.map(line => line.match(/^[\s*•✓>-]*([a-z0-9][a-z0-9.-]*)(?=\s|:|$)/)?.[1])
+      .filter(id => validModel(id) && /\d|-/.test(id));
     catalogs.set(key, [...new Set(ids)]);
   }
   return [...catalogs.get(key)];
@@ -81,112 +91,51 @@ export function agyModelId(model, effort = "medium") {
   return model + "-" + (model.endsWith("-carbon") && level === "xhigh" ? "high" : level);
 }
 
-export function resolveModel(task, bin) {
-  const { executor, role } = task;
-  const profile = profileFor(role, task.profile);
-  const strong = !["fast", "balanced"].includes(profile);
-  let effort = task.effort ?? (profile === "fast" ? "low" : strong ? "high" : "medium");
-  if (!levels.includes(effort)) throw new Error("Esforço inválido.");
-  let model = task.model;
-  if (model != null) {
-    if (!explicitModel(executor, model)) throw new Error("Modelo inválido ou não permitido para " + executor);
-  } else if (executor === "codex") {
-    model = null;
-  } else if (executor === "claude") {
-    model = profile === "fast" ? "haiku" : strong ? "opus" : "sonnet";
-  } else {
-    const ids = discover(executor, bin);
-    const level = effort === "max" ? "xhigh" : effort;
-    const preferred = executor === "cursor" ? (strong ? "xai" : "cursor") : "google";
-    const score = id => 2 * Number(familyOf(executor, id) === preferred) + Number(id.endsWith("-" + level));
-    // Em empate respeita a ordem da CLI, sem comparar versões como strings.
-    model = ids.sort((a, b) => score(b) - score(a))[0];
-    if (!model) throw new Error("Catálogo de " + executor + " indisponível ou sem modelo compatível. Escolha outro executor ou informe um modelo.");
-  }
-  if (executor === "cursor" || executor === "antigravity") {
-    const id = executor === "cursor" ? cursorModelId(model, effort) : agyModelId(model, effort);
-    effort = id.match(suffix)?.[1] ?? effort;
-  }
-  return { model, effort };
+// Model id that goes to the CLI: Cursor and Antigravity carry the effort in the name of some models.
+export function cliModel({ executor, model, effort }) {
+  if (executor === "cursor") return cursorModelId(model, effort || undefined);
+  if (executor === "antigravity") return agyModelId(model, effort || undefined);
+  return model;
 }
 
-// Claude não tem catálogo na CLI: os apelidos dela são estáveis.
-export const CLAUDE_MODELS = ["haiku", "sonnet", "opus", "fable"];
-// Reserva do Codex, só quando o catálogo dele não existe ou não abre.
-export const CODEX_KNOWN = ["gpt-6.3-astra", "gpt-6.2-sol"];
+// The effort the plan asks for is not always the one that runs: say when it is ignored or chosen by Regente.
+export function effortWarnings(spec) {
+  if (!["cursor", "antigravity"].includes(spec.executor)) return [];
+  const id = cliModel(spec);
+  const changed = Boolean(id) && id !== spec.model;
+  if (spec.effort && !changed) {
+    return [{ code: "effort_ignored", executor: spec.executor, model: spec.model, message: `effort ${spec.effort} has no effect on ${spec.executor}:${spec.model || "CLI default"}: ${suffix.test(spec.model || "") ? "the model id already carries the effort" : "Regente cannot pass the effort of this model"}.` }];
+  }
+  return changed && !spec.effort ? [{ code: "effort_assumed", executor: spec.executor, model: spec.model, message: `Without effort, ${spec.executor}:${spec.model} runs as ${id}. Give effort to choose another level.` }] : [];
+}
 
-// O Codex guarda o catálogo da conta em $CODEX_HOME/models_cache.json (padrão ~/.codex). Lê os
-// modelos visíveis; sem o arquivo, usa a reserva.
+// The Claude CLI aliases always point to the newest version of each line.
+export const CLAUDE_MODELS = ["opus", "sonnet", "haiku", "fable"];
+
+// Codex keeps the account catalog in $CODEX_HOME/models_cache.json (default ~/.codex).
 export function codexModels(env = process.env) {
   const home = env.CODEX_HOME || path.join(os.homedir(), ".codex");
   try {
     const data = JSON.parse(fs.readFileSync(path.join(home, "models_cache.json"), "utf8"));
     const ids = (Array.isArray(data.models) ? data.models : [])
-      .filter((m) => m && typeof m.slug === "string" && m.visibility !== "hide" && /^[a-z0-9][a-z0-9._-]*$/.test(m.slug))
+      .filter((m) => m && validModel(m.slug) && m.visibility !== "hide")
       .map((m) => m.slug);
     if (ids.length) return { ids, source: "codex_cache" };
   } catch {
-    // Sem catálogo legível: reserva.
+    // No readable catalog.
   }
-  return { ids: CODEX_KNOWN, source: "known" };
+  return { ids: [], source: "unavailable" };
 }
 
-// Versão numérica do id (gpt-6.3-astra -> [6, 3]; gpt-6-astra -> [6]), para achar o mais novo.
-function versionOf(id) {
-  const match = String(id).match(/-(\d+(?:\.\d+)*)(?:-|$)/);
-  return match ? match[1].split(".").map(Number) : [];
-}
-
-function newer(a, b) {
-  const va = versionOf(a), vb = versionOf(b);
-  for (let i = 0; i < Math.max(va.length, vb.length); i++) {
-    const d = (va[i] ?? 0) - (vb[i] ?? 0);
-    if (d) return d > 0;
+// Models available now in an installed executor, with the family of each one.
+export function modelsOf(executor, bin, env = process.env) {
+  if (!bin) return { models: [], source: "not_installed" };
+  let ids, source;
+  if (executor === "claude") ({ ids, source } = { ids: CLAUDE_MODELS, source: "claude_aliases" });
+  else if (executor === "codex") ({ ids, source } = codexModels(env));
+  else {
+    ids = [...new Set(discover(executor, bin).map((id) => baseModel(id, executor)))];
+    source = ids.length ? `${executor}_cli` : "unavailable";
   }
-  return false;
-}
-const VENDOR = new Set(["gpt", "gemini", "claude", "codex"]);
-
-// Id sem o sufixo de esforço do Cursor e do Antigravity (grok-4.7-high -> grok-4.7).
-export function baseModel(id) {
-  return String(id).replace(/-fast$/, "").replace(suffix, "");
-}
-
-// Apelido: a última palavra do id que não é número nem fabricante (gpt-6.2-astra -> astra,
-// grok-4.7 -> grok, gemini-4-neon -> neon).
-export function aliasOf(id) {
-  const words = baseModel(id).split("-").filter((w) => w && !/^\d/.test(w) && !VENDOR.has(w));
-  return words.length ? words[words.length - 1] : baseModel(id);
-}
-
-// Catálogo atual: Claude e Codex conhecidos, Cursor e Antigravity pela CLI.
-export function catalog(bins) {
-  const entries = [];
-  const add = (executor, id) => {
-    const model = baseModel(id);
-    if (entries.some((e) => e.executor === executor && e.model === model)) return;
-    entries.push({ executor, model, alias: aliasOf(model), family: familyOf(executor, model), available: Boolean(bins[executor]) });
-  };
-  for (const id of CLAUDE_MODELS) add("claude", id);
-  const codex = codexModels();
-  for (const id of codex.ids) add("codex", id);
-  for (const executor of ["cursor", "antigravity"]) for (const id of discover(executor, bins[executor])) add(executor, id);
-  // O apelido aponta para o modelo mais novo da família em cada executor; os outros só pelo id.
-  for (const entry of entries) {
-    entry.latest = !entries.some((other) => other !== entry && other.executor === entry.executor && other.alias === entry.alias && newer(other.model, entry.model));
-    if (entry.executor === "codex") entry.source = codex.source;
-  }
-  return entries;
-}
-
-// Resolve um nome dito pelo usuário (apelido ou id) para executor e modelo. Restrito ao executor,
-// se ele vier. Ambíguo ou desconhecido: erro com as opções.
-export function resolveAlias(name, entries, executor) {
-  const pool = executor ? entries.filter((e) => e.executor === executor) : entries;
-  const exact = pool.filter((e) => e.model === name);
-  const found = exact.length ? exact : pool.filter((e) => e.alias === name && e.latest !== false);
-  if (found.length === 1) return found[0];
-  const options = (found.length ? found : pool).map((e) => `${e.alias} (${e.executor}:${e.model})`).join(", ");
-  if (found.length > 1) throw new Error(`"${name}" é ambíguo: ${options}. Use executor:modelo.`);
-  throw new Error(`Modelo "${name}" desconhecido${executor ? " para " + executor : ""}. Opções: ${options}. Rode models para ver a lista.`);
+  return { models: ids.map((id) => ({ id, ...familyOf(executor, id) })), source };
 }
