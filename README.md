@@ -1,10 +1,28 @@
 # Regente
 
-[![CI](https://github.com/z-fab/regente/actions/workflows/ci.yml/badge.svg)](https://github.com/z-fab/regente/actions/workflows/ci.yml)
+[![CI](https://github.com/z-fab/regente/actions/workflows/ci.yml/badge.svg)](https://github.com/z-fab/regente/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-7E66BE)](LICENSE) ![Node.js 22+](https://img.shields.io/badge/node-22%2B-7E66BE)
 
-Regente lets your coding agent delegate work to other agents. It runs Claude, Codex, Cursor or Antigravity in an isolated git worktree, checks the result, and applies it to your checkout only after you approve.
+**Your coding agent conducts. Other agents play. Nothing reaches your code until it is verified and you approve.**
 
-You talk to your agent in the chat, in your language: "delegate the pagination fix and check the tests" or "ask two models about this decision". The agent shows you a plan, runs it, and sums up the result. You approve the plan and decide when to integrate.
+Regente ("conductor" in Portuguese) is a plugin that lets the agent you already use delegate work to Claude Code, Codex, Cursor or Antigravity. Each task runs in its own git worktree, has to pass the checks you agreed on, and lands in your checkout as an uncommitted patch.
+
+You only talk to your agent, in your language:
+
+> *"Delegate the pagination fix to Codex and check the tests."*
+>
+> *"Have another model review that change before you deliver it."*
+>
+> *"Ask two models which of these designs they would pick."*
+
+[Install](#install) · [How it works](#how-it-works) · [What you can do](#what-you-can-do) · [Example](#an-example) · [Limits](#what-it-does-not-protect-against) · [Documentation](#documentation)
+
+## Why use it
+
+- **"Done" means the checks passed.** Regente runs the agreed commands itself. An executor that only says it finished does not count.
+- **Your checkout stays yours.** Agents work in separate worktrees. Regente never commits, merges, pushes or deploys.
+- **A second pair of eyes.** Another model can review the diff, and has to when the change is risky.
+- **You choose who does what.** Regente never picks a model or provider on its own.
+- **Closing the session does not lose the work.** Runs continue in the background, and a retry starts from what failed.
 
 ## Requirements
 
@@ -38,19 +56,35 @@ The first time, the agent asks which harnesses you want to use, what must never 
 
 ## How it works
 
+```mermaid
+flowchart LR
+  A[Plan] -->|you approve| B[Run in a worktree]
+  B --> C[Verify]
+  C -->|failed| B
+  C -->|passed| D[Review]
+  D -->|rejected| B
+  D -->|accepted| E[Deliver]
+  E -->|you approve| F[Patch in your checkout]
+```
+
 1. **Plan.** A contract sets the goal, the executor, the paths it may change and the commands that must pass. Nothing is chosen for you: the executor comes from the contract or your config. You approve this exact plan.
 2. **Run.** The executor works in its own worktree, in a process that keeps going if your session ends. A retry sends it what failed.
 3. **Verify.** The approved commands run in a sandbox with no network and restricted writes. If the sandbox is not available, nothing passes.
 4. **Review.** Another model reviews the diff. This is mandatory for risky changes, and Regente records how independent the reviewer was.
 5. **Accept and deliver.** Regente tests the accepted patch on your current HEAD and then applies it to your checkout, with no commit and no staging. It never merges, pushes or deploys.
 
-It also supports:
-
-- **Tests the executor does not write**, visible or hidden. How well hidden tests stay hidden depends on each executor's sandbox: see the [limits](skills/regente/references/contract.md#limits).
-- **Best-of-n**: two or three models do the same task, and you pick one. It costs two to three times the usage.
-- **Questions** to one model or a panel, and visual reviews of screenshots.
-
 If something changes in your main checkout inside the task's scope, Regente blocks verification, review, acceptance and delivery. Other changes only need an acknowledgement.
+
+## What you can do
+
+| Ask for | What happens |
+| --- | --- |
+| A delegated task | One executor does it in a worktree, and it is verified and delivered as above. |
+| Parallel tasks | Independent tasks run at the same time. You are warned if two touch the same paths. |
+| A review of a delegated change | Another model reads the diff and reports findings, which your agent checks in the code. |
+| A second opinion | One model or a panel of up to three answers a question without editing code. It can also look at screenshots. |
+| Tests the executor does not write | You or your agent write them first, visible or hidden. How well hidden tests stay hidden depends on each executor's sandbox: see the [limits](skills/regente/references/contract.md#limits). |
+| Best-of-n | Two or three models do the same task and you pick one. It costs two to three times the usage. |
 
 ## An example
 
