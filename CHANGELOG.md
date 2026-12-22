@@ -44,6 +44,7 @@
 - A diff that touches the place of a hidden test must pass the criteria without it too. A criterion that makes a file executable gives `verification_mutated`.
 - Replacing a folder with a file no longer breaks `verify`.
 - A review by the model that made the change, with `risk: high`, suggests another model instead of the same review again.
+- An executor that exits without reading its input no longer ends the supervisor: the run reports the real error instead of `interrupted`.
 - `deliver` records its intention before it writes to the main checkout. A command that changes the run meanwhile stops the delivery before anything is applied, and one that died midway is recognized as delivered, cleared, or reported with its files (`delivery_incomplete`).
 - `deliver` checks the guard and the `--ack` again right before it applies, applies exactly what the criteria checked, and does not hold the repository during the setup and the criteria.
 - `cleanup` keeps a delivered worktree whose content is no longer in the main checkout nor in a commit (`delivery_lost`) and content that is only in the index (`staged_changes`). `cleanup --run` follows the same rule as `--merged`.

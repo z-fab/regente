@@ -62,6 +62,8 @@ export function runBounded(bin, args, { cwd, input, timeoutSec, stdoutFile, stde
     child.on("close", (code) => {
       finish(code ?? 1, false);
     });
+    // An executor may exit without reading its input (no login, for example): its exit code says why.
+    child.stdin.on("error", () => {});
     if (input) child.stdin.end(input);
     else child.stdin.end();
   });

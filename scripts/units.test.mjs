@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { uncitedHidden } from "./acceptance.mjs";
 import { checkSandbox, isolated } from "./checks.mjs";
 import { pidAlive, processStamp, processStart, startTicks } from "./state.mjs";
+import { runBounded } from "./process.mjs";
 import { killSupervised } from "./supervisor.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrors, schemaErrorsFromFile } from "./report.mjs";
@@ -198,4 +199,19 @@ for (let i = 0; i < 25; i += 1) killWholeGroup(spawnSync("sh", ["-c", "(sleep ${
   const left = spawnSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.endsWith(`sleep ${nap}`));
   for (const line of left) process.kill(Number.parseInt(line, 10), "SIGKILL");
   assert.deepEqual(left, []);
+});
+
+test("an executor that exits without reading its input does not take the supervisor down", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "regente-stdin-"));
+  try {
+    const files = { stdoutFile: path.join(dir, "out"), stderrFile: path.join(dir, "err") };
+    // The executor is gone before the input is written, as when it refuses to start.
+    const onPid = () => { spawnSync("sleep", ["0.3"]); };
+    for (const [bin, code] of [["true", 0], ["false", 1]]) {
+      const result = await runBounded(bin, [], { cwd: dir, input: "x".repeat(4 * 1024 * 1024), timeoutSec: 20, onPid, ...files });
+      assert.equal(result.code, code);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

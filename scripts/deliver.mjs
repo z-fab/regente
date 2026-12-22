@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { feedbackChecks, runCriteria } from "./acceptance.mjs";
 import { sandboxFailed } from "./checks.mjs";
-import { boxDrift, checkoutTree, deliveredRun, dropDeliveryBox, obstructed, patchOn, placeFiles, rawContent, stageFiles, stagingDir, unfaithful } from "./delivery.mjs";
+import { boxDrift, checkoutTree, deliveredRun, dropDeliveryBox, obstructed, patchOn, placeFiles, rawContent, stagedDrift, stageFiles, stagingDir, unfaithful } from "./delivery.mjs";
 import { repoTop, runGit } from "./git.mjs";
 import { ackRequired, guardFailed, guardStatus, snapshot, snapshotDiff } from "./guard.mjs";
 import { assertFlag } from "./input.mjs";
@@ -135,7 +135,7 @@ function deliverRun(repo, opts) {
     const delivered = { diff_hash: diff.diff_hash, head, patch_hash: crypto.createHash("sha256").update(made.patch).digest("hex"), files: diff.files_changed,
       checks: checks.map(({ argv, exit_code, duration_ms }) => ({ argv, exit_code, duration_ms })), at: new Date().toISOString(), after: made.content,
       ...(setupWrote ? { setup_wrote: setupWrote } : {}) };
-    return withLock(repo, () => integrate(repo, run, { box, head, acknowledged, raw, before: made.before, delivered }));
+    return withLock(repo, () => integrate(repo, run, { box, gitDir, head, acknowledged, raw, made, delivered }));
   } finally {
     unregister();
     drop();
@@ -147,7 +147,8 @@ const changedMeanwhile = (run) => stopRun("run_changed_since_snapshot", step.sta
 // Final step, under the repository lock: checks again what may have changed during the criteria, records the
 // intention, applies and records the result. The run must still be the one read at the start: a refusal, a
 // review or a verification made meanwhile stops the delivery before it touches the main checkout.
-function integrate(repo, run, { box, head, acknowledged, raw, before, delivered }) {
+function integrate(repo, run, { box, gitDir, head, acknowledged, raw, made, delivered }) {
+  const { before } = made;
   if (computeDiffHash(run).diff_hash !== delivered.diff_hash) return stopRun("diff_changed_since_acceptance", step.verify(run.id), run);
   if (resolveSha(repo, "HEAD") !== head) return stopRun("deliver_conflict", step.deliver(run.id, "Repeats the delivery on the new HEAD."), run, "The HEAD of the main checkout changed during the delivery. Nothing was applied.");
   const guard = guardStatus(run);
@@ -167,7 +168,12 @@ function integrate(repo, run, { box, head, acknowledged, raw, before, delivered 
   let keep = false;
   try {
     stageFiles(box, staging, before, after);
-    const intent = saveRunSnapshot(repo, run, { ...run, delivering: { pid: process.pid, stamp: dispatcherStamp, box, staging, before, ...delivered } });
+    const drift = stagedDrift(box, gitDir, staging, made);
+    if (drift.length) {
+      return { code: 8, body: { error: "deliver_setup_changed_files", head, files: drift, message: "The files in the list changed in the disposable worktree after the criteria started: setup.command may have left a process running. Nothing was applied.",
+        next_action: step.deliver(run.id, "Repeats the delivery after the setup stops leaving processes behind."), run } };
+    }
+    const intent = saveRunSnapshot(repo, run, { ...run, delivering: { pid: process.pid, stamp: dispatcherStamp, box, staging, raw, before, ...delivered } });
     if (!intent) return changedMeanwhile(run);
     try {
       placeFiles(repo, staging, raw, before, after);

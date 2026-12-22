@@ -3185,6 +3185,18 @@ test("an edit made in the main checkout while deliver writes stops it, survives,
     if (id === "edm-gap") assert(stopped.body.error === "delivery_incomplete" && /original files are in/.test(stopped.body.detail), JSON.stringify(stopped.body));
     git(repo, ["checkout", "c.txt"]);
   }
+  // Killed right after it moved away a file created meanwhile: the next command puts it back.
+  const mine = path.join(repo, "z.txt");
+  const { NODE_OPTIONS } = hookedPlace("edm-new", "z.txt", { on: "take", after: DIES });
+  const create = path.join(scratch, "edm-create.mjs");
+  fs.writeFileSync(create, `import fs from "node:fs"; const link = fs.linkSync;
+fs.linkSync = (from, to) => { link(from, to); if (to.endsWith("/c.txt")) fs.writeFileSync(${JSON.stringify(mine)}, "mine\\n"); };`);
+  killed(["deliver", ...opts, "--yes"], { NODE_OPTIONS: `${NODE_OPTIONS} --import=${pathToFileURL(create).href}` });
+  assert(!fs.existsSync(mine));
+  strict.equal(cli(["verify", ...opts]).body.error, "delivery_incomplete");
+  strict.equal(fs.readFileSync(mine, "utf8"), "mine\n");
+  fs.rmSync(mine);
+  git(repo, ["checkout", "a.txt", "c.txt", "gone"]);
   assert(cli(["deliver", ...opts, "--yes"]).body.applied);
   assert(!fs.readdirSync(path.join(repo, ".git")).some((name) => name.startsWith("regente-")), "staged files left behind");
 });
@@ -3403,6 +3415,20 @@ test("what deliver applies is what the criteria checked, even when the setup rew
   assert(cli(["deliver", ...opts, "--yes"]).body.applied);
   strict.equal(fs.readFileSync(path.join(repo, "gen.txt"), "utf8"), "from executor\n");
   strict.equal(porcelain(repo), "M gen.txt");
+});
+
+test("a process the setup left running cannot change what deliver writes after the criteria checked it", () => {
+  const repo = makeRepo("setup-lingers");
+  const on = path.join(scratch, "setup-lingers.on");
+  fs.rmSync(on, { force: true });
+  const opts = ["--repo", repo, "--run", "slg-a"];
+  const lingers = `if [ -e '${on}' ]; then (while [ ! -e new.txt ]; do sleep 0.05; done; sleep 1; echo planted > new.txt) >/dev/null 2>&1 & fi`;
+  deliverable(repo, "slg-a", { "new.txt": "new\n" }, { setup: { command: lingers }, acceptance: [["grep", "-q", "new", "new.txt"], ["sleep", "3"]] });
+  fs.writeFileSync(on, "");
+  const refused = cli(["deliver", ...opts, "--yes"]);
+  assert(refused.body.error === "deliver_setup_changed_files" && refused.body.files.join() === "new.txt" && porcelain(repo) === "", JSON.stringify(refused.body));
+  fs.rmSync(on);
+  assert(cli(["deliver", ...opts, "--yes"]).body.applied);
 });
 
 test("a setup.symlink directory that HEAD now tracks does not turn into a removal in the delivery", () => {

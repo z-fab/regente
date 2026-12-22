@@ -203,6 +203,20 @@ export function stageFiles(box, staging, before, after) {
   });
 }
 
+// Staged files that are not what the criteria checked: a process the setup left running may have changed the
+// disposable worktree after the first check. The staged copy must be equal to it, and it to the delivered tree.
+export function stagedDrift(box, gitDir, staging, made) {
+  const { before, content: after } = made;
+  const differs = written(before, after).filter((file, i) => {
+    if (!after[file]) return false;
+    const [a, b] = [path.join(staging, `new-${i}`), path.join(box, file)];
+    const [x, y] = [lstat(a), lstat(b)];
+    if (!y || x.isSymbolicLink() !== y.isSymbolicLink() || (x.mode & 0o111) !== (y.mode & 0o111)) return true;
+    return x.isSymbolicLink() ? fs.readlinkSync(a) !== fs.readlinkSync(b) : spawnSync("cmp", ["-s", a, b]).status !== 0;
+  });
+  return [...new Set([...differs, ...boxDrift(box, gitDir, made)])].sort();
+}
+
 // Copies a file or link to a path where nothing may exist.
 function putNew(from, dest) {
   if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), dest);
@@ -214,9 +228,12 @@ function take(from, dest) {
   try {
     fs.renameSync(from, dest);
   } catch (error) {
-    if (error.code !== "EXDEV") throw error; // The git dir is on another disk.
-    putNew(from, dest);
-    fs.unlinkSync(from);
+    if (error.code !== "EXDEV") throw error;
+    // The git dir is on another disk: out of its place first, so an edit saved meanwhile is not deleted.
+    const near = `${from}.regente-${crypto.randomBytes(3).toString("hex")}`;
+    fs.renameSync(from, near);
+    putNew(near, dest);
+    fs.unlinkSync(near);
   }
 }
 
@@ -266,10 +283,10 @@ export function placeFiles(top, staging, raw, before, after) {
       // Empty directories left where a file goes.
       if (lstat(at(file))?.isDirectory()) removeEmpty(at(file));
       fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+      const put = steady(contentHash(staging, `new-${i}`));
       enter(path.join(staging, `new-${i}`), at(file));
-      const put = contentHash(top, file);
       undo.push(() => {
-        if (contentHash(top, file) !== put) fail("deliver_conflict", `${file} was edited after it was delivered.`);
+        if (steady(contentHash(top, file)) !== put) fail("deliver_conflict", `${file} was edited after it was delivered.`);
         fs.unlinkSync(at(file));
       });
     });
@@ -286,6 +303,25 @@ export function placeFiles(top, staging, raw, before, after) {
 function removeEmpty(dir) {
   for (const name of fs.readdirSync(dir)) removeEmpty(path.join(dir, name));
   fs.rmdirSync(dir);
+}
+
+// The process may have died right after it moved away a file the user had just edited: that edit is only in
+// staging. It goes back if its place is free. True when one could not go back, so staging must stay.
+function returnEdits(run) {
+  const { staging, raw, before, after } = run.delivering;
+  if (!raw || !fs.existsSync(staging)) return false;
+  return written(before, after).filter((file, i) => {
+    const print = contentHash(staging, `old-${i}`);
+    if (print === "missing" || steady(print) === steady(raw[file])) return false;
+    const dest = path.join(repoTop(run.repo), file);
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      enter(path.join(staging, `old-${i}`), dest);
+      return false;
+    } catch {
+      return true;
+    }
+  }).length > 0;
 }
 
 export function dropStaging(run) {
@@ -305,7 +341,7 @@ export function deliveryState(run) {
 }
 
 export function deliveredRun(run) {
-  const { pid, stamp, box, staging, before, ...delivered } = run.delivering;
+  const { pid, stamp, box, staging, raw, before, ...delivered } = run.delivering;
   return { ...run, status: "delivered", termination: "delivered", delivered, delivering: undefined, deliver_failure: undefined };
 }
 
@@ -341,9 +377,10 @@ export function settleDelivery(repo, id) {
     const run = readRun(repo, id);
     if (deliveryState(run) !== "stopped") return;
     dropDeliveryBox(repo, run.delivering.box);
+    const kept = returnEdits(run);
     const closed = closeDelivery(run);
     if (!closed) return; // The staged originals stay.
-    dropStaging(run);
-    writeRun(repo, closed);
+    if (!kept) dropStaging(run);
+    writeRun(repo, kept ? { ...closed, originals: run.delivering.staging } : closed);
   });
 }
