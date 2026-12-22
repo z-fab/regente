@@ -1,12 +1,14 @@
 # Regente
 
+[![CI](https://github.com/z-fab/regente/actions/workflows/ci.yml/badge.svg)](https://github.com/z-fab/regente/actions/workflows/ci.yml)
+
 Regente lets your coding agent delegate work to other agents. It runs Claude, Codex, Cursor or Antigravity in an isolated git worktree, checks the result, and applies it to your checkout only after you approve.
 
 You talk to your agent in the chat, in your language: "delegate the pagination fix and check the tests" or "ask two models about this decision". The agent shows you a plan, runs it, and sums up the result. You approve the plan and decide when to integrate.
 
 ## Requirements
 
-- Node.js 20 or later, and Git.
+- Node.js 22 or later, and Git.
 - At least one CLI, logged in: Claude Code, Codex, Cursor or Antigravity.
 - `sandbox-exec` (part of macOS) or `bwrap` on Linux, to run the acceptance criteria.
 
@@ -50,11 +52,50 @@ It also supports:
 
 If something changes in your main checkout inside the task's scope, Regente blocks verification, review, acceptance and delivery. Other changes only need an acknowledgement.
 
+## An example
+
+Your agent runs these commands for you. `regente` stands for `node <plugin>/scripts/dispatch.mjs`.
+
+```bash
+regente plan --repo . --task - <<'JSON'
+{"id": "fix-pagination",
+ "brief": "The last page repeats the first item. Fix it and add a test.",
+ "executor": "codex",
+ "allowed_paths": ["src/pagination/", "tests/pagination.test.js"],
+ "acceptance": [["node", "--test", "tests/pagination.test.js"]]}
+JSON
+
+# You approve the plan. The run works in its own worktree and is verified at the end.
+regente run --repo . --approved <plan_id>
+regente wait --repo . --run fix-pagination
+
+# Another model reads the diff. Your agent reads it too, and accepts or rejects it.
+regente review --repo . --run fix-pagination --executor cursor --model <model>
+regente finish --repo . --run fix-pagination --accepted yes --notes "Read the diff; the new test covers the last page."
+
+# You approve the delivery. The patch lands in your checkout, not committed.
+regente deliver --repo . --run fix-pagination --yes
+```
+
+## Harnesses
+
+| | Claude Code | Codex | Cursor | Antigravity |
+| --- | --- | --- | --- | --- |
+| Can coordinate | Yes | Yes | Yes | Yes |
+| Can execute, review and answer | Yes | Yes | Yes | Yes |
+| Sandbox while it writes | Its own, tested by Regente first | Its own | Its own | Its own, tested by Regente first |
+| Resumes its session on a retry | Yes | Yes | Yes | Yes |
+| Models that `doctor` lists | Aliases (`opus`, `sonnet`, ...) | From the account catalog on disk | From the CLI | From the CLI |
+
+When Claude Code coordinates and also executes, Regente hands the task to a subagent instead of starting another process.
+
 ## What it does not protect against
 
 - The sandbox does not block every read of your disk. Use it only with projects and commands you trust.
 - `setup.command` runs outside the sandbox. The agent must show it to you first.
 - The plan's hash shows that the plan did not change. It does not prove who approved it.
+
+The full list is in [SECURITY.md](SECURITY.md).
 
 ## Where things are kept
 
@@ -66,4 +107,8 @@ The agent reads the [skill](skills/regente/SKILL.md). Details are in the referen
 
 ## Development
 
-Run `node --test scripts/*.test.mjs` at the root of the repository. The tests use fake CLIs and temporary repositories.
+Run `npm test`. There is nothing to install: Regente has no dependencies. The tests use fake CLIs and temporary repositories, and run on Linux and macOS in CI.
+
+## License
+
+[MIT](LICENSE)

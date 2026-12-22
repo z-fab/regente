@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (Unreleased)
 
 ### Breaking
 - The skill, messages, prompts and documentation are in English. The coordinator still talks to the user in their language.
