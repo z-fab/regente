@@ -12,6 +12,13 @@ export function stateRoot() {
   return path.resolve(process.env.ORCHESTRATOR_STATE_DIR || (fs.existsSync(legacy) && !fs.existsSync(home) ? legacy : home));
 }
 
+export const hash = value => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+// Nome de arquivo seguro a partir de um id ou modelo (sem barra, ponto inicial ou espaço).
+export function safeName(value) {
+  return String(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "").slice(0, 80) || "x";
+}
+
 export function repoKey(repo) {
   const top = fs.realpathSync(repoTop(repo));
   const slug = path.basename(top).replace(/[^a-zA-Z0-9._-]+/g, "-") || "repo";
