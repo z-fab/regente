@@ -19,9 +19,11 @@ import { dispatcherStamp, readRun, runsFor, stateRoot, validId } from "./state.m
 import { status, waitRun } from "./status.mjs";
 import { verify } from "./verify.mjs";
 
-function emit(code, payload) {
+// Exits only after the whole answer is written: a pipe takes it in parts (64 KB on macOS and Linux).
+async function emit(code, payload) {
   const { error, message, ...body } = complete({ code, body: payload }).body;
-  process.stdout.write(`${JSON.stringify({ ok: code === 0, error, message, ...body }, null, 2)}\n`);
+  process.stdout.on("error", () => {}); // The reader closed the pipe: the exit code still counts.
+  await new Promise((resolve) => { process.stdout.write(`${JSON.stringify({ ok: code === 0, error, message, ...body }, null, 2)}\n`, resolve); });
   process.exit(code);
 }
 
@@ -52,16 +54,16 @@ function parseArgs(argv) {
 }
 
 const HELP = {
-  doctor: "doctor [--repo <repo>] [--canary [executor]]  For each executor: installed, version, login, sandbox test, confirmed usage limit and available models with their family.",
+  doctor: "doctor [--repo <repo>] [--canary [executor]]  For each executor: installed, version, login, sandbox test, confirmed usage limit and available models with their family. Also tests the sandbox of the acceptance criteria (criteria_sandbox).",
   init: "init [--repo <repo>] [--show | --harnesses a,b --never x,y:glob --implement e:m --review e:m --ask e:m,e:m [--repo-local]]  Without flags, returns what doctor found and the questions for the user; with flags, writes the config.",
   plan: 'plan --repo <repo> --task -  JSON on stdin. Example {"id":"fix","brief":"Fix the form","allowed_paths":["src/"],"acceptance":[["npm","test"]],"executor":"codex"}. executor is required when the config has no implement default. Optional: model and effort (without them the CLI default applies), risk normal|high, task_key (links runs of the same task; id is the run), max_attempts (default 4 per task_key), timeout_sec, context_files, setup, allow_dirty_base (only for local changes inside allowed_paths), tests ({"visible":["tests/a.test.js"],"hidden":[{"source":"/outside/b.test.js","target":"tests/b.test.js"}]}: coordinator tests; visible is read-only and the executor never sees hidden) and candidates (["codex:<m>","cursor:<m>"], 2 or 3, instead of executor and model: best-of-n, one run per candidate). Guard: a change in the main checkout inside allowed_paths, or in the worktree .git/HEAD, blocks verify, review, acceptance and deliver; any other change in the main checkout is listed in main_changes and acceptance requires --ack <ack_hash>.',
   run: "run --repo <repo> (--approved <plan_id> | --run <id>) [--wait]  Only after the user approves in the chat. Returns the id at once; a detached supervisor prepares the worktree, executes and verifies, within the contract timeout_sec. --run repeats the approved run in the same worktree, with feedback from the previous attempt (failed acceptance criteria and open findings) and the session resumed when the CLI allows it. --wait waits for the end (run + wait). A plan with candidates starts one run per candidate and returns the group.",
   wait: "wait --repo <repo> (--run <id> | --group <id>) [--timeout-sec N]  Waits for the run to finish and returns its result, with the same exit code. If the wait times out first, exits with code 9 (wait_timeout) and the run continues. With --group, waits for all candidates and returns the ranking; exits with no_eligible_candidate if none passed.",
   cancel: "cancel --repo <repo> (--run <id> | --group <id>)  Stops the executor and the supervisor, marks the run as cancelled and keeps the diff. With --group, stops every best-of-n candidate still running.",
   status: "status --job <id> | --repo <repo> [--run <id> [--diff] | --group <id>]  With --run, returns the activity (phase, last line, times) and the next_action. A dead supervisor becomes interrupted. With --group, returns the best-of-n candidates and, once all have finished, the ranking.",
-  verify: "verify --repo <repo> --run <id> [--with-tests-from <run>]  Collects and verifies the current diff. With coordinator tests, the acceptance criteria run in a disposable copy. --with-tests-from adds, as hidden tests, the files written by another verified run.",
+  verify: "verify --repo <repo> --run <id> [--with-tests-from <run>]  Collects and verifies the current diff. With coordinator tests, the acceptance criteria run in a disposable copy. --with-tests-from adds, as hidden tests, the files written by another verified run; it refuses a path another hidden test already uses.",
   amend: "amend --run <id> --allow-path <path>... [--approved <hash>]",
-  review: "review --repo <repo> --run <id> [--executor <e> [--model <m>]] [--effort e] [--follow-up] [--record <review.json> [--model <m>] [--diff-hash <h>]] [--focus \"...\"] [--attach a.png,b.png] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout]  Without --executor, uses the review default from the config. The author's executor is allowed with another model; the independence (cross_family, same_family_other_model, same_model_clean_context) is recorded. Inside Claude Code, Claude comes back as handoff.prompt_file; --record stores the subagent JSON.",
+  review: "review --repo <repo> --run <id> [--executor <e> [--model <m>]] [--effort e] [--follow-up] [--record <review.json> --diff-hash <h> [--model <m>]] [--focus \"...\"] [--attach a.png,b.png] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout]  Without --executor, uses the review default from the config. The author's executor is allowed with another model; the independence (cross_family, same_family_other_model, same_model_clean_context) is recorded. Inside Claude Code, Claude comes back as handoff.prompt_file; --record stores the subagent JSON, with the diff_hash of the handoff. The reviewer reads a disposable copy made by git, never the worktree.",
   ask: "ask [--repo <repo>] [--base <ref>] [--panel e:m,e:m[,e:m] | --executor <e> [--model <m>]] [--effort e] --question <file|-> [--out <file; directory for a panel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--attach ...] [--only-attachments]  Without --executor or --panel, uses the ask default from the config. --check validates without running. Inside Claude Code, Claude comes back as handoff.prompt_file. A change in the main checkout during the consultation is listed in main_changes.",
   finish: "finish --run <id> [--accepted yes|no] [--notes <text>] [--ack <ack_hash>] [--cleanup]  Records the acceptance or rejection; the rejection note goes to the executor in the next run --run. Accepting a best-of-n candidate refuses the others. Acceptance requires --ack when the main checkout changed outside the scope (main_changes). After deliver, --cleanup removes the worktree and the branch in the same step.",
   deliver: "deliver --repo <repo> --run <id> [--yes]  Only for an accepted run. Checks the accepted patch on the current HEAD in a disposable worktree (it applies cleanly, runs the plan setup.command and passes the acceptance criteria) and applies it to the main checkout, without commit or stage; the coordinator commits. Without --yes it only lists the files; with --yes it integrates and needs the user's approval.",
@@ -75,7 +77,7 @@ async function main() {
     const argv = process.argv.slice(2);
     if (!argv[0] || argv[0] === "help" || argv[0] === "--help" || argv.includes("--help") || argv.includes("-h")) {
       const cmd = argv[0] && !argv[0].startsWith("-") && argv[0] !== "help" ? argv[0] : argv[1];
-      emit(0, HELP[cmd] ? { usage: HELP[cmd] } : { commands: HELP });
+      await emit(0, HELP[cmd] ? { usage: HELP[cmd] } : { commands: HELP });
     }
     const { cmd, opts } = parseArgs(argv);
     if (typeof opts.repo === "string" && fs.existsSync(opts.repo)) commandsFor(fs.realpathSync(opts.repo));
@@ -112,10 +114,10 @@ async function main() {
       fail("unknown_command", `Unknown command: ${cmd}. Run help to see the list.`, { command: cmd });
     }
     if (["run", "wait", "cancel", "verify"].includes(cmd)) result = summarize(result);
-    emit(result.code, result.body);
+    await emit(result.code, result.body);
   } catch (error) {
     const { code, body } = errorResult(error);
-    emit(code, body);
+    await emit(code, body);
   }
 }
 

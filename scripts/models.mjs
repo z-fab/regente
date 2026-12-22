@@ -48,15 +48,18 @@ export function baseModel(id, executor) {
   return String(id);
 }
 
-// Independence level of a review relative to the author.
+// Independence level of a review relative to the author. When the same CLI said which model it used on both
+// sides, that counts, not the requested one. A model that is unknown on one side (CLI default) may be the
+// same as the other: in the same executor or family, it proves nothing and gets the lowest level.
 export function independence(author, reviewer) {
-  const a = familyOf(author.executor, author.model);
-  const r = familyOf(reviewer.executor, reviewer.model);
+  const sameExecutor = author.executor === reviewer.executor;
+  const effective = sameExecutor && author.effective_model && reviewer.effective_model;
+  const [am, rm] = [author, reviewer].map((spec) => (effective ? spec.effective_model : spec.model));
+  const a = familyOf(author.executor, am);
+  const r = familyOf(reviewer.executor, rm);
   if (!a.presumed && !r.presumed && a.family !== r.family) return "cross_family";
-  const id = (spec) => `${spec.executor}:${spec.model ? baseModel(spec.model, spec.executor) : "(default)"}`;
-  const sameModel = author.model && reviewer.model
-    ? baseModel(author.model, author.executor) === baseModel(reviewer.model, reviewer.executor)
-    : id(author) === id(reviewer);
+  const sameModel = am && rm ? baseModel(am, author.executor) === baseModel(rm, reviewer.executor)
+    : sameExecutor || (!a.presumed && !r.presumed);
   return sameModel ? "same_model_clean_context" : "same_family_other_model";
 }
 
@@ -86,6 +89,24 @@ export function agyModelId(model, effort = "medium") {
   if (!model?.startsWith("gemini-") || suffix.test(model)) return model;
   const level = effort === "max" ? "xhigh" : effort;
   return model + "-" + (model.endsWith("-carbon") && level === "xhigh" ? "high" : level);
+}
+
+// Model id that goes to the CLI: Cursor and Antigravity carry the effort in the name of some models.
+export function cliModel({ executor, model, effort }) {
+  if (executor === "cursor") return cursorModelId(model, effort || undefined);
+  if (executor === "antigravity") return agyModelId(model, effort || undefined);
+  return model;
+}
+
+// The effort the plan asks for is not always the one that runs: say when it is ignored or chosen by Regente.
+export function effortWarnings(spec) {
+  if (!["cursor", "antigravity"].includes(spec.executor)) return [];
+  const id = cliModel(spec);
+  const changed = Boolean(id) && id !== spec.model;
+  if (spec.effort && !changed) {
+    return [{ code: "effort_ignored", executor: spec.executor, model: spec.model, message: `effort ${spec.effort} has no effect on ${spec.executor}:${spec.model || "CLI default"}: ${suffix.test(spec.model || "") ? "the model id already carries the effort" : "Regente cannot pass the effort of this model"}.` }];
+  }
+  return changed && !spec.effort ? [{ code: "effort_assumed", executor: spec.executor, model: spec.model, message: `Without effort, ${spec.executor}:${spec.model} runs as ${id}. Give effort to choose another level.` }] : [];
 }
 
 // The Claude CLI aliases always point to the newest version of each line.

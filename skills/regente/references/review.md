@@ -6,7 +6,9 @@ Both are read-only, do not count towards `max_attempts`, and use the same execut
 
 `review --run <id> [--executor <e> [--model <m>]] [--effort <level>] [--focus "..."]`
 
-The reviewer receives the brief, the criteria and the diff. A criterion that cites a hidden test appears only as a number, because the findings go back to the executor. The answer is written in the language of the brief.
+The reviewer receives the brief, the criteria and the diff, and opens a disposable copy of the repository: the base with the verified diff, written by git. It never opens the executor's worktree, so ignored files, nested repositories and anything else outside the diff are not there. If the worktree changes during the review, the result is `worktree_modified`.
+
+A criterion that cites a hidden test appears only as a number, because the findings go back to the executor. The answer is written in the language of the brief.
 
 **Independence** is recorded in each review:
 
@@ -14,7 +16,9 @@ The reviewer receives the brief, the criteria and the diff. A criterion that cit
 | --- | --- |
 | `cross_family` | A model from another vendor. |
 | `same_family_other_model` | Another model, same vendor or unknown vendor. |
-| `same_model_clean_context` | The same model in a new session. |
+| `same_model_clean_context` | The same model in a new session, or a model that may be the same. |
+
+A model left to the CLI's default is unknown: against the same executor or vendor, it gets the lowest level. If the CLI reports the model it used on both sides (`effective_model`), that one counts.
 
 `risk: high` requires at least `same_family_other_model`, and warns with `review_independence` when it is not `cross_family`.
 
@@ -24,7 +28,7 @@ The reviewer receives the brief, the criteria and the diff. A criterion that cit
 
 **Follow-up.** After a fix and a `verify`, `review --run <id> --follow-up` checks the earlier findings and only what changed since then. It needs the same executor and model as the last valid review, the same plan and no new files in the diff. Otherwise it stops with `full_review_required`.
 
-**Agent configuration.** If the diff changes files such as `.claude/` or `AGENTS.md`, the reviewer runs in a neutral directory, with only the diff and the contract. The review records `context: "neutral"`.
+**Agent configuration.** Files such as `.claude/` or `AGENTS.md` that the diff changes, and links that lead outside the repository, are left out of the copy. The reviewer sees them only in the diff. The review lists them in `omitted`, with a `review_paths_omitted` warning: read them yourself.
 
 ### Claude inside Claude Code
 
@@ -32,7 +36,7 @@ The review comes back as a `handoff`:
 
 1. Call the Agent tool with `handoff.subagent_type` and the content of `handoff.prompt_file`.
 2. Save the JSON it returns in `handoff.record_file`.
-3. Run the command in `next_action` (`review --run <id> --record <file> ...`).
+3. Run the command in `next_action` (`review --run <id> --record <file> --diff-hash <hash> ...`). The hash is `handoff.diff_hash`: if the diff changed since then, the review is refused.
 
 `--follow-up` does not work here: do a full review.
 

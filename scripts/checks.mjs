@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fail } from "./output.mjs";
-import { dropBox, openBoxes, runWorktreesDir, scratchRoot, stateRoot } from "./state.mjs";
+import { dropBox, openBoxes, runWorktreesDir, scratchRoot, sleepMs, stateRoot } from "./state.mjs";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
 const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
@@ -124,6 +124,28 @@ export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform
   fail("verification_unavailable", "Isolated verification is not available on this system.", { exit: 8 });
 }
 
+// Whether the sandbox of the criteria works here, with a harmless command, and what is missing if not.
+export function checkSandbox({ platform = process.platform, env = process.env } = {}) {
+  let box;
+  try {
+    box = fs.mkdtempSync(path.join(scratchRoot(), "sandbox-"));
+    const [cwd, tmp] = ["cwd", "tmp"].map((name) => path.join(box, name));
+    fs.mkdirSync(path.join(cwd, ".git"), { recursive: true });
+    fs.mkdirSync(tmp);
+    const [bin, ...args] = isolated(["true"], { cwd, tmp, platform });
+    const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout: 20000, killSignal: "SIGKILL" });
+    if (result.status === 0) return { ok: true };
+    const missing = platform === "linux" && result.error?.code === "ENOENT";
+    return { ok: false, ...(missing ? { missing: "bwrap" } : {}), detail: missing
+      ? "bwrap is not installed. Install bubblewrap: without it, verify and deliver do not accept anything."
+      : `${(result.stderr || result.error?.message || `exit code ${result.status}`).trim().slice(-500)}${platform === "linux" ? " (the system may block user namespaces, which bwrap needs)" : ""}` };
+  } catch (error) {
+    return { ok: false, detail: error.message };
+  } finally {
+    if (box) fs.rmSync(box, { recursive: true, force: true });
+  }
+}
+
 // What the acceptance criteria cannot read: the whole state, the copies and temporary files of other
 // rounds, the other worktrees of the repository and the files the hidden tests came from.
 function closedPaths(run) {
@@ -140,6 +162,16 @@ export function checkTimeoutSec(env = process.env) {
 // The criterion never ran because the sandbox failed.
 export const sandboxFailed = check => !check.timed_out && (check.exit_code === null || /sandbox-exec:|sandbox_apply:|^bwrap:/m.test(check.detail || ""));
 
+// A process that was being forked when the signal came escapes it: repeats until the group is gone.
+export function killWholeGroup(pid) {
+  try {
+    for (let i = 0; i < 200; i += 1) {
+      process.kill(-pid, "SIGKILL");
+      sleepMs(5);
+    }
+  } catch { /* The group is gone. */ }
+}
+
 // Stops at the first criterion that fails; with `all`, runs every one.
 export function runChecks(run, { all = false } = {}) {
   const cwd = fs.realpathSync(run.worktree);
@@ -155,7 +187,7 @@ export function runChecks(run, { all = false } = {}) {
       const start = Date.now();
       const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, detached: true });
       // Own group: what the criterion left in the background does not reach the next round.
-      if (result.pid) try { process.kill(-result.pid, "SIGKILL"); } catch { /* The group is already gone. */ }
+      if (result.pid) killWholeGroup(result.pid);
       // A timeout is a criterion failure, not a sandbox failure.
       const timedOut = result.error?.code === "ETIMEDOUT";
       const detail = timedOut ? `Timed out after ${timeout / 1000} s and was stopped.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);

@@ -10,7 +10,7 @@ import { assertFlag, readInput } from "./input.mjs";
 import { agentCall } from "./lifecycle.mjs";
 import { complete, errorResult, fail } from "./output.mjs";
 import { onExit } from "./process.mjs";
-import { activitySpec, collectImages, copyAttachments, readOnlyHint, runReadOnly, visualOnly } from "./readonly.mjs";
+import { activitySpec, copyAttachments, readOnlyHint, runReadOnly, visualOnly, warnRepoDefault } from "./readonly.mjs";
 import { ensureDir, repoKey, safeName, stateRoot } from "./state.mjs";
 
 // Consultation with one or more models.
@@ -97,14 +97,12 @@ async function panel(opts, list) {
 }
 
 // ask without --executor or --panel uses the ask default from the config: one entry is a single consultation, two or three are a panel.
-export function askOrPanel(opts) {
+export async function askOrPanel(opts) {
   if (opts.panel !== undefined) return panel(opts);
-  if (!opts.executor && !opts.model && opts["only-attachments"] !== true) {
-    const repo = repoTop(path.resolve(opts.repo || process.cwd()));
-    const list = [].concat(loadConfig(repo).config.defaults?.ask ?? []);
-    if (list.length > 1) return panel(opts, list);
-  }
-  return ask(opts);
+  if (opts.executor) return ask(opts);
+  const repo = repoTop(path.resolve(opts.repo || process.cwd()));
+  const list = opts.model || opts["only-attachments"] === true ? [] : [].concat(loadConfig(repo).config.defaults?.ask ?? []);
+  return warnRepoDefault("ask", false, repo, await (list.length > 1 ? panel(opts, list) : ask(opts)));
 }
 
 async function ask(opts, { top, base } = askContext(opts), sharedQuestion, panelIndex = 0) {
@@ -112,16 +110,16 @@ async function ask(opts, { top, base } = askContext(opts), sharedQuestion, panel
   if (opts["only-attachments"] === true && opts.check === true) {
     fail("invalid_arguments", "--check does not apply to --only-attachments.", { flag: "--check" });
   }
+  const spec = activitySpec("ask", opts, top);
   if (opts["only-attachments"] === true) {
-    const label = `ask-visual-${new Date().toISOString().replace(/[:.]/g, "-")}-${opts.executor}-${crypto.randomBytes(2).toString("hex")}`;
-    const { spec, outcome } = await visualOnly(opts, { repo: top, label, record: false });
+    const label = `ask-visual-${new Date().toISOString().replace(/[:.]/g, "-")}-${spec.executor}-${crypto.randomBytes(2).toString("hex")}`;
+    const outcome = await visualOnly(opts, { spec, repo: top, label, record: false });
     if (outcome.code !== 0) return outcome;
     const out = opts.out ? path.resolve(opts.out) : path.join(repoKey(top).dir, "asks", `${label}.md`);
     ensureDir(path.dirname(out));
     writeAnswer(out, `# ${spec.executor} ${spec.model || "default"} (${spec.effort || "default"})\n\n${outcome.answer}\n`);
     return { code: 0, body: { answer_file: out, executor: spec.executor, model: spec.model, effort: spec.effort } };
   }
-  const spec = activitySpec("ask", opts, top);
   if (!opts.question) fail("invalid_arguments", "--question <file> is required.", { flag: "--question" });
   const question = sharedQuestion ?? readInput("--question", opts.question).trim();
   const dir = repoKey(top).dir;
@@ -157,7 +155,8 @@ async function ask(opts, { top, base } = askContext(opts), sharedQuestion, panel
   const unregister = onExit(dropWorktree);
   runGit(top, ["worktree", "add", "--detach", wt, base.resolved_sha]);
   try {
-    const images = collectImages(opts, path.join(wt, ".regente-attachments"));
+    // A new directory, with a name the commit cannot know: a link committed in its place would send the copy elsewhere.
+    const images = opts.attach ? copyAttachments(opts.attach, fs.mkdtempSync(path.join(wt, ".regente-attachments-"))) : [];
     const prompt = [
       `Answer the question below about this repository. ${readOnlyHint(spec.executor)}`,
       "Be direct: say what you recommend and why, the risks, and what would change your mind. If you disagree with the premise, say so. Answer in the language of the question.",

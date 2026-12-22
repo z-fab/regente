@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { gitEnv, gitFailure, gitOk, MAX_BUFFER, repoTop, runGit } from "./git.mjs";
+import { gitEnv, gitFailure, gitOk, MAX_BUFFER, plainDiff, repoTop, runGit } from "./git.mjs";
 import { fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
 import { ensureDir, repoKey, safeName, stateRoot } from "./state.mjs";
@@ -253,10 +253,12 @@ export function assertWorktreeGit(run) {
   return gitDir;
 }
 
-export function worktreeGit(run, args, { env = process.env, encoding = "utf8" } = {}) {
+// `workTree` writes to another directory with the same git dir.
+export function worktreeGit(run, args, { env = process.env, encoding = "utf8", workTree = run.worktree, input } = {}) {
   const gitDir = assertWorktreeGit(run);
-  const result = spawnSync("git", [...SAFE_GIT, "--git-dir", gitDir, "--work-tree", run.worktree, ...args], {
-    cwd: run.worktree,
+  const result = spawnSync("git", [...SAFE_GIT, "--git-dir", gitDir, "--work-tree", workTree, ...plainDiff(args)], {
+    cwd: workTree,
+    input,
     env: gitEnv(env),
     encoding,
     maxBuffer: MAX_BUFFER,

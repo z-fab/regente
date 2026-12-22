@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { feedbackChecks, runCriteria } from "./acceptance.mjs";
 import { sandboxFailed } from "./checks.mjs";
-import { gitEnv, gitFailure, MAX_BUFFER, repoTop, runGit } from "./git.mjs";
+import { gitEnv, gitFailure, MAX_BUFFER, plainDiff, repoTop, runGit } from "./git.mjs";
 import { guardFailed, guardStatus, snapshot, snapshotDiff } from "./guard.mjs";
 import { AFTER_DELIVERY, pending, runningState, stopRun } from "./lifecycle.mjs";
 import { fail, MESSAGES, step } from "./output.mjs";
@@ -33,7 +33,7 @@ function patchOver(dir, base, links, gitArgs = []) {
     git(["read-tree", base]);
     git(["add", "-A", "--", "."]);
     for (const link of links) git(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "--", link.rel]);
-    return git(["diff", "--cached", "--binary", base], "buffer");
+    return git(plainDiff(["diff", "--cached", "--binary", base]), "buffer");
   } finally {
     fs.rmSync(indexFile, { force: true });
   }

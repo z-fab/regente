@@ -6,7 +6,7 @@ import path from "node:path";
 import { forbidden, parseSpec } from "./config.mjs";
 import { runGit } from "./git.mjs";
 import { detectAuth, detectLimit } from "./limits.mjs";
-import { agyModelId, cursorModelId, EXECUTORS, familyOf, LEVELS, validModel } from "./models.mjs";
+import { cliModel, EXECUTORS, familyOf, LEVELS, validModel } from "./models.mjs";
 import { fail, next } from "./output.mjs";
 import { loadRole, promptFor, REPORT_SCHEMA } from "./prompt.mjs";
 import { ensureDir, repoKey, scratchRoot, stateRoot } from "./state.mjs";
@@ -273,6 +273,25 @@ export function agyOutcome(stdout) {
   return outcome;
 }
 
+// Model the CLI said it used: one id, or null. For Claude it is the only model in modelUsage; for the
+// others, the last one in the events (JSONL from codex and agy, single JSON from cursor).
+export function effectiveModel(executor, stdout) {
+  if (executor === "claude") {
+    const models = Object.keys(claudeOutcome(stdout)?.modelUsage || {});
+    return models.length === 1 && validModel(models[0]) ? models[0] : null;
+  }
+  let found = null;
+  for (const line of String(stdout || "").split("\n")) {
+    if (!line.trim().startsWith("{")) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    for (const value of [event.model, event.init?.model, event.result?.model, event.session?.model, event.payload?.model, event.message?.model]) {
+      if (validModel(value)) found = value;
+    }
+  }
+  return found;
+}
+
 // Session of the previous attempt, to resume. The id comes from the CLI output: it passes only if it looks like an id.
 export function sessionToResume(run) {
   return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(run.session_id || "") ? run.session_id : null;
@@ -346,7 +365,7 @@ export function commandFor(run, session = sessionToResume(run)) {
       args: [
         "-p",
         prompt,
-        ...(run.model ? ["--model", agyModelId(run.model, run.effort || undefined)] : []),
+        ...(run.model ? ["--model", cliModel(run)] : []),
         "--sandbox",
         "--output-format",
         "stream-json",
@@ -372,7 +391,7 @@ export function commandFor(run, session = sessionToResume(run)) {
       "enabled",
       "--workspace",
       run.worktree,
-      ...(run.model ? ["--model", cursorModelId(run.model, run.effort || undefined)] : []),
+      ...(run.model ? ["--model", cliModel(run)] : []),
       ...(session ? [`--resume=${session}`] : []),
       prompt,
     ],
@@ -461,7 +480,7 @@ export function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, 
     return {
       bin,
       args: ["--print", "--output-format", "json", "--trust", "--mode", "ask", "--sandbox", "enabled",
-        "--workspace", cwd, ...(model ? ["--model", cursorModelId(model, effort || undefined)] : []), prompt],
+        "--workspace", cwd, ...(model ? ["--model", cliModel({ executor, model, effort })] : []), prompt],
       input: "",
     };
   }
@@ -472,7 +491,7 @@ export function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, 
     if (!check.ok) return { blocked: "sandbox_unverified", canary: check.canary };
     return {
       bin,
-      args: ["-p", prompt, ...(model ? ["--model", agyModelId(model, effort || undefined)] : []), "--mode", "plan", "--sandbox",
+      args: ["-p", prompt, ...(model ? ["--model", cliModel({ executor, model, effort })] : []), "--mode", "plan", "--sandbox",
         "--output-format", "stream-json", "--disable-slash-commands",
         ...(schema ? ["--json-schema", schema] : []),
         ...(reviewDir || images.length ? ["--add-dir", reviewDir || path.dirname(images[0])] : [])],

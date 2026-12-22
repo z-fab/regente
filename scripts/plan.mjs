@@ -1,14 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { missingCriteria, protectedCriteria, storeTests } from "./acceptance.mjs";
+import { missingCriteria, protectedCriteria, storeTests, uncitedHidden } from "./acceptance.mjs";
 import { checkTask, overlapsScope, reviewRequired } from "./checks.mjs";
 import { staleWorktreesSummary } from "./cleanup.mjs";
-import { loadConfig, parseSpec } from "./config.mjs";
+import { loadConfig, parseSpec, repoDefaultWarning } from "./config.mjs";
 import { chooseSpec, insideClaudeCode } from "./executors.mjs";
 import { repoTop } from "./git.mjs";
 import { dirtySplit } from "./guard.mjs";
 import { loadTask } from "./input.mjs";
 import { budget, runningState, stopRun, weakProof } from "./lifecycle.mjs";
+import { cliModel, effortWarnings } from "./models.mjs";
 import { fail, next, quote, step } from "./output.mjs";
 import { ensureDir, hash, readRun, repoKey, runsFor, validId, withLock, writeRun } from "./state.mjs";
 import { jobActive, jobsFor } from "./supervisor.mjs";
@@ -72,7 +73,8 @@ export function plan(opts) {
     return { code: 3, body: { error: "cap_reached", ...quota, ...(candidates && { message: `Each candidate uses one attempt of the task_key: there are ${candidates.length}, and ${quota.remaining} left.` }) } };
   }
   if (candidates && !validId(`${task.id}-a`)) fail("invalid_contract", "With candidates, the id can have at most 39 characters: each run gets a suffix.", { field: "id" });
-  const { config, warnings: configWarnings } = loadConfig(repo);
+  const effective = loadConfig(repo);
+  const { config } = effective;
   const requested = candidates ? candidates.map((item) => ({ ...parseSpec(item, "candidates"), effort: task.effort })) : [task];
   const choices = requested.map((item) => chooseSpec("implement", item, config));
   const dirtyPaths = dirtySplit(repo, task.allowed_paths);
@@ -99,12 +101,13 @@ export function plan(opts) {
     : {};
   const contextSummary = context.length ? { context: { files: context.length, bytes: context.reduce((n, f) => n + f.bytes, 0), note: "Read-only copy of the current checkout, made in prepare." } } : {};
   const submodules = submodulePaths(repo);
-  const warnings = [...configWarnings, ...(tests?.warnings || []),
+  const warnings = [...effective.warnings, ...(choices[0].why === "config" ? repoDefaultWarning(effective, "implement") : []), ...choices.flatMap(({ spec }) => effortWarnings(spec)),
+    ...(tests?.warnings || []), ...uncitedHidden(task.acceptance, tests?.tests.hidden),
     ...(submodules.length ? [{ code: "submodules_missing", paths: submodules, message: `The repository has submodules (${submodules.join(", ")}): the worktree comes without them. If the task needs that code, use setup.command with git submodule update --init.` }] : []),
     ...(tests?.tests.hidden.length ? hiddenReadable(choices.map(({ spec }) => spec.executor)) : []),
     ...scopeOverlaps(repo, task.allowed_paths), ...unlistedCriteria(repo, base, task), ...missingFiles(repo, base, task),
     ...(candidates ? [{ code: "candidates_cost", message: `Best-of-n: ${candidates.length} executors do the same task, using ${candidates.length} times the quota of one run. Say so when you ask for approval.` }] : [])];
-  const describe = ({ spec, why }) => ({ executor: spec.executor, model: spec.model ?? "CLI default", effort: spec.effort ?? "CLI default", why, family: spec.family });
+  const describe = ({ spec, why }) => ({ executor: spec.executor, model: spec.model ?? "CLI default", effective_model: cliModel(spec) ?? "CLI default", effort: spec.effort ?? "CLI default", why, family: spec.family });
   const review_required = reviewRequired(task, task.allowed_paths);
   const choice = candidates ? { candidates: choices.map((item, i) => ({ run: contract.candidates[i].id, ...describe(item) })), review_required } : { ...describe(choices[0]), review_required };
   return { code: 0, body: { plan: contract, plan_id: id, choice, ...quota, ...outside, ...contextSummary, ...(warnings.length ? { warnings } : {}), ...(stale ? { stale_worktrees: stale } : {}), next_action: next(`run --approved ${id}`, "Only after the user approves this plan in the chat.") } };

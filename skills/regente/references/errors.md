@@ -81,7 +81,7 @@ Every command prints one JSON object to stdout.
 | `needs_auth` | Ask the user to log in to the CLI. |
 | `unavailable`, `executor_unavailable`, `model_unavailable`, `model_not_in_plan` | See what `doctor` shows and choose another. |
 | `sandbox_unverified` | Read `canary`. Do not use the executor until the test passes. |
-| `agent_config_changed` | Show `files` to the user. The executor will not open this worktree while the change is there. |
+| `agent_config_changed` | Show `files` to the user. They changed since the worktree was prepared, including ignored files and nested repositories. The executor will not open it while the change is there. |
 
 ## Guard
 
@@ -107,6 +107,7 @@ Every command prints one JSON object to stdout.
 | `acceptance_tampered` | The diff changed or removed a base file cited in a criterion, or replaced a link, submodule or file on the way to it. Retry or, if the change is right, `amend` with the exact path. |
 | `hidden_test_leaked` | Show it to the user and discard the run. |
 | `hidden_test_changed` | Make a new plan. |
+| `hidden_test_conflict` | Each path in `paths` already has a hidden test from the plan or from another run. Have the tests written in another path. |
 | `tests_run_not_verified`, `no_test_files` | Fix the run passed in `--with-tests-from`. |
 | `checks_failed` | Read `run.verification.checks` and retry. |
 | `acceptance_timeout` | Fix what blocks the criterion, or split it. |
@@ -160,6 +161,8 @@ They come in `warnings` and do not change the result.
 
 - `hidden_tests_readable`: the CLI in `executor` does not block reads of the state, where the hidden tests are. Delete the `source` files after `plan`. If secrecy matters, use Claude through its CLI.
 - `hidden_test_in_checkout`: the `source` is in the main checkout. Move it out before `run`.
+- `hidden_test_not_cited`: no criterion names the hidden tests in `paths` or their folder. A general command such as `npm test` may still run them: confirm it, or add a criterion.
+- `hidden_test_masks_diff`: the diff touches `paths`, where a hidden test goes. The criteria ran with the hidden test there, so read the version the diff delivers.
 - `acceptance_file_not_listed`: a criterion cites a base file that `allowed_paths` covers only by its folder. If the executor should change it, list the exact path.
 - `acceptance_file_missing`: a criterion cites a file that the base does not have, in a folder the executor can write to. If the executor creates it, the proof is weaker. With `risk: high`, prefer `tests.hidden` or `tests.visible`.
 - `acceptance_authored_by_executor`: the executor created the files in `paths`, which the criteria cite. Read them before you accept. With `risk: high`, prefer a new plan with `tests.hidden` or `tests.visible`.
@@ -168,4 +171,8 @@ They come in `warnings` and do not change the result.
 - `submodules_missing`, `submodules_empty`: the worktree comes without the submodules. If the task needs them, initialize them in `setup.command`.
 - `candidates_cost`: best-of-n uses the quota of one run per candidate. Say so when you ask for the user's ok.
 - `default_ignored`: a default in the config could not be used.
+- `provider_from_repo`: the executor came from the repository's `.regente.json` and there is no global config. Confirm the provider with the user, or run `init`.
+- `effort_assumed`: without `effort`, the model runs at `medium`, as `choice.effective_model` shows.
+- `effort_ignored`: the `effort` has no effect on this model.
 - `review_independence`: the reviewer is not from another known family.
+- `review_paths_omitted`: the reviewer saw `paths` only in the diff. Read them yourself.

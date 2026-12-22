@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { origin, familyOf, independence, discover, modelsOf, codexModels, cursorModelId, agyModelId, baseModel } from "./models.mjs";
+import { origin, familyOf, independence, discover, modelsOf, codexModels, cursorModelId, agyModelId, baseModel, cliModel, effortWarnings } from "./models.mjs";
 
 test("session origin", () => {
   assert.equal(origin({}), null);
@@ -36,6 +36,38 @@ test("review independence: another family, same family with another model, same 
   assert.equal(independence({ executor: "cursor", model: "composer-2" }, { executor: "cursor", model: "grok-4.7" }), "same_family_other_model");
   assert.equal(independence({ executor: "codex", model: null }, { executor: "codex", model: null }), "same_model_clean_context");
   assert.equal(independence({ executor: "codex", model: null }, { executor: "antigravity", model: "gemini-4-neon" }), "cross_family");
+});
+
+test("an unknown model on one side does not prove another model; the effective model decides when both are known", () => {
+  assert.equal(independence({ executor: "codex", model: null }, { executor: "codex", model: "gpt-6.3-astra" }), "same_model_clean_context");
+  assert.equal(independence({ executor: "codex", model: "gpt-6.3-astra" }, { executor: "codex", model: null }), "same_model_clean_context");
+  assert.equal(independence({ executor: "cursor", model: null }, { executor: "cursor", model: "grok-4.7" }), "same_model_clean_context");
+  // The Codex default is an OpenAI model, maybe this one.
+  assert.equal(independence({ executor: "codex", model: null }, { executor: "cursor", model: "gpt-6.3-astra" }), "same_model_clean_context");
+  const cursor = (model, effective_model) => ({ executor: "cursor", model, effective_model });
+  assert.equal(independence(cursor(null, "grok-4.7-high"), cursor("grok-4.7", "grok-4.7-medium")), "same_model_clean_context");
+  assert.equal(independence(cursor(null, "composer-3"), cursor("composer-2", "composer-2")), "same_family_other_model");
+  assert.equal(independence(cursor(null, "grok-4.7"), cursor(null, "gpt-6.3-astra")), "cross_family");
+  assert.equal(independence(cursor(null, null), cursor(null, "gpt-6.3-astra")), "same_model_clean_context");
+  // An alias and its full id are the same model.
+  assert.equal(independence({ executor: "claude", model: "opus", effective_model: "claude-opus-5" }, { executor: "claude", model: null, effective_model: "claude-opus-5" }), "same_model_clean_context");
+});
+
+test("the model the CLI gets and the effort it ignores", () => {
+  const codes = (spec) => effortWarnings(spec).map((item) => item.code).join();
+  for (const [spec, id, code] of [
+    [{ executor: "cursor", model: "grok-4.7", effort: null }, "grok-4.7-medium", "effort_assumed"],
+    [{ executor: "cursor", model: "grok-4.7", effort: "high" }, "grok-4.7-high", ""],
+    [{ executor: "cursor", model: "grok-4.7-low", effort: "high" }, "grok-4.7-low", "effort_ignored"],
+    [{ executor: "cursor", model: "composer-2.5", effort: "high" }, "composer-2.5", "effort_ignored"],
+    [{ executor: "cursor", model: null, effort: "high" }, null, "effort_ignored"],
+    [{ executor: "cursor", model: "composer-2.5", effort: null }, "composer-2.5", ""],
+    [{ executor: "antigravity", model: "gemini-4-neon", effort: null }, "gemini-4-neon-medium", "effort_assumed"],
+    [{ executor: "codex", model: "gpt-6.3-astra", effort: "high" }, "gpt-6.3-astra", ""],
+  ]) {
+    assert.equal(cliModel(spec), id);
+    assert.equal(codes(spec), code, JSON.stringify(spec));
+  }
 });
 
 test("CLI catalogs without a word filter and with the family of each model", t => {

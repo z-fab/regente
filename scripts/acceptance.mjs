@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { inScope, relative, runChecks, sandboxFailed } from "./checks.mjs";
+import { inScope, overlapsScope, relative, runChecks, sandboxFailed } from "./checks.mjs";
 import { MAX_BUFFER, gitEnv, gitFailure, runGit } from "./git.mjs";
 import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
@@ -150,12 +150,14 @@ export function criteriaLines(run) {
   return (run.acceptance || []).map((argv) => `- ${criterionName(run, argv)}${citesHidden(run, argv) ? ": checked later with coordinator tests that you do not receive" : ""}`);
 }
 
-// Removes the names and lines of hidden tests from a text that goes to the executor.
+// Removes the names and lines of hidden tests from a text that goes to the executor. Best effort: a line
+// under 8 characters or only of punctuation says too little and would eat common text, and a paraphrase passes.
 export function redact(run, text) {
   let out = text;
   for (const item of hiddenOf(run)) {
-    const lines = readHidden(run.repo, item).toString("utf8").split("\n").map((line) => line.trim()).filter((line) => line.length >= 16);
-    for (const line of new Set(lines)) out = out.replaceAll(line, "[hidden test]");
+    const lines = readHidden(run.repo, item).toString("utf8").split("\n").map((line) => line.trim()).filter((line) => line.length >= 8 && /[\p{L}\p{N}]/u.test(line));
+    // The longest first: a short line may be part of another.
+    for (const line of [...new Set(lines)].sort((a, b) => b.length - a.length)) out = out.replaceAll(line, "[hidden test]");
   }
   const names = [...new Set(hiddenOf(run).flatMap((item) => item.names))].filter(distinctive).sort((a, b) => b.length - a.length);
   for (const name of names) out = out.replace(new RegExp(`(^|[^A-Za-z0-9_-])${escapeRe(name)}(?![A-Za-z0-9_-])`, "gi"), "$1[hidden test]");
@@ -207,6 +209,23 @@ export function authoredCriteria(run, paths) {
   if (!cited.length) return cited;
   const index = baseIndex(run.repo, run.base_sha);
   return cited.filter((file) => !index.has(file));
+}
+
+// Hidden tests that no criterion names by path, module or directory. A general command (npm test) may still
+// run them, so this is only a warning.
+export function uncitedHidden(acceptance, hidden = []) {
+  const args = acceptance.flat();
+  const folder = (dir) => (dir === "." ? /^\.\/?(\.\.\.)?$/ : new RegExp(`(^|[^\\w./-])(\\./)?${escapeRe(dir)}(/?($|[\\s"'\`;|&<>()=:,])|/[^\\s/]*(\\.\\.\\.|[*?{[]))`, "i"));
+  const above = (target) => target.split("/").map((_, i, parts) => parts.slice(0, i).join("/") || ".");
+  const named = (item) => args.some((arg) => cites(arg, item.target) || item.names.some((name) => mentions(arg, name)) || above(item.target).some((dir) => folder(dir).test(arg)));
+  const targets = hidden.filter((item) => !named(item)).map((item) => item.target);
+  return targets.length ? [{ code: "hidden_test_not_cited", paths: targets,
+    message: `No criterion names ${targets.join(", ")} or its folder. If no command runs it, the hidden test checks nothing: confirm that one does, or add a criterion for it.` }] : [];
+}
+
+// Diff paths where a hidden test goes: the criteria run with the hidden test in place of what the diff delivers.
+export function maskedByHidden(run, paths) {
+  return paths.filter((file) => hiddenOf(run).some((item) => overlapsScope(file, item.target)));
 }
 
 // Paths cited in a criterion that the base lacks and that fit in an allowed directory.
