@@ -2,8 +2,8 @@ import path from "node:path";
 
 const SECRET_FILES = new Set([".env", ".envrc", ".npmrc", ".netrc", ".dev.vars", ".pypirc", ".pgpass", ".git-credentials"]);
 
-// Segredo pelo nome do arquivo ou da pasta, nunca por trecho no meio do caminho: `.env`, `.env.*`
-// (menos `.env.example`), `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `secrets*`...
+// A secret by the name of the file or directory, never by a fragment in the middle of the path: `.env`,
+// `.env.*` (except `.env.example`), `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `secrets*`...
 export function isSecret(rel) {
   const base = path.basename(String(rel)).toLowerCase();
   if (SECRET_FILES.has(base)) return true;

@@ -14,7 +14,7 @@ export function stateRoot() {
 
 export const hash = value => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-// Nome de arquivo seguro a partir de um id ou modelo (sem barra, ponto inicial ou espaço).
+// Safe file name from an id or model (no slash, leading dot or space).
 export function safeName(value) {
   return String(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "").slice(0, 80) || "x";
 }
@@ -26,20 +26,20 @@ export function repoKey(repo) {
   return { top, dir: path.join(stateRoot(), `${slug}-${hash}`) };
 }
 
-// Worktrees fora de ~/.claude: o Claude Code trata essa pasta como configuração protegida e
-// nega edição nela quando não há quem aprove (claude -p como executor).
+// Worktrees outside ~/.claude: Claude Code treats that directory as protected configuration and denies
+// edits in it when nobody can approve them (claude -p as executor).
 function worktreesRoot() {
   return process.env.ORCHESTRATOR_WORKTREES_DIR
     ? path.resolve(process.env.ORCHESTRATOR_WORKTREES_DIR)
     : path.join(os.homedir(), ".local", "share", "regente", "worktrees");
 }
 
-// Pasta das worktrees de execução de um repositório (o nome leva o hash do caminho, como o estado).
+// Directory of a repository's run worktrees (the name carries the path hash, like the state).
 export function runWorktreesDir(top) {
   return path.join(worktreesRoot(), path.basename(repoKey(top).dir));
 }
 
-// Pasta só deste usuário. Uma que já existia passa pelo lstat: um link plantado ali é recusado.
+// Directory for this user only. An existing one goes through lstat: a link planted there is refused.
 function privateDir(dir) {
   try {
     fs.mkdirSync(dir, { mode: 0o700 });
@@ -47,13 +47,13 @@ function privateDir(dir) {
     if (error.code !== "EEXIST") throw error;
   }
   const stat = fs.lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== process.getuid()) fail("verification_unavailable", `${dir} não é uma pasta deste usuário. Confira o que é e remova.`, { path: dir, exit: 8 });
+  if (!stat.isDirectory() || stat.uid !== process.getuid()) fail("verification_unavailable", `${dir} is not a directory of this user. Check what it is and remove it.`, { path: dir, exit: 8 });
   if (stat.mode & 0o077) fs.chmodSync(dir, 0o700);
   return dir;
 }
 
-// Raiz das cópias descartáveis e dos temporários dos critérios: irmã do estado, e não a pasta temporária
-// do sistema, onde os executores podem escrever e um deles adulteraria a cópia de outro.
+// Root of the disposable copies and the criteria temporary files: next to the state, not in the system
+// temporary directory, where executors can write and one could tamper with another's copy.
 export function scratchRoot() {
   const state = stateRoot();
   ensureDir(path.dirname(state));
@@ -64,7 +64,7 @@ function removeTree(dir) {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
-    // Pasta sem permissão de escrita (cache de módulos, por exemplo).
+    // A directory without write permission (a module cache, for example).
     spawnSync("chmod", ["-R", "u+w", dir]);
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -72,7 +72,7 @@ function removeTree(dir) {
 
 const boxesDir = (repo, id) => path.join(scratchRoot(), `${path.basename(repoKey(repo).dir)}-${id}`);
 
-// Pasta das cópias e dos temporários dos critérios de uma execução, criada ou conferida.
+// Directory of a run's copies and criteria temporary files, created or checked.
 export function openBoxes(repo, id) {
   return privateDir(boxesDir(repo, id));
 }
@@ -81,10 +81,10 @@ export function dropBoxes(repo, id) {
   removeTree(boxesDir(repo, id));
 }
 
-// Apaga uma cópia e, se foi a última, a pasta da execução.
+// Deletes a copy and, if it was the last one, the run directory.
 export function dropBox(box) {
   removeTree(box);
-  try { fs.rmdirSync(path.dirname(box)); } catch { /* Outra cópia em uso, ou já apagada. */ }
+  try { fs.rmdirSync(path.dirname(box)); } catch { /* Another copy in use, or already deleted. */ }
 }
 
 export function ensureDir(dir) {
@@ -104,14 +104,14 @@ export function sleepMs(ms) {
 }
 
 export function runPath(repo, id) {
-  if (!validId(id)) fail("invalid_arguments", "--run exige um id válido.", { flag: "--run" });
+  if (!validId(id)) fail("invalid_arguments", "--run requires a valid id.", { flag: "--run" });
   return path.join(repoKey(repo).dir, "runs", `${id}.json`);
 }
 
 export function readRun(repo, id) {
   const file = runPath(repo, id);
   if (!fs.existsSync(file)) {
-    fail("run_not_found", `Run não encontrado: ${id}`, { run: id });
+    fail("run_not_found", `Run not found: ${id}`, { run: id });
   }
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
@@ -131,26 +131,26 @@ function currentRun(file) {
 
 const runLock = (id) => `run-${id}.lock`;
 
-// Toda gravação de run passa por aqui: sob a trava do run e só se ninguém gravou desde a leitura
-// (a versão `rev` do objeto é a do arquivo). Senão, recusa em vez de perder a outra mudança.
+// Every run write goes through here: under the run lock and only if nobody wrote since the read (the
+// object's `rev` is the file's). Otherwise it refuses instead of losing the other change.
 export function writeRun(repo, run) {
   const file = runPath(repo, run.id);
   return withLock(repo, () => {
     const current = currentRun(file);
     const actual = current?.rev ?? 0;
     if ((run.rev ?? 0) !== actual) {
-      fail("run_changed_since_snapshot", `O run ${run.id} mudou desde a leitura (versão ${run.rev ?? 0}, atual ${actual}). Leia o estado de novo e repita.`, { exit: 8 });
+      fail("run_changed_since_snapshot", `Run ${run.id} changed since it was read (version ${run.rev ?? 0}, current ${actual}). Read the state again and retry.`, { exit: 8 });
     }
     return persistRun(file, run, actual);
   }, runLock(run.id));
 }
 
-// Lê, aplica e grava sob a trava do run: duas mutações concorrentes não se perdem.
+// Reads, applies and writes under the run lock: two concurrent changes are not lost.
 export function updateRun(repo, id, change) {
   const file = runPath(repo, id);
   return withLock(repo, () => {
     const current = currentRun(file);
-    if (!current) fail("run_not_found", `Run não encontrado: ${id}`, { run: id });
+    if (!current) fail("run_not_found", `Run not found: ${id}`, { run: id });
     const next = change(current);
     return next ? persistRun(file, next, current.rev ?? 0) : current;
   }, runLock(id));
@@ -164,7 +164,7 @@ export function runsFor(repo) {
     .filter(run => run.id && run.repo);
 }
 
-// EPERM é inconclusivo. Um início posterior à trava comprova reutilização do PID.
+// EPERM is inconclusive. A start later than the lock proves the PID was reused.
 export function processStart(pid) {
   const result = spawnSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
     encoding: "utf8", timeout: 1000, env: { LC_ALL: "C", TZ: "UTC" }
@@ -179,7 +179,7 @@ export function processStamp(pid) {
 
 export const dispatcherStamp = processStamp(process.pid);
 
-// Num container sem init, o processo encerrado fica como zumbi e ainda responde ao sinal 0.
+// In a container without init, the ended process stays as a zombie and still answers signal 0.
 function isZombie(pid) {
   if (process.platform !== "linux") return false;
   try {
@@ -242,7 +242,7 @@ export function acquireLock(repo, lockName = "prepare.lock") {
     }
     release();
     if (Date.now() >= deadline) {
-      fail("repo_locked", `Operação em andamento (${lockName}, PID ${owner}). Tente novamente.`, { lock: lockName, pid: owner });
+      fail("repo_locked", `Operation in progress (${lockName}, PID ${owner}). Try again.`, { lock: lockName, pid: owner });
     }
     sleepMs(30 + Math.floor(Math.random() * 60));
   }

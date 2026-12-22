@@ -6,21 +6,21 @@ import { gitEnv, repoTop, runGit } from "./git.mjs";
 import { next, step } from "./output.mjs";
 import { assertWorktreeGit, linkPrint, porcelainZ, runLinks, worktreeGit } from "./workspace.mjs";
 
-// Guarda do checkout principal e da worktree: retrato, comparação e ciência.
+// Guard of the main checkout and the worktree: snapshot, comparison and acknowledgement.
 
-// Retrato interno do checkout principal: branch, HEAD, status, conteúdo e índice de cada caminho sujo.
+// Internal snapshot of the main checkout: branch, HEAD, status, content and index of each dirty path.
 export function snapshot(repo) {
   const top = repoTop(repo);
   const entries = porcelainZ(runGit(top, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]));
-  // Sem o hash do conteúdo, uma escrita num arquivo já modificado passaria despercebida (segue " M").
+  // Without the content hash, a write to an already modified file would go unnoticed (it stays " M").
   const content = {};
   for (const file of entries.keys()) content[file] = contentHash(top, file);
   return { branch: runGit(top, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), head: runGit(top, ["rev-parse", "HEAD"]).trim(),
     entries: Object.fromEntries(entries), content, staged: stagedBlobs(top) };
 }
 
-// Modo e blob no índice de cada caminho preparado: uma troca só no índice (o disco igual, o status
-// "MM" igual) também muda o retrato.
+// Mode and blob in the index of each staged path: a change only in the index (same disk, same "MM"
+// status) also changes the snapshot.
 function stagedBlobs(top) {
   const parts = runGit(top, ["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", "HEAD"]).split("\0");
   const staged = {};
@@ -32,9 +32,9 @@ function stagedBlobs(top) {
   return staged;
 }
 
-// Pastas que ferramentas da própria sessão criam no diretório dela, que é o checkout principal
-// (o Playwright MCP grava page-*.yml e console-*.log em .playwright-mcp/). Arquivo não versionado
-// nelas não entra no retrato.
+// Directories that tools of the session itself create in its directory, which is the main checkout
+// (Playwright MCP writes page-*.yml and console-*.log to .playwright-mcp/). Untracked files in them
+// stay out of the snapshot.
 const TOOL_ARTIFACT_DIRS = [".playwright-mcp/"];
 
 function snapshotEntries(snap) {
@@ -45,8 +45,8 @@ function snapshotEntries(snap) {
   return all;
 }
 
-// Caminhos que apareceram, sumiram ou mudaram (status, conteúdo ou índice) entre dois retratos,
-// e se o HEAD ou a branch mudaram.
+// Paths that appeared, disappeared or changed (status, content or index) between two snapshots, and
+// whether HEAD or the branch changed.
 export function snapshotDiff(left, right) {
   const before = snapshotEntries(left);
   const after = snapshotEntries(right);
@@ -57,12 +57,12 @@ export function snapshotDiff(left, right) {
   }
   for (const file of before.keys()) if (!after.has(file)) paths.add(file);
   const head_changed = left.head !== right.head;
-  // Trocar de branch no mesmo commit não move o HEAD, mas muda o que o checkout é.
+  // Switching branches at the same commit does not move HEAD, but changes what the checkout is.
   const branch_changed = Boolean(left.branch && right.branch && left.branch !== right.branch);
   return { paths: [...paths].sort(), head_changed, branch_changed, clean: !paths.size && !head_changed && !branch_changed };
 }
 
-// Caminhos sujos do checkout principal separados pelo escopo da tarefa.
+// Dirty paths of the main checkout split by the task scope.
 export function dirtySplit(repo, allowed) {
   const paths = [...snapshotEntries({ entries: Object.fromEntries(porcelainZ(runGit(repoTop(repo), ["status", "--porcelain=v1", "-z", "--untracked-files=all"]))) }).keys()];
   const in_scope = paths.filter((file) => inScope(file, allowed));
@@ -73,15 +73,15 @@ export function porcelain(repo) {
   return runGit(repo, ["status", "--porcelain=v1", "--untracked-files=all"]);
 }
 
-// A guarda tem uma regra só. Bloqueia verify, review, o aceite e o deliver:
-// - o .git da worktree trocado, ou o HEAD dela fora da branch da execução na base do prepare
-//   (commit, reset ou checkout feitos de dentro da worktree);
-// - mudança no checkout principal, desde o retrato do prepare, dentro de allowed_paths (disco,
-//   índice ou arquivo não rastreado).
-// Qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, pasta
-// ligada por setup.symlink) não bloqueia: fica em main_changes, com um hash do conjunto, e o aceite
-// pede --ack com esse hash. O hash leva o conteúdo e o índice de cada caminho: se o conjunto mudar
-// depois, a ciência antiga deixa de valer.
+// The guard has a single rule. These block verify, review, acceptance and deliver:
+// - the worktree .git replaced, or its HEAD off the run branch at the prepare base (commit, reset
+//   or checkout done from inside the worktree);
+// - a change in the main checkout, since the prepare snapshot, inside allowed_paths (disk, index or
+//   untracked file).
+// Any other change in the main checkout (outside the scope, HEAD moved forward, branch switch, a
+// directory linked by setup.symlink) does not block: it goes to main_changes, with a hash of the set, and
+// acceptance requires --ack with that hash. The hash covers the content and index of each path: if the
+// set changes later, the old acknowledgement no longer counts.
 export function worktreeGitProblem(run) {
   try {
     assertWorktreeGit(run);
@@ -93,7 +93,7 @@ export function worktreeGitProblem(run) {
     }
     const head = worktreeGit(run, ["rev-parse", "HEAD"]).trim();
     if ((run.branch && ref !== `refs/heads/${run.branch}`) || head !== run.base_sha) {
-      return `O HEAD da worktree saiu da base do prepare (${ref || "detached"} em ${head.slice(0, 12)}): houve commit, reset ou checkout dentro dela.`;
+      return `The worktree HEAD left the prepare base (${ref || "detached"} at ${head.slice(0, 12)}): there was a commit, reset or checkout inside it.`;
     }
     return null;
   } catch (error) {
@@ -116,7 +116,7 @@ export function guardStatus(run) {
     if (!link.print) continue;
     const now = linkPrint(link.target);
     if (now.count !== link.print.count || now.newest !== link.print.newest) {
-      changes.push({ label: `${link.rel}/ (pasta ligada por setup.symlink)`, id: `link\0${link.rel}\0${now.count}\0${now.newest}` });
+      changes.push({ label: `${link.rel}/ (directory linked by setup.symlink)`, id: `link\0${link.rel}\0${now.count}\0${now.newest}` });
     }
   }
   const main_changes = changes.map((item) => item.label);
@@ -125,40 +125,40 @@ export function guardStatus(run) {
   return { ok: true, worktree_trusted: true, blocking: [], main_changes, ack_hash };
 }
 
-// O que mudou fora do escopo, para o coordenador conferir antes do aceite.
+// What changed outside the scope, for the coordinator to check before acceptance.
 export function mainChangesNote(guard) {
   if (!guard?.main_changes?.length) return {};
   return { main_changes: guard.main_changes, ack_hash: guard.ack_hash,
-    main_changes_hint: "O checkout principal mudou fora do escopo desde o prepare. Confira que as mudanças são suas ou do usuário, e não do executor: o aceite pede --ack com ack_hash." };
+    main_changes_hint: "The main checkout changed outside the scope since prepare. Check that the changes come from you or the user, not from the executor: acceptance requires --ack with ack_hash." };
 }
 
-// O aceite exige --ack igual ao hash atual do conjunto de mudanças fora do escopo.
+// Acceptance requires --ack equal to the current hash of the set of changes outside the scope.
 export function ackRequired(run, guard, given) {
   if (!guard.ack_hash || given === guard.ack_hash) return null;
   return { code: 8, body: { error: "ack_required", main_changes: guard.main_changes, ack_hash: guard.ack_hash, ...(given !== undefined ? { ack_stale: true } : {}),
-    next_action: next(`finish --run ${run.id} --accepted yes --ack ${guard.ack_hash}`, "Aceita o diff com ciência das mudanças em main_changes, depois de conferi-las.") } };
+    next_action: next(`finish --run ${run.id} --accepted yes --ack ${guard.ack_hash}`, "Accepts the diff and acknowledges the changes in main_changes, after you have checked them.") } };
 }
 
-// Blob do caminho no índice (vazio se não estiver lá).
+// Blob of the path in the index (empty if it is not there).
 function indexBlob(cwd, rel) {
   return spawnSync("git", ["rev-parse", "--verify", "-q", `:${rel}`], { cwd, env: gitEnv(), encoding: "utf8" }).stdout.trim();
 }
 
 export function guardMessage(status) {
-  if (!status.worktree_trusted) return "O .git ou o HEAD da worktree foi mexido de dentro dela. Não leia o diff com git: mostre ao usuário e descarte a execução.";
-  return "O checkout principal mudou dentro de allowed_paths desde o prepare (veja blocking). Mostre as mudanças ao usuário: desfeitas no principal, a guarda volta a passar; senão, descarte a execução.";
+  if (!status.worktree_trusted) return "The .git or HEAD of the worktree was changed from inside it. Do not read the diff with git: show it to the user and discard the run.";
+  return "The main checkout changed inside allowed_paths since prepare (see blocking). Show the changes to the user: once undone in the main checkout, the guard passes again; otherwise, discard the run.";
 }
 
 export function guardNext(run, status) {
-  return status.worktree_trusted ? step.verify(run.id, "Depois de desfeita a mudança no checkout principal, confere o diff de novo.") : step.discard(run.id);
+  return status.worktree_trusted ? step.verify(run.id, "After the change in the main checkout is undone, checks the diff again.") : step.discard(run.id);
 }
 
 export function guardFailed(run, guard, { code = 8, note = "", ...extra } = {}) {
   return { code, body: { error: "guard_failed", message: `${guardMessage(guard)}${note}`, guard, next_action: guardNext(run, guard), run, ...extra } };
 }
 
-// Estado da execução sem a guarda. Volta a valer quando a mudança que bloqueava sai do checkout
-// principal (ex.: o usuário desfez o arquivo dentro do escopo).
+// State of the run without the guard. It applies again when the blocking change leaves the main checkout
+// (for example, the user undid the file inside the scope).
 export function statusBeforeGuard(run) {
   if (run.exec_status) return { status: run.exec_status, termination: run.exec_termination || run.exec_status };
   const failed = typeof run.exit_code === "number" && run.exit_code !== 0;

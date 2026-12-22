@@ -8,16 +8,16 @@ import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
 import { dropBox, openBoxes, repoKey } from "./state.mjs";
 
-// Testes do coordenador (tests.visible e tests.hidden) e a execução dos critérios com eles. Os ocultos
-// ficam só no estado e em cópias descartáveis, numa raiz irmã dele: nunca na worktree do
-// executor, no prompt, no feedback, no banco de objetos do git nem no patch entregue.
+// Coordinator tests (tests.visible and tests.hidden) and the acceptance criteria run with them. Hidden
+// tests live only in the state and in disposable copies, in a root next to it: never in the executor's
+// worktree, the prompt, the feedback, the git object database or the delivered patch.
 
 const LIMIT = 5 * 1024 * 1024;
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const lstat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
 
-// Conteúdo de um caminho: arquivo pelo hash, link pelo destino.
+// Content of a path: a file by its hash, a link by its target.
 export function contentHash(top, file) {
   const full = path.join(top, file);
   const stat = lstat(full);
@@ -38,8 +38,8 @@ function baseTree(repo, ref) {
   return tree;
 }
 
-// Nomes que denunciam um teste oculto: o caminho, o nome do arquivo (com e sem extensão), o módulo com
-// pontos e as pastas que a base não tem. O que a base ou o escopo já mostram ao executor não é segredo.
+// Names that give away a hidden test: the path, the file name (with and without extension), the dotted
+// module and the directories the base lacks. What the base or the scope already shows the executor is no secret.
 function secretNames(tree, allowed, target, source) {
   const files = [...tree.keys()];
   const known = new Set(files.flatMap((file) => {
@@ -52,7 +52,7 @@ function secretNames(tree, allowed, target, source) {
     const parts = base.split(".");
     for (let i = parts.length; i > 0; i -= 1) {
       const name = parts.slice(0, i).join(".");
-      // "login" de login.hidden.test.js é genérico; o "test_login" de test_login.py, não.
+      // "login" from login.hidden.test.js is generic; "test_login" from test_login.py is not.
       if (name && (i > 1 || parts.length <= 2) && !known.has(name)) names.add(name);
     }
   };
@@ -73,18 +73,18 @@ function secretNames(tree, allowed, target, source) {
 }
 
 const mentions = (text, name) => new RegExp(`(^|[^A-Za-z0-9_-])${escapeRe(name)}(?![A-Za-z0-9_-])`, "i").test(text);
-// Num texto corrido só conta o nome que não se confunde com uma palavra comum.
+// In running text only a name that cannot be mistaken for a common word counts.
 const distinctive = (name) => name.length > 4 && /[./_-]/.test(name);
 
-// Confere os testes do contrato contra a base e guarda os ocultos no estado, pelo hash do conteúdo.
-// `exposed` são os arquivos e pastas do checkout que o contrato já entrega ao executor.
+// Checks the contract tests against the base and keeps the hidden ones in the state, by content hash.
+// `exposed` lists the checkout files and directories the contract already hands to the executor.
 export function storeTests(repo, base, task, { exposed = [], attached = false } = {}) {
   const { visible = [], hidden = [] } = task.tests;
   const tree = baseTree(repo, base);
   const files = [...tree.keys()];
   for (const item of visible) {
     const found = files.filter((file) => (item.endsWith("/") ? file.startsWith(item) : file === item));
-    if (!found.length) fail("invalid_contract", `tests.visible: ${item} não existe na base (${base.slice(0, 12)}). Commite o teste ou passe-o em tests.hidden.`, { field: "tests.visible" });
+    if (!found.length) fail("invalid_contract", `tests.visible: ${item} does not exist in the base (${base.slice(0, 12)}). Commit the test or pass it in tests.hidden.`, { field: "tests.visible" });
   }
   const blobs = new Set([...tree.values()].map((item) => item.blob));
   const realRepo = fs.realpathSync(repo);
@@ -92,24 +92,24 @@ export function storeTests(repo, base, task, { exposed = [], attached = false } 
   const warnings = [];
   const stored = hidden.map(({ source, target }) => {
     const given = path.resolve(repo, source);
-    if (!fs.existsSync(given) || !fs.statSync(given).isFile()) fail("invalid_contract", `tests.hidden: ${source} não é um arquivo.`, { field: "tests.hidden" });
+    if (!fs.existsSync(given) || !fs.statSync(given).isFile()) fail("invalid_contract", `tests.hidden: ${source} is not a file.`, { field: "tests.hidden" });
     const real = fs.realpathSync(given);
-    if ([given, real].some((file) => isSecret(file))) fail("sensitive_file", `tests.hidden recusa arquivo sensível: ${source}`, { field: "tests.hidden" });
+    if ([given, real].some((file) => isSecret(file))) fail("sensitive_file", `tests.hidden refuses a sensitive file: ${source}`, { field: "tests.hidden" });
     const data = fs.readFileSync(real);
-    if (!data.length || data.length > LIMIT) fail("invalid_contract", `tests.hidden: ${source} está vazio ou passa de ${LIMIT / 1024 / 1024} MB.`, { field: "tests.hidden" });
+    if (!data.length || data.length > LIMIT) fail("invalid_contract", `tests.hidden: ${source} is empty or larger than ${LIMIT / 1024 / 1024} MB.`, { field: "tests.hidden" });
     const rel = path.relative(realRepo, real);
     const inside = !rel.startsWith("..") && !path.isAbsolute(rel);
-    if (inside && inScope(rel, task.allowed_paths)) fail("hidden_test_exposed", `tests.hidden: ${source} está dentro de allowed_paths.`, { field: "tests.hidden" });
+    if (inside && inScope(rel, task.allowed_paths)) fail("hidden_test_exposed", `tests.hidden: ${source} is inside allowed_paths.`, { field: "tests.hidden" });
     const blob = runGit(repo, ["hash-object", "--no-filters", "--", real]).trim();
-    if ((inside && tree.has(rel)) || blobs.has(blob)) fail("hidden_test_exposed", `tests.hidden: ${source} já está na base, e o executor o veria na worktree.`, { field: "tests.hidden" });
+    if ((inside && tree.has(rel)) || blobs.has(blob)) fail("hidden_test_exposed", `tests.hidden: ${source} is already in the base, so the executor would see it in the worktree.`, { field: "tests.hidden" });
     if (exposed.some((item) => real === item || real.startsWith(item + path.sep) || (fs.statSync(item).isFile() && sha256(fs.readFileSync(item)) === sha256(data)))) {
-      fail("hidden_test_exposed", `tests.hidden: ${source} também vai ao executor por context_files ou setup.`, { field: "tests.hidden" });
+      fail("hidden_test_exposed", `tests.hidden: ${source} also goes to the executor through context_files or setup.`, { field: "tests.hidden" });
     }
-    if (inside) warnings.push({ code: "hidden_test_in_checkout", source, message: `${source} está no checkout principal, que o executor pode ler. O Regente já guardou uma cópia: tire o arquivo de lá antes do run.` });
+    if (inside) warnings.push({ code: "hidden_test_in_checkout", source, message: `${source} is in the main checkout, which the executor can read. Regente already kept a copy: remove the file from there before the run.` });
     for (let parent = path.posix.dirname(target); parent !== "."; parent = path.posix.dirname(parent)) {
-      if (tree.has(parent)) fail("invalid_contract", `tests.hidden: ${parent} é um link ou arquivo na base; use o caminho real em target.`, { field: "tests.hidden" });
+      if (tree.has(parent)) fail("invalid_contract", `tests.hidden: ${parent} is a link or file in the base; use the real path in target.`, { field: "tests.hidden" });
     }
-    if (files.some((file) => file.startsWith(`${target}/`))) fail("invalid_contract", `tests.hidden: target ${target} é uma pasta na base.`, { field: "tests.hidden" });
+    if (files.some((file) => file.startsWith(`${target}/`))) fail("invalid_contract", `tests.hidden: target ${target} is a directory in the base.`, { field: "tests.hidden" });
     const sha = sha256(data);
     const file = path.join(dir, sha);
     if (!fs.existsSync(file)) {
@@ -124,14 +124,14 @@ export function storeTests(repo, base, task, { exposed = [], attached = false } 
   if (!attached) {
     const shown = [task.brief, task.setup?.command || "", ...task.allowed_paths].join("\n");
     const named = stored.flatMap((item) => item.names).find((name) => distinctive(name) && mentions(shown, name));
-    if (named) fail("hidden_test_exposed", `O brief, o allowed_paths ou o setup cita um teste oculto (${named}), e o executor leria. Tire a menção.`, { field: "brief" });
+    if (named) fail("hidden_test_exposed", `The brief, allowed_paths or setup names a hidden test (${named}), and the executor would read it. Remove the mention.`, { field: "brief" });
   }
   return { tests: { visible, hidden: stored }, warnings };
 }
 
 function readHidden(repo, item) {
   const data = fs.readFileSync(path.join(repoKey(repo).dir, "hidden", item.sha256));
-  if (sha256(data) !== item.sha256) fail("hidden_test_changed", `O teste oculto de ${item.target} mudou no estado. Gere um novo plano.`);
+  if (sha256(data) !== item.sha256) fail("hidden_test_changed", `The hidden test for ${item.target} changed in the state. Create a new plan.`);
   return data;
 }
 
@@ -141,29 +141,29 @@ function citesHidden(run, argv) {
   return hiddenOf(run).some((item) => item.names.some((name) => argv.some((arg) => mentions(arg, name))));
 }
 
-// Como um critério aparece para o executor e o revisor: o comando ou, se ele cita um teste oculto, só o número.
+// How a criterion appears to the executor and the reviewer: the command or, if it names a hidden test, only its number.
 export function criterionName(run, argv) {
-  return citesHidden(run, argv) ? `critério ${run.acceptance.findIndex((item) => JSON.stringify(item) === JSON.stringify(argv)) + 1}` : JSON.stringify(argv);
+  return citesHidden(run, argv) ? `criterion ${run.acceptance.findIndex((item) => JSON.stringify(item) === JSON.stringify(argv)) + 1}` : JSON.stringify(argv);
 }
 
 export function criteriaLines(run) {
-  return (run.acceptance || []).map((argv) => `- ${criterionName(run, argv)}${citesHidden(run, argv) ? ": conferido depois com testes do coordenador, que você não recebe" : ""}`);
+  return (run.acceptance || []).map((argv) => `- ${criterionName(run, argv)}${citesHidden(run, argv) ? ": checked later with coordinator tests that you do not receive" : ""}`);
 }
 
-// Tira de um texto que vai ao executor os nomes e as linhas dos testes ocultos.
+// Removes the names and lines of hidden tests from a text that goes to the executor.
 export function redact(run, text) {
   let out = text;
   for (const item of hiddenOf(run)) {
     const lines = readHidden(run.repo, item).toString("utf8").split("\n").map((line) => line.trim()).filter((line) => line.length >= 16);
-    for (const line of new Set(lines)) out = out.replaceAll(line, "[teste oculto]");
+    for (const line of new Set(lines)) out = out.replaceAll(line, "[hidden test]");
   }
   const names = [...new Set(hiddenOf(run).flatMap((item) => item.names))].filter(distinctive).sort((a, b) => b.length - a.length);
-  for (const name of names) out = out.replace(new RegExp(`(^|[^A-Za-z0-9_-])${escapeRe(name)}(?![A-Za-z0-9_-])`, "gi"), "$1[teste oculto]");
+  for (const name of names) out = out.replace(new RegExp(`(^|[^A-Za-z0-9_-])${escapeRe(name)}(?![A-Za-z0-9_-])`, "gi"), "$1[hidden test]");
   return out;
 }
 
-// Critérios que falharam, como o executor pode vê-los. Com testes ocultos, só vai a saída da repetição
-// feita sem eles (check.visible); sem ela, só o nome do critério.
+// Failed criteria, as the executor may see them. With hidden tests, only the output of the repeat run
+// without them (check.visible) is sent; without that, only the criterion name.
 export function feedbackChecks(run, checks) {
   return checks.filter((check) => check.exit_code !== 0 && !sandboxFailed(check)).map((check) => {
     const shown = hiddenOf(run).length ? check.visible : check;
@@ -172,15 +172,15 @@ export function feedbackChecks(run, checks) {
   });
 }
 
-// Também casa quando o argumento cita algo abaixo de `file` ("lib/a.sh" cita o link ou submódulo "lib").
+// Also matches when the argument names something below `file` ("lib/a.sh" cites the link or submodule "lib").
 const cites = (arg, file) => new RegExp(`(^|[^\\w./-])(\\./)?${escapeRe(file)}(?![\\w-]|\\.\\w)`, "i").test(arg);
 const citedIn = (acceptance = [], files) => files.filter((file) => acceptance.some((argv) => argv.some((arg) => cites(arg, file))));
 
 const same = (a, b) => inScope(a, [b]) && inScope(b, [a]);
 const key = (file) => file.normalize("NFC").toLowerCase();
 
-// O que um caminho é na base. `has`: arquivo, link ou submódulo; `under`: está abaixo de um deles, então
-// só existe se o executor o trocar por uma pasta; `dirs`: as pastas.
+// What a path is in the base. `has`: file, link or submodule; `under`: it is below one of them, so it
+// exists only if the executor replaces that with a directory; `dirs`: the directories.
 function baseIndex(repo, base) {
   const files = [...baseTree(repo, base).keys()];
   const known = new Set(files.map(key));
@@ -188,9 +188,9 @@ function baseIndex(repo, base) {
   return { files, dirs: new Set([...known].flatMap(parents)), has: (file) => known.has(key(file)), under: (file) => parents(key(file)).some((dir) => known.has(dir)) };
 }
 
-// Caminhos citados num critério que já estão na base, ou abaixo de um link, submódulo ou arquivo dela, e
-// não aparecem em allowed_paths pelo caminho exato: o executor não pode alterá-los nem removê-los. O que
-// ele cria numa pasta permitida não entra. Sem `paths`, confere todos os da base que o escopo cobre.
+// Paths cited in a criterion that are already in the base, or below one of its links, submodules or files,
+// and that allowed_paths does not list by exact path: the executor may not change or remove them. What it
+// creates in an allowed directory is not included. Without `paths`, checks every base path in the scope.
 export function protectedCriteria(repo, base, { allowed_paths, acceptance }, paths) {
   const listed = (file) => allowed_paths.some((item) => !item.endsWith("/") && same(file, item));
   if (!paths) return citedIn(acceptance, baseIndex(repo, base).files.filter((file) => inScope(file, allowed_paths) && !listed(file)));
@@ -200,8 +200,8 @@ export function protectedCriteria(repo, base, { allowed_paths, acceptance }, pat
   return cited.filter((file) => index.has(file) || index.under(file));
 }
 
-// Caminhos do diff citados num critério e criados pelo executor. O alvo de um teste oculto não entra: os
-// critérios rodam com o arquivo do coordenador no lugar.
+// Diff paths cited in a criterion and created by the executor. The target of a hidden test is not
+// included: the criteria run with the coordinator's file in its place.
 export function authoredCriteria(run, paths) {
   const cited = citedIn(run.acceptance, paths).filter((file) => !hiddenOf(run).some((item) => same(file, item.target)));
   if (!cited.length) return cited;
@@ -209,7 +209,7 @@ export function authoredCriteria(run, paths) {
   return cited.filter((file) => !index.has(file));
 }
 
-// Caminhos citados num critério que a base não tem e que cabem numa pasta permitida.
+// Paths cited in a criterion that the base lacks and that fit in an allowed directory.
 export function missingCriteria(repo, base, { allowed_paths, acceptance, tests }) {
   const index = baseIndex(repo, base);
   const cited = acceptance.flat().flatMap((arg) => arg.split(/[\s"'`;|&<>()=:,]+/)).map((word) => word.replace(/^(\.\/)+/, ""));
@@ -219,8 +219,8 @@ export function missingCriteria(repo, base, { allowed_paths, acceptance, tests }
     && !tests?.hidden?.some((item) => same(file, item.target)));
 }
 
-// Diff que mexe no que o julga: teste visível, caminho protegido citado num critério ou uma cópia de
-// teste oculto.
+// A diff that touches what judges it: a visible test, a protected path cited in a criterion or a copy of
+// a hidden test.
 export function tamperError(run, diff) {
   const hidden = hiddenOf(run);
   const found = (error, files) => (files.length ? { error, message: MESSAGES[error], files } : null);
@@ -229,7 +229,7 @@ export function tamperError(run, diff) {
     || found("acceptance_tampered", protectedCriteria(run.repo, run.base_sha, run, diff.paths).filter((file) => !hidden.some((item) => same(file, item.target))));
 }
 
-// Grava dentro da cópia sem seguir link: um link ou arquivo no meio do caminho dá lugar a uma pasta.
+// Writes inside the copy without following links: a link or file along the path is replaced by a directory.
 function place(box, rel, data, executable) {
   const parts = rel.split("/");
   let dir = box;
@@ -245,7 +245,7 @@ function place(box, rel, data, executable) {
   fs.chmodSync(file, executable ? 0o755 : 0o644);
 }
 
-// Cópia descartável de uma worktree, com os testes visíveis como estão em `ref` e, se pedido, os ocultos.
+// Disposable copy of a worktree, with the visible tests as they are in `ref` and, if asked, the hidden ones.
 function makeBox(run, source, ref, withHidden) {
   const box = fs.mkdtempSync(path.join(openBoxes(run.repo, run.id), "box-"));
   try {
@@ -267,8 +267,8 @@ function makeBox(run, source, ref, withHidden) {
   }
 }
 
-// Retrato dos arquivos da cópia. Só lê: um `git add` aqui gravaria os ocultos no banco de objetos, que
-// o executor alcança.
+// Fingerprint of the files in the copy. Read-only: a `git add` here would write the hidden tests to the
+// object database, which the executor can reach.
 function fingerprint(run, box, gitDir) {
   const args = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "--git-dir", gitDir, "--work-tree", box, "ls-files", "-z", "-co", "--exclude-standard"];
   const result = spawnSync("git", args, { cwd: box, env: gitEnv(), encoding: "utf8", maxBuffer: MAX_BUFFER });
@@ -277,10 +277,10 @@ function fingerprint(run, box, gitDir) {
   return new Map([...files].map((file) => [file, contentHash(box, file)]));
 }
 
-// Roda os critérios numa cópia descartável de `source`, com os testes do coordenador por cima. Com
-// ocultos, os que não os citam rodam antes numa cópia sem eles, e só essa saída pode ir ao executor: nada
-// do que a rodada com ocultos deixa a alcança. Se um critério falha só com eles, a culpa é do teste
-// oculto. `all` é a linha de base, sem feedback. `mutated` lista o que os critérios mudaram.
+// Runs the acceptance criteria in a disposable copy of `source`, with the coordinator tests on top. With
+// hidden tests, the criteria that do not name them run first in a copy without them, and only that output
+// may go to the executor: nothing left by the hidden round reaches it. If a criterion fails only with them,
+// the hidden test is the cause. `all` is the baseline, without feedback. `mutated` lists what the criteria changed.
 export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = false }) {
   const inBox = (withHidden, work) => {
     const box = makeBox(run, source, ref, withHidden);

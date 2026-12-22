@@ -5,10 +5,10 @@ import path from "node:path";
 import { fail } from "./output.mjs";
 import { dispatcherStamp, ensureDir, pidAlive, processStamp, repoKey, sleepMs, validId, withLock } from "./state.mjs";
 
-// Registro do processo supervisor de cada execução (supervisors/<id>.json no estado): quem é, em que
-// fase está e o resultado final, que o wait devolve. Existe antes do run, durante o preparo da worktree.
+// Record of each run's supervisor process (supervisors/<id>.json in the state): who it is, its phase and
+// the final result, which wait returns. It exists before the run, while the worktree is prepared.
 function jobPath(repo, id) {
-  if (!validId(id)) fail("invalid_arguments", "--run exige um id válido.", { flag: "--run" });
+  if (!validId(id)) fail("invalid_arguments", "--run requires a valid id.", { flag: "--run" });
   return path.join(repoKey(repo).dir, "supervisors", `${id}.json`);
 }
 
@@ -44,7 +44,7 @@ export function withJobLock(repo, id, fn) {
   return withLock(repo, fn, `supervisor-${id}.lock`);
 }
 
-// Supervisor de outro processo ainda vivo (ou inacessível: na dúvida, vivo).
+// Supervisor of another process still alive (or unreachable: when in doubt, alive).
 export function jobActive(job) {
   if (job?.state !== "running" || (job.pid === process.pid && job.stamp === dispatcherStamp)) return false;
   return pidAlive(job.pid, job.stamp) !== false;
@@ -54,8 +54,8 @@ export function jobDead(job) {
   return job?.state === "running" && pidAlive(job.pid, job.stamp) === false;
 }
 
-// Sobe o supervisor num grupo de processos próprio, com a saída em arquivo, e o solta: encerrar o
-// comando que o iniciou não o encerra. Chamar com a trava do job, que o supervisor espera ao nascer.
+// Starts the supervisor in its own process group, with output to a file, and releases it: ending the
+// command that started it does not end it. Call with the job lock held; the supervisor waits for it at birth.
 export function spawnSupervisor(repo, script, fields) {
   const token = crypto.randomUUID();
   const log = path.join(repoKey(repo).dir, "logs", `${fields.id}.supervisor.log`);
@@ -65,7 +65,7 @@ export function spawnSupervisor(repo, script, fields) {
     const child = spawn(process.execPath, [script, "supervise", "--repo", repo, "--run", fields.id, "--token", token],
       { cwd: repo, detached: true, stdio: ["ignore", fd, fd] });
     child.on("error", () => {});
-    if (!child.pid) fail("supervisor_failed", "Não foi possível iniciar o supervisor.");
+    if (!child.pid) fail("supervisor_failed", "Could not start the supervisor.");
     child.unref();
     return writeJob(repo, { ...fields, token, pid: child.pid, stamp: processStamp(child.pid), state: "running", phase: "start",
       started_at: new Date().toISOString(), log });
@@ -78,19 +78,19 @@ function signalGroup(pid, signal) {
   try {
     process.kill(-pid, signal);
   } catch {
-    // O grupo já saiu.
+    // The group is already gone.
   }
 }
 
-// Grupos dos filhos diretos: o executor roda num grupo próprio e pode ainda não estar no run.
+// Groups of the direct children: the executor runs in its own group and may not be in the run yet.
 function childGroups(pid) {
   const result = spawnSync("/bin/ps", ["-axo", "ppid=,pgid="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C" } });
   return String(result.stdout || "").split("\n").map((line) => line.trim().split(/\s+/).map(Number))
     .filter(([ppid, pgid]) => ppid === pid && pgid > 1 && pgid !== pid).map(([, pgid]) => pgid);
 }
 
-// Encerra o grupo do supervisor e o do executor. O supervisor é congelado antes da leitura dos
-// filhos, para não criar outro no meio. Um PID reutilizado por outro processo não é tocado.
+// Stops the supervisor group and the executor group. The supervisor is frozen before its children are
+// read, so it cannot create another meanwhile. A PID reused by another process is left alone.
 export function killSupervised(job, run) {
   const groups = new Set();
   if (pidAlive(job.pid, job.stamp) === true) {
@@ -98,7 +98,7 @@ export function killSupervised(job, run) {
     for (const group of childGroups(job.pid)) groups.add(group);
     groups.add(job.pid);
   } else if (pidAlive(job.pid) === false) {
-    // O líder morreu, mas o grupo (setup, critérios) pode ter sobrado.
+    // The leader died, but the group (setup, acceptance criteria) may be left over.
     groups.add(job.pid);
   }
   if (run?.dispatcher_pid === job.pid && run.pid && run.pid_stamp && processStamp(run.pid) === run.pid_stamp) groups.add(run.pid);

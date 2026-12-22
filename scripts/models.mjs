@@ -9,7 +9,7 @@ export const LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const suffix = /-(low|medium|high|xhigh|max)(?:-fast)?$/;
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 
-// Harness do coordenador: serve para o handoff nativo e para evitar recursão, não exclui executor.
+// The coordinator's harness: used for the native handoff and to avoid recursion; it excludes no executor.
 export function origin(env = process.env) {
   if (env.CLAUDECODE === "1") return "claude";
   if (env.CURSOR_AGENT || env.CURSOR_TRACE_ID) return "cursor";
@@ -22,9 +22,9 @@ export function validModel(id) {
   return typeof id === "string" && MODEL_ID.test(id);
 }
 
-// Família pelo fabricante no id do modelo, não pelo executor: um Cursor com grok e gpt tem
-// revisão cruzada sozinho. Sem fabricante reconhecível (ou sem modelo, no padrão da CLI), a
-// família é presumida pelo executor e não trava nada.
+// Family from the vendor in the model id, not from the executor: a Cursor with grok and gpt has a
+// cross review on its own. Without a recognizable vendor (or without a model, on the CLI default), the
+// family is presumed from the executor and blocks nothing.
 const SINGLE_VENDOR = { codex: "openai", claude: "anthropic" };
 
 export function familyOf(executor, model) {
@@ -34,13 +34,13 @@ export function familyOf(executor, model) {
     : /^gemini(?:[-.]|$)/.test(id) ? "google"
     : /^grok(?:[-.]|$)/.test(id) ? "xai" : null;
   if (vendor) return { family: vendor, presumed: false };
-  // Codex e Claude só rodam modelos do próprio fabricante: sem modelo (padrão da CLI) a família é certa.
+  // Codex and Claude run only their own vendor's models: without a model (CLI default) the family is certain.
   if (!id && SINGLE_VENDOR[executor]) return { family: SINGLE_VENDOR[executor], presumed: false };
   return { family: `${executor}?`, presumed: true };
 }
 
-// Id sem o sufixo de esforço, só nos executores que põem o esforço no nome (grok-4.7-high -> grok-4.7
-// no Cursor, gemini-4-neon-high -> gemini-4-neon no Antigravity). Nos outros, -max é parte do id.
+// Id without the effort suffix, only in executors that put the effort in the name (grok-4.7-high -> grok-4.7
+// in Cursor, gemini-4-neon-high -> gemini-4-neon in Antigravity). In the others, -max is part of the id.
 const nameEffort = /-(low|medium|high|xhigh)$/;
 export function baseModel(id, executor) {
   if (executor === "cursor") return String(id).replace(/-fast$/, "").replace(nameEffort, "");
@@ -48,12 +48,12 @@ export function baseModel(id, executor) {
   return String(id);
 }
 
-// Nível de independência de uma revisão em relação ao autor.
+// Independence level of a review relative to the author.
 export function independence(author, reviewer) {
   const a = familyOf(author.executor, author.model);
   const r = familyOf(reviewer.executor, reviewer.model);
   if (!a.presumed && !r.presumed && a.family !== r.family) return "cross_family";
-  const id = (spec) => `${spec.executor}:${spec.model ? baseModel(spec.model, spec.executor) : "(padrão)"}`;
+  const id = (spec) => `${spec.executor}:${spec.model ? baseModel(spec.model, spec.executor) : "(default)"}`;
   const sameModel = author.model && reviewer.model
     ? baseModel(author.model, author.executor) === baseModel(reviewer.model, reviewer.executor)
     : id(author) === id(reviewer);
@@ -62,7 +62,7 @@ export function independence(author, reviewer) {
 
 export const INDEPENDENCE = ["same_model_clean_context", "same_family_other_model", "cross_family"];
 
-// Cache só durante a chamada do dispatcher. Não persiste preferências nem credenciais.
+// Cached only during the dispatcher call. Preferences and credentials are not persisted.
 const catalogs = new Map();
 export function discover(executor, bin) {
   if (!bin || !["cursor", "antigravity"].includes(executor)) return [];
@@ -88,10 +88,10 @@ export function agyModelId(model, effort = "medium") {
   return model + "-" + (model.endsWith("-carbon") && level === "xhigh" ? "high" : level);
 }
 
-// Os apelidos da CLI do Claude sempre apontam para a versão mais nova de cada linha.
+// The Claude CLI aliases always point to the newest version of each line.
 export const CLAUDE_MODELS = ["opus", "sonnet", "haiku", "fable"];
 
-// O Codex guarda o catálogo da conta em $CODEX_HOME/models_cache.json (padrão ~/.codex).
+// Codex keeps the account catalog in $CODEX_HOME/models_cache.json (default ~/.codex).
 export function codexModels(env = process.env) {
   const home = env.CODEX_HOME || path.join(os.homedir(), ".codex");
   try {
@@ -101,12 +101,12 @@ export function codexModels(env = process.env) {
       .map((m) => m.slug);
     if (ids.length) return { ids, source: "codex_cache" };
   } catch {
-    // Sem catálogo legível.
+    // No readable catalog.
   }
   return { ids: [], source: "unavailable" };
 }
 
-// Modelos disponíveis agora em um executor instalado, com a família de cada um.
+// Models available now in an installed executor, with the family of each one.
 export function modelsOf(executor, bin, env = process.env) {
   if (!bin) return { models: [], source: "not_installed" };
   let ids, source;

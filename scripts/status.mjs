@@ -12,9 +12,9 @@ import { pidAlive, readRun, runPath, runsFor, stateRoot } from "./state.mjs";
 import { jobActive, jobsFor, readJob } from "./supervisor.mjs";
 import { computeDiffHash, porcelainZ, worktreeGit } from "./workspace.mjs";
 
-// Situação e espera de execuções.
+// State of runs and waiting for them.
 
-// Espera o supervisor terminar e devolve o resultado dele, com o mesmo código de saída.
+// Waits for the supervisor to finish and returns its result, with the same exit code.
 export async function waitRun(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   if (opts.group !== undefined) return waitGroup(repo, opts);
@@ -27,10 +27,10 @@ export async function waitRun(opts) {
     }
     return job.state === "finished" ? job.result : null;
   }, () => ({ run: opts.run, status: "running", activity: status({ repo, run: opts.run }).body.activity,
-    next_action: [step.wait(opts.run, "Continua esperando."), next(`cancel --run ${opts.run}`, "Encerra a execução e preserva o diff.")] }));
+    next_action: [step.wait(opts.run, "Keeps waiting."), next(`cancel --run ${opts.run}`, "Stops the run and keeps the diff.")] }));
 }
 
-// Última linha não vazia de um log, lida do fim do arquivo.
+// Last non-empty line of a log, read from the end of the file.
 function lastLine(file) {
   const size = fs.statSync(file, { throwIfNoEntry: false })?.size;
   if (!size) return null;
@@ -61,7 +61,7 @@ function runActivity(run) {
   };
 }
 
-// Execução sem run: o supervisor ainda prepara a worktree, ou parou antes de tê-la.
+// Execution without a run: the supervisor is still preparing the worktree, or stopped before it had one.
 function preparingStatus(job) {
   if (job.state === "finished") return { ...job.result, body: { ...job.result.body, run: job.result.body.run || { id: job.id, status: "failed" } } };
   return { code: 0, body: { run: { id: job.id, status: "running", phase: job.phase },

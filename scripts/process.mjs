@@ -4,18 +4,18 @@ import { finished } from "node:stream/promises";
 import { updateRun } from "./state.mjs";
 import { writeJob } from "./supervisor.mjs";
 
-// Processos filhos, faxina na saída e o registro do supervisor em curso.
+// Child processes, cleanup on exit and the record of the current supervisor.
 
 const activeChildren = new Set();
-// Faxina que precisa rodar mesmo quando um sinal encerra o processo (process.exit pula o finally).
+// Cleanup that must run even when a signal ends the process (process.exit skips finally).
 const exitCleanups = new Set();
 export function onExit(fn) {
   exitCleanups.add(fn);
   return () => exitCleanups.delete(fn);
 }
-// A execução em curso neste processo, que um sinal marca como interrompida.
+// The run in progress in this process, which a signal marks as interrupted.
 export const active = { repo: null, run: null };
-// Preenchido só no processo supervisor: o repositório e o registro dele.
+// Set only in the supervisor process: the repository and its record.
 export const supervising = { repo: null, job: null };
 
 function killGroup(child) {
@@ -74,7 +74,7 @@ export function phase(name, fields = {}) {
 export function stopActive(signal) {
   for (const child of activeChildren) killGroup(child);
   for (const cleanup of exitCleanups) {
-    try { cleanup(); } catch { /* A faxina segue com os outros itens. */ }
+    try { cleanup(); } catch { /* Cleanup goes on with the other items. */ }
   }
   if (active.repo && active.run) {
     try {

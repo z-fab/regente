@@ -4,8 +4,8 @@ import path from "node:path";
 import { EXECUTORS, validModel } from "./models.mjs";
 import { fail } from "./output.mjs";
 
-// Preferências do usuário: harnesses permitidos, proibidos e padrões por atividade. O arquivo
-// global vale para todos os repositórios; o .regente.json na raiz do repositório só restringe.
+// User preferences: allowed harnesses, forbidden ones and defaults per activity. The global file
+// applies to every repository; the .regente.json at the repository root can only restrict.
 export const ACTIVITIES = ["implement", "review", "ask"];
 export const REPO_FILE = ".regente.json";
 
@@ -18,12 +18,12 @@ export function globalFile(env = process.env) {
   return path.join(configHome(env), "config.json");
 }
 
-// "executor" ou "executor:modelo" (o modelo é opcional: sem ele vale o padrão da CLI).
-export function parseSpec(text, what = "executor:modelo") {
-  if (typeof text !== "string" || !text.trim()) fail("invalid_executor", `${what} vazio.`, { value: text });
+// "executor" or "executor:model" (the model is optional: without it the CLI default applies).
+export function parseSpec(text, what = "executor:model") {
+  if (typeof text !== "string" || !text.trim()) fail("invalid_executor", `${what} is empty.`, { value: text });
   const [executor, model, extra] = text.trim().split(":");
   if (extra !== undefined || !EXECUTORS.includes(executor) || (model !== undefined && !validModel(model))) {
-    fail("invalid_executor", `${what} inválido: "${text}". Use executor ou executor:modelo, com executor ${EXECUTORS.join(", ")}.`, { value: text });
+    fail("invalid_executor", `Invalid ${what}: "${text}". Use executor or executor:model, with executor one of ${EXECUTORS.join(", ")}.`, { value: text });
   }
   return { executor, model: model ?? null };
 }
@@ -35,21 +35,21 @@ function validRule(rule) {
 }
 
 export function validate(config, file) {
-  const bad = (detail, field) => fail("invalid_config", `Configuração inválida em ${file}: ${detail}`, { file, field });
-  if (!config || typeof config !== "object" || Array.isArray(config)) bad("esperado um objeto JSON.");
-  for (const key of Object.keys(config)) if (!["harnesses", "never", "defaults"].includes(key)) bad(`campo desconhecido ${key}.`, key);
+  const bad = (detail, field) => fail("invalid_config", `Invalid configuration in ${file}: ${detail}`, { file, field });
+  if (!config || typeof config !== "object" || Array.isArray(config)) bad("expected a JSON object.");
+  for (const key of Object.keys(config)) if (!["harnesses", "never", "defaults"].includes(key)) bad(`unknown field ${key}.`, key);
   if (config.harnesses !== undefined && (!Array.isArray(config.harnesses) || config.harnesses.some((h) => !EXECUTORS.includes(h)))) {
-    bad(`harnesses aceita ${EXECUTORS.join(", ")}.`, "harnesses");
+    bad(`harnesses accepts ${EXECUTORS.join(", ")}.`, "harnesses");
   }
   if (config.never !== undefined && (!Array.isArray(config.never) || !config.never.every(validRule))) {
-    bad('never aceita "executor" ou "executor:glob-de-modelo", como "cursor:claude-*".', "never");
+    bad('never accepts "executor" or "executor:model-glob", such as "cursor:claude-*".', "never");
   }
   const defaults = config.defaults ?? {};
-  if (typeof defaults !== "object" || Array.isArray(defaults)) bad("defaults deve ser um objeto.", "defaults");
+  if (typeof defaults !== "object" || Array.isArray(defaults)) bad("defaults must be an object.", "defaults");
   for (const [key, value] of Object.entries(defaults)) {
-    if (!ACTIVITIES.includes(key)) bad(`defaults.${key} não existe: use ${ACTIVITIES.join(", ")}.`, `defaults.${key}`);
+    if (!ACTIVITIES.includes(key)) bad(`defaults.${key} does not exist: use ${ACTIVITIES.join(", ")}.`, `defaults.${key}`);
     const list = key === "ask" ? value : [value];
-    if (!Array.isArray(list) || !list.length || list.length > 3) bad(`defaults.${key} inválido.`, `defaults.${key}`);
+    if (!Array.isArray(list) || !list.length || list.length > 3) bad(`defaults.${key} is invalid.`, `defaults.${key}`);
     for (const item of list) {
       try { parseSpec(item, `defaults.${key}`); } catch (error) { bad(error.message, `defaults.${key}`); }
     }
@@ -66,27 +66,27 @@ function readConfig(file) {
     throw error;
   }
   let config;
-  try { config = JSON.parse(text); } catch (error) { fail("invalid_config", `Configuração ilegível em ${file}: ${error.message}`, { file }); }
+  try { config = JSON.parse(text); } catch (error) { fail("invalid_config", `Unreadable configuration in ${file}: ${error.message}`, { file }); }
   return validate(config, file);
 }
 
 const globRe = (glob) => new RegExp("^" + glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
 
-// Regra que recusa ({ reason, message }), ou null. Um padrão de modelo não alcança o padrão da CLI (modelo ausente).
+// The rule that refuses ({ reason, message }), or null. A model pattern does not reach the CLI default (no model).
 export function forbidden(config, executor, model) {
   if (config.harnesses && !config.harnesses.includes(executor)) {
-    return { reason: "not_in_harnesses", message: `${executor} está fora de harnesses (${config.harnesses.join(", ")}).` };
+    return { reason: "not_in_harnesses", message: `${executor} is not in harnesses (${config.harnesses.join(", ")}).` };
   }
   for (const rule of config.never || []) {
     const [ruleExecutor, glob] = rule.split(":");
     if (ruleExecutor !== executor) continue;
-    if (glob === undefined) return { reason: "never", rule, message: `${executor} está em never.` };
-    if (model && globRe(glob).test(model)) return { reason: "never", rule, message: `${executor}:${model} casa com a regra never "${rule}".` };
+    if (glob === undefined) return { reason: "never", rule, message: `${executor} is in never.` };
+    if (model && globRe(glob).test(model)) return { reason: "never", rule, message: `${executor}:${model} matches the never rule "${rule}".` };
   }
   return null;
 }
 
-// Config efetiva: a global, restringida pela do repositório. Cada valor diz de onde veio.
+// Effective config: the global one, restricted by the repository's. Each value says where it came from.
 export function loadConfig(repo, env = process.env) {
   const files = { global: globalFile(env), repo: repo ? path.join(repo, REPO_FILE) : null };
   const global = readConfig(files.global);
@@ -111,7 +111,7 @@ export function loadConfig(repo, env = process.env) {
     const repoOk = fromRepo !== undefined && [].concat(fromRepo).every((item) => {
       const spec = parseSpec(item);
       const refusal = forbidden(config, spec.executor, spec.model);
-      if (refusal) warnings.push({ code: "default_ignored", source: "repo", activity: key, message: `defaults.${key} do repositório ignorado: ${refusal.message}` });
+      if (refusal) warnings.push({ code: "default_ignored", source: "repo", activity: key, message: `defaults.${key} from the repository ignored: ${refusal.message}` });
       return !refusal;
     });
     if (repoOk) {
@@ -121,7 +121,7 @@ export function loadConfig(repo, env = process.env) {
       const ok = [].concat(global.defaults[key]).every((item) => {
         const spec = parseSpec(item);
         const refusal = forbidden(config, spec.executor, spec.model);
-        if (refusal) warnings.push({ code: "default_ignored", source: "global", activity: key, message: `defaults.${key} global ignorado: ${refusal.message}` });
+        if (refusal) warnings.push({ code: "default_ignored", source: "global", activity: key, message: `global defaults.${key} ignored: ${refusal.message}` });
         return !refusal;
       });
       if (ok) {

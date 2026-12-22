@@ -42,7 +42,7 @@ export async function observe(root, cmd, opts, stamp, action) {
 }
 
 function jobFile(root, id) {
-  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) fail("invalid_arguments", "--job inválido.", { flag: "--job" });
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(id)) fail("invalid_arguments", "Invalid --job.", { flag: "--job" });
   return path.join(root, "jobs", id + ".json");
 }
 

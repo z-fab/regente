@@ -1,88 +1,61 @@
 # Changelog
 
-## Não lançado
+## Unreleased
 
-### Sigilo dos testes ocultos
-- A sandbox dos critérios nega a leitura de todo o estado do Regente, das outras worktrees do repositório, das cópias de outras rodadas e dos `source` dos ocultos. Antes, o código do executor podia ler o teste oculto ali e imprimi-lo na saída que volta para ele.
-- As cópias descartáveis dos critérios e do `deliver`, com o `TMPDIR` deles, saem do estado e ficam numa pasta irmã (`<estado>-boxes`), que os executores não escrevem por padrão. Um link no lugar da pasta é recusado, e o Claude pela CLI não a lê nem escreve.
-- Com ocultos, a rodada sem eles, cuja saída vai ao executor, roda antes da rodada com eles. Ao fim de cada critério, o grupo de processos dele é encerrado, e também se o Regente morrer no meio.
-- Com ocultos, a sandbox do macOS fecha também memória compartilhada, preferências, área de transferência e a lista de processos entre uma tentativa e a próxima. Os critérios não abrem mais apps nem criam jobs do launchd.
-- O `plan` avisa `hidden_tests_readable` quando a CLI do executor não impede a leitura do estado. `references/errors.md` ganhou a lista de avisos.
+### Breaking
+- The skill, messages, prompts and documentation are in English. The coordinator still talks to the user in their language.
+- No routing: the executor comes from the contract or from the config's `implement` default, and without either `plan` stops with `executor_required`. Without `model` or `effort`, the CLI's own default applies.
+- Every error has `error` (a stable code) and `message`; `hint` and `fix` are gone. `next_action` is `{command, why}` or a list of them, with the full command. `warnings` is a list of `{code, message, ...}`. Codes are in `references/errors.md`.
+- `run` returns at once and a detached supervisor does the work. Use `run --wait` or `wait` for the result.
+- `deliver` applies the accepted patch to the main checkout with no commit and no staging. `merge-check`, `deliver --copy` and the commit in the worktree are gone.
+- Contract fields removed, each with a clear error: `role`, `profile`, `isolation`, `confirm_inplace`, `base_sha`, `repo`, `brief_path`, `guard_ignore` and `guard_tolerate`. Unknown fields are refused. The `inplace` mode is gone.
+- Commands removed: `probe`, `models`, `stats`, `shot`, `verdict` (use `finish --accepted yes|no`), `resume`, `prepare`, `start`, `collect`, `note-write`, `extend`, `guard-rebase`, `guard-snapshot` and `guard-check`. Options removed: `amend --extra-write`, `ask --text-only`, `--panel 2|3`, `--retry-quota`, `--tolerated` and `--authorized`.
+- Roles are only `build` and `review`, with no fixed model. `ui`, `polish` and `explore` are gone.
+- In handoffs, `prompt_file` and `record_file` replace `handoff_file` and `record_command`.
 
-### Contrato de saída
-- Todo erro traz `error` (código estável em `snake_case`) e `message` (o texto). Saíram `hint`, `fix` e o texto livre em `error`; `detail` fica só para a saída crua do git e do setup. Os códigos estão em `references/errors.md`.
-- `next_action` é sempre `{command, why}` ou uma lista deles, com o comando completo e o `--repo` da chamada. Quando não há comando a sugerir, o campo não vem.
-- Erros de uso e de contrato dizem onde: `flag`, `field`, `paths`, `value`. Arquivo de entrada ausente, contrato que não é JSON, pasta fora do git e job desconhecido ganharam código próprio.
-- O `ranking` do best-of-n traz `error` e `message` por candidato no lugar de `reason`, e o painel com falha sai com `panel_failed`.
-- O handoff do `run` traz `handoff.prompt_file` e `handoff.subagent_type` no lugar de `handoff_file`; o do `review` traz `record_file`, e o comando de registro fica em `next_action`, no lugar de `record_command`.
-- `acceptance_tampered` só reprova quando o diff altera ou remove um arquivo da base citado num critério. Arquivo novo numa pasta permitida passa, e o `acceptance_file_not_listed` do `plan` segue a mesma regra.
-- `cancel --group <id>` encerra todos os candidatos que ainda rodam.
+### Added
+- `init` and a config with allowed harnesses, `never` rules and defaults per activity. A `.regente.json` in the repository can only restrict it.
+- `doctor` finds the installed CLIs, their models and families, the sandbox test and confirmed usage limits. It replaces `probe` and `models`. `doctor` and `init` also work outside a git repository.
+- `wait`, `cancel` and `status` with the phase, last line and times. An interrupted or cancelled run keeps its diff.
+- A retry sends the executor the failed criteria, the rejection note, the `deliver` failure and the open findings, and resumes its session when the CLI allows it.
+- Coordinator tests: `tests.visible` (read-only) and `tests.hidden` (not given to the executor). `verify --with-tests-from <run>` uses tests written by another run.
+- Baseline: the criteria run on the base before the executor, and `acceptance_passes_on_base` names those that already pass.
+- Best-of-n: `candidates` runs the same contract with two or three executors. `wait`, `status` and `cancel` accept `--group`, and accepting one candidate rejects the others.
+- `max_attempts` per `task_key`, from 1 to 20.
+- `plan` warnings: `scope_overlap`, `submodules_missing`, `acceptance_file_not_listed`, `acceptance_file_missing` and `hidden_tests_readable`. Files cited in the criteria and created by the executor give `acceptance_authored_by_executor`.
+- Inside Claude Code, runs and reviews by Claude go through subagents, and `review --record` registers the review.
+- Guides in `references/`: contract, review, config, best-of-n, property testing and errors.
 
-### Testes do coordenador e best-of-n
-- Contrato ganha `tests.visible` (na base, só leitura: diff que os toca reprova com `tests_tampered`) e `tests.hidden` (copiados para o estado no `plan`, com hash). O executor não recebe os ocultos na worktree, no prompt nem no feedback. Com `tests`, `verify` e `deliver` rodam os critérios numa cópia descartável, com os testes por cima; o patch nunca os leva. Diff com cópia de um oculto reprova com `hidden_test_leaked`.
-- Diff que altera ou remove um arquivo da base citado num critério reprova com `acceptance_tampered`, a menos que `allowed_paths` o liste pelo caminho exato; o `plan` avisa com `acceptance_file_not_listed`. Vale também para o link, submódulo ou arquivo da base que está no caminho citado.
-- Arquivo citado num critério e criado pelo executor gera aviso: `acceptance_file_missing` no `plan`, `acceptance_authored_by_executor` no `verify`, `wait` e `status`.
-- Linha de base: antes do executor, os critérios rodam sobre a base (`baseline`), e os que já passam saem em `acceptance_passes_on_base`.
-- `verify --with-tests-from <run>` usa como ocultos os testes escritos por outra execução verificada.
-- Best-of-n: `candidates` (2 ou 3) no lugar de `executor` e `model` sobe uma execução por candidato, no mesmo `task_key`. `status --group` e `wait --group` acompanham e devolvem o `ranking`; aceitar um candidato recusa os demais.
-- O feedback da nova tentativa leva também a nota da recusa, o diff que mexeu no que não podia e a falha do `deliver` (`deliver_conflict`, `deliver_acceptance_failed`).
-- O Claude executor fora do Claude Code não lê a pasta de estado do repositório.
-- `warnings` é sempre uma lista de objetos `{code, message, ...}`.
-- Guia novo em `references/property-testing.md`.
+### Changed
+- One guard rule: a change in the main checkout inside `allowed_paths`, or in the worktree's git, blocks. Any other change is listed in `main_changes` and accepting needs `--ack <hash>`.
+- `deliver` checks the patch on the current HEAD in a disposable worktree, with the plan's setup and the criteria, before it applies it.
+- One harness is enough: `review` and `ask` accept the author's executor with another model. Reviews record their independence, and `risk: high` requires at least another model.
+- `ask --panel` takes an explicit list of `executor:model`. A change in the main checkout during a question no longer fails the answer.
+- Only a usage limit confirmed by the CLI with a reset time blocks an executor.
+- A run's `status` becomes `verified` or `failed` after verification. `termination` keeps how the executor stopped.
+- `cleanup` removes delivered and rejected runs without `--discard`. A run with a diff that was not delivered needs it.
+- Kondo is optional: Regente no longer imports the neighboring plugin and only suggests commands.
+- `dispatch.mjs` was split into modules.
 
-### Execução destacada, repetição com feedback e escopo cruzado
-- `run` devolve `{ run: <id>, status: "running" }` na hora. Um supervisor destacado prepara a worktree, executa com o prazo `timeout_sec`, coleta e verifica; encerrar o processo do coordenador não o encerra. `run --wait` espera o fim.
-- Novos `wait --run <id> [--timeout-sec N]` (devolve o resultado da execução com o mesmo código de saída; código 9 e `wait_timeout` se só o prazo do wait acabou) e `cancel --run <id>` (encerra executor e supervisor, marca `cancelled` e preserva o diff; no preparo, remove a worktree).
-- `status --run` mostra a fase, a última linha e os tempos. Supervisor morto vira `interrupted`, e o executor que sobrou é encerrado. Com o supervisor ativo, `verify`, `review`, `finish`, `amend`, `deliver` e `cleanup` recusam com `run_still_running`.
-- O `status` do run passa a `verified` quando os critérios passam e a `failed` quando falham ou o diff está vazio ou fora do escopo; `termination` continua dizendo como o executor parou.
-- Saiu `extend`, com o arquivo de prazo e o aviso de 30 minutos (`checkpoint_due`).
-- `run --run <id>` leva ao executor os critérios que falharam (comando e fim da saída) e os achados abertos da última revisão, e retoma a sessão (`codex exec ... resume`, `claude --resume`, `cursor --resume`, `agy --conversation`). Sessão que a CLI não encontra vira sessão nova na mesma tentativa. O Claude executor passa a guardar a sessão.
-- `plan` avisa `scope_overlap` (execução e caminhos) quando `allowed_paths` cruza o de outra execução aberta do repositório. Não bloqueia.
-- `deliver` roda o `setup.command` do plano na worktree descartável, antes dos critérios; o que ele gera não entra na entrega, e a falha sai em `deliver_setup_failed`. Critério que passa do prazo ali conta como falha do critério, não da sandbox.
+### Fixed
+- `cleanup --delete-branch` no longer deletes a branch with commits outside HEAD (`branch_unmerged`).
+- A diff that changes agent configuration no longer blocks acceptance with `risk: high`: the reviewer runs in a neutral directory.
+- Concurrent writes to a run no longer overwrite each other (`run_changed_since_snapshot`).
+- Verification, review and verdict are tied to the plan, the base and the diff.
+- The guard sees staged-only changes and a branch switch on the same commit.
+- `cleanup --list` finds orphan worktrees again, and an interrupted `ask` removes its worktree.
+- A slow criterion gives `acceptance_timeout`, `verification_mutated` lists the changed files, and an empty answer gives `empty_answer`.
+- Sensitive files are recognized by name, not by a piece of the path.
+- `-max` in a model id is no longer read as effort.
+- On Linux, a zombie process counts as ended.
 
-### Guarda única e entrega por patch
-- A guarda tem uma regra só. Bloqueia `verify`, `review`, `finish --accepted yes` e `deliver` uma mudança no checkout principal dentro de `allowed_paths` (disco, índice, não rastreado, origem de rename) ou o `.git`/HEAD da worktree mexido de dentro dela (`worktree_git_changed`, inclusive commit na worktree). Qualquer outra mudança no principal (fora do escopo, HEAD que avançou, troca de branch, pasta de `setup.symlink`) não bloqueia: sai em `main_changes` com `ack_hash`, e `finish --accepted yes` exige `--ack <hash>` igual ao atual (`ack_required`; hash velho sai com `ack_stale`). O retrato é interno.
-- Saíram `guard-rebase`, `guard-snapshot`, `guard-check`, `guard_ignore`, `guard_tolerate` (com erro claro no contrato), as pastas toleradas do kondo, `--tolerated`, o avanço aprovado da guarda e a detecção de rebase da worktree.
-- `deliver --run <id> [--yes]` é a entrega: só para execução aceita, com o diff igual ao aceito (`diff_changed_since_acceptance`). Numa worktree descartável no HEAD atual do principal, aplica o patch aceito (`git apply --3way`) e roda os critérios na sandbox, com os mesmos `setup.link`/`setup.symlink`; falhando, recusa com `deliver_conflict` ou `deliver_acceptance_failed` e nada é aplicado. Passando, aplica no checkout principal o resultado conferido com `git apply` (remoções, renomes, arquivos novos e binários), sem commit nem stage; o commit é do coordenador. A execução fica `delivered`.
-- Saíram `merge-check` (e `--authorized`), `deliver --copy` e o fluxo de commit do coordenador na worktree. O `finish` não depende de commit: o aceite aponta `deliver --run <id> --yes`, e depois da entrega `finish --cleanup` remove a worktree.
-- `cleanup`: execução entregue ou recusada (com a worktree no diff entregue ou recusado) sai sem `--discard`, e a branch dela conta como integrada; aceita e não entregue, ou com diff, recusa com `discard_required`.
-- `ask` não reprova mais a resposta quando o checkout principal muda durante a consulta: lista em `main_changes`.
-- `doctor` e `init` funcionam fora de um repositório git. No Linux, processo zumbi (container sem init) conta como encerrado.
-- Config de agente ignorada pelo git (`.claude/settings.local.json`, por exemplo) criada ou alterada pelo executor também leva a revisão à pasta neutra e barra a repetição. A que o preparo criou não conta.
-- Kondo opcional: o Regente não importa mais o plugin vizinho; com `.kondo/` presente, só sugere o comando do cartão (`references/kondo.md`).
-
-### Correções de aceite e isolamento
-- `cleanup --run <id> --delete-branch` só apaga branch integrada no HEAD (ou sem commits próprios). Com commits fora dele, recusa com `branch_unmerged` sem remover nada; `--discard` confirma o descarte.
-- Diff que mexe em configuração de agente (`.claude/`, `AGENTS.md`...) não trava mais o aceite com `risk: high`: o `review` roda o revisor numa pasta neutra, só com o diff e o contrato, e registra `context: "neutral"`.
-- Dentro do Claude Code, `review --executor claude` devolve o prompt do subagente (`handoff.prompt_file`, com o diff em arquivo) e `review --run <id> --record <arquivo.json> --model <m> [--diff-hash <h>]` registra o parecer: o JSON passa pelo schema de revisão e fica preso ao diff e à base.
-- A execução pelo Claude dentro do Claude Code fica em `handoff`, com o prompt do subagente em `handoffs/<id>.md` no estado (worktree absoluta, escopo, critérios, modelo); `run --run <id>` grava o mesmo prompt, e o `verify` fecha o ciclo.
-- Verificação, revisão e veredito ficam presos ao plano, à base e ao diff.
-- A guarda do checkout principal vê mudança só no índice (o blob preparado de cada caminho) e troca de branch no mesmo commit.
-- Toda gravação de execução passa por uma trava do run e confere a versão (`rev`): uma gravação sobre uma leitura velha é recusada com `run_changed_since_snapshot`, em vez de apagar a outra.
-- `setup.link` só copia arquivo ignorado pelo Git, sem `..` nem `.git`, e não sobrescreve nada na worktree.
-
-### Outras correções
-- `cleanup --list` volta a achar worktrees órfãs (a pasta das worktrees leva o hash do repositório).
-- `ask` com resposta vazia sai com `empty_answer`; `ask --check --job <id>` não reserva o id; um SIGINT no meio do `ask` remove a worktree da consulta.
-- `plan` e `run` avisam (`warnings`) quando o repositório tem submódulos, que a worktree não traz.
-- O modelo efetivo do Codex e do Antigravity sai dos eventos JSONL.
-- O parecer é o último objeto JSON válido da resposta, sem regex gulosa.
-- Arquivo sensível é reconhecido pelo nome (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `credentials*`, `secrets*`), não por trecho no meio do caminho.
-- `brief_path` saiu do contrato.
-- O id de modelo só perde o sufixo de esforço no executor que o põe no nome; `-max` nunca é esforço.
-- Critério que passa do prazo (`ORCHESTRATOR_CHECK_TIMEOUT_SEC`, padrão 300 s) sai como `acceptance_timeout`, e `verification_mutated` lista os arquivos mudados (`mutated`).
-- A aprovação do `amend` vale para a execução, o escopo novo e o diff, e não cai com um `verify` no meio.
-
-### Escolha explícita, config e superfície menor
-- Sem roteamento: o executor vem do contrato ou do padrão `implement` da config; sem nenhum dos dois, o `plan` para em `executor_required` com os executores instalados e sugere `init`. `model` e `effort` são opcionais: sem eles nenhuma CLI recebe `--model` nem esforço, e vale o padrão dela. O `plan` mostra `choice` (executor, modelo ou "padrão da CLI", `why: contract|config`, `review_required`). O `risk` não muda o executor nem o modelo.
-- Saíram do contrato `role`, `profile`, `isolation`, `confirm_inplace`, `base_sha`, `repo` (o `plan` grava a base e o repositório) e `brief_path`, cada um com erro claro; campo desconhecido também é recusado. Toda execução roda em worktree: o modo `inplace` saiu. Novo campo `max_attempts` (1 a 20, padrão 4) por `task_key`; a tentativa extra do `amend` saiu.
-- Papéis: só `roles/build.md` e `roles/review.md`, sem modelo fixo. O `review.md` serve à revisão e à consulta e permite comandos de leitura no Bash. `ui`, `polish` e `explore` saíram.
-- `doctor` absorve `probe` e `models`: por executor, instalação, versão, autenticação quando detectável, teste de sandbox (`doctor --canary [executor]`), limite confirmado com `resets_at` e os modelos disponíveis agora (Codex pelo `models_cache.json`, Cursor e Antigravity pela listagem da CLI, Claude pelos apelidos opus, sonnet, haiku e fable). A família sai do fabricante no id do modelo (`gpt`/`o<n>`/`codex` → openai, `claude`/`opus`/`sonnet`/`haiku`/`fable` → anthropic, `gemini` → google, `grok` → xai); sem fabricante reconhecível fica `"<executor>?"` com `presumed: true`. A lista fixa de modelos do Codex saiu.
-- Cotas: só o limite confirmado pela CLI, com horário de volta, bloqueia o executor. Limite sem horário é informado e não bloqueia. Saíram as estimativas e o `--retry-quota`.
-- `init` e config: `~/.config/regente/config.json` (respeita `XDG_CONFIG_HOME`) com `harnesses`, `never` e `defaults` (`implement`, `review`, `ask`). `init` sem flags devolve o que o `doctor` achou e as perguntas; com `--harnesses --never --implement --review --ask [--repo-local]` grava; `--show` mostra a config efetiva e a origem de cada valor. O `.regente.json` do repositório só restringe (interseção de `harnesses`, união de `never`, padrão do repositório só se o global permitir). `never` e `harnesses` valem em `plan`, `review` e `ask` (`executor_forbidden`). O filtro por palavra no id (premium, paid...) saiu: nada é escolhido sozinho, e o `never` cobre o que não deve ser chamado.
-- Um harness só: `review` e `ask` aceitam o executor do autor com outro modelo. A revisão registra a independência (`cross_family`, `same_family_other_model` ou `same_model_clean_context`). Com `risk: high`, o aceite exige ao menos `same_family_other_model` e avisa quando não é `cross_family`. `review` sem `--executor` usa o padrão da config ou para com as opções.
-- `ask --panel` recebe a lista explícita `executor:modelo` (duas ou três entradas distintas; o mesmo executor com modelos diferentes vale). O painel automático (`--panel 2|3`) e o `ask --text-only` saíram. Sem `--executor` nem `--panel`, o `ask` usa o padrão `ask` da config.
-- Comandos que saíram: `probe`, `models`, `stats`, `shot` (e `--shot`), `verdict` (use `finish --accepted yes|no`), `resume` (o `status --run` traz `next_action`), `prepare` e `start` (use `run --approved` e `run --run <id>`), `collect` (o `verify` coleta), `note-write` e `amend --extra-write`.
+### Security
+- The criteria's sandbox cannot read Regente's state, other worktrees, other copies or the sources of hidden tests. On macOS, with hidden tests, it also closes shared memory, preferences, the clipboard and the process list.
+- The copies used by the criteria are in a private folder next to the state, and only the output of a round without hidden tests can reach the executor.
+- The process group of each criterion is killed at the end, even if Regente dies.
+- A diff that changes a visible test, copies a hidden one, or changes a base file cited in a criterion fails (`tests_tampered`, `hidden_test_leaked`, `acceptance_tampered`).
+- Agent configuration created by the executor, even if git ignores it, sends the review to a neutral directory and blocks a retry.
+- `setup.link` only copies files that git ignores, and never overwrites.
 
 ## 0.11.1 — 2026-12-20
 

@@ -1,52 +1,55 @@
 ---
 name: regente
 description: >
-  Delega implementação, revisão independente, análise visual ou consulta a outros modelos entre Claude, Codex, Cursor e Antigravity. Use também para tarefas independentes em paralelo ou para retomar uma delegação. Resolva edições triviais diretamente.
+  Delegates coding work to other models through the Claude, Codex, Cursor and Antigravity CLIs, in isolated git worktrees with verified results. Use when the user wants to delegate an implementation to another agent or model, get an independent review of a change, ask one or more models for a second opinion, run independent tasks in parallel, try the same task with several models and compare (best-of-n), get a visual critique of screenshots, or resume, check or cancel a delegated run. Do trivial edits yourself.
 ---
 
 # Regente
 
-Converse com o usuário no chat e opere a CLI por ele, no idioma da conversa. A sessão atual coordena.
+You are the coordinator. Talk with the user in their language and run the CLI for them. Another agent writes the code; you check it, and the user decides what gets integrated.
 
-Resolva a raiz do plugin com `realpath "<diretório deste SKILL.md>/../.."` ou `${CLAUDE_PLUGIN_ROOT}` e rode `node <raiz>/scripts/dispatch.mjs <comando> --repo <repo>`. Cada chamada responde JSON: leia `ok`, `error` (código estável; decida por ele), `message` (o texto), `warnings` e `next_action` (`{command, why}` ou uma lista deles; `regente` no comando é este `node <raiz>/scripts/dispatch.mjs`, e o `why` diz quando falta o ok do usuário). Códigos em [references/errors.md](references/errors.md). `<comando> --help` lista as opções. Se o ambiente impedir a chamada ou a sandbox aninhada falhar, peça a permissão do ambiente para aquela chamada.
+## Calling the CLI
 
-## Primeira vez no repositório
+The plugin root is two folders above the folder of this file: `realpath "<folder of this SKILL.md>/../.."`. Run `node <root>/scripts/dispatch.mjs <command> --repo <repo>`. In `next_action`, `regente <verb>` means this same call. `<command> --help` lists the options.
 
-1. Rode `doctor`: ele mostra, por executor, se está instalado, a versão, o login quando detectável, o teste da sandbox, o limite confirmado (com `resets_at`) e os modelos disponíveis agora, com a família de cada um (pelo fabricante no id; `presumed: true` quando não dá para saber).
-2. Sem config (`next_action` sugere `init`), rode `init`: ele devolve o que achou e as perguntas. Faça as perguntas ao usuário (harnesses permitidos, executores ou modelos proibidos, padrões para implementar, revisar e consultar) e grave com `init --harnesses a,b --never x,cursor:claude-* --implement e:m --review e:m --ask e:m,e:m`. `--repo-local` grava `.regente.json` no repositório, que só restringe a config global. `init --show` mostra a config efetiva e a origem de cada valor.
-3. Funciona com um harness só: use modelos diferentes para implementar e revisar.
+Every command prints JSON: `ok`, `error` (a stable code: decide by it, not by the text), `message`, `warnings` (`{code, message}`) and `next_action` (`{command, why}` or a list). Read the `why` before you run a suggested command: it says when you need the user's ok. Codes: [references/errors.md](references/errors.md).
 
-## Delegar
+If your environment blocks the call or the nested sandbox fails, ask for permission for that call.
 
-1. Envie o contrato por stdin para `plan --task -`:
+## First time
+
+Run `doctor` to see which executors are installed, their models and any active usage limit. If there is no config, run `init`: it returns questions. Ask them to the user, then save the answers with the `init` flags. One harness is enough: use different models to implement and to review. Details: [references/config.md](references/config.md).
+
+## Delegate
+
+`plan` → `run` → `wait` → `verify` → `review` → `finish` → `deliver` → `cleanup`
+
+1. **Plan.** Send the contract on stdin to `plan --task -`:
+
    ```json
-   {"id":"corrigir-login","brief":"Corrigir o retorno após login e testar o redirecionamento","allowed_paths":["src/auth/","tests/login.test.js"],"acceptance":[["node","--test","tests/login.test.js"]],"executor":"codex","risk":"high"}
+   {"id":"fix-login","brief":"Fix the return URL after login and test the redirect","allowed_paths":["src/auth/","tests/login.test.js"],"acceptance":[["node","--test","tests/login.test.js"]],"executor":"codex","risk":"high"}
    ```
-   `executor` é obrigatório se a config não tiver padrão `implement` (sem ele, `executor_required` lista as opções). `model` e `effort` são opcionais: sem eles vale o padrão da CLI. O Regente nunca escolhe executor sozinho e recusa com `executor_forbidden` o que a config proíbe. `risk` é `normal` (padrão) ou `high` (segurança, dados reais, migração, concorrência, dinheiro). O `id` é a execução; o `task_key` liga as execuções da mesma tarefa, com `max_attempts` (padrão 4). Detalhes do contrato em [references/contrato.md](references/contrato.md).
-2. Apresente no chat o `choice` do plano (executor, modelo, `why`, `review_required`), o escopo e os critérios. Um aviso `scope_overlap` diz que outra execução aberta mexe nos mesmos caminhos: mostre ao usuário (não bloqueia). Todo aviso vem em `warnings` como `{code, message}`. Mostre literalmente qualquer `setup.command`, que roda fora da sandbox. Só rode `run --approved <plan_id>` depois do ok; plano mudado pede nova aprovação.
-3. `run --approved` devolve o id na hora; um supervisor destacado prepara a worktree, executa e verifica, mesmo que esta sessão termine. Acompanhe com `wait --run <id>` (em segundo plano, ou com `--timeout-sec N` abaixo do limite do seu terminal: código 9 e `wait_timeout` querem dizer que continua rodando), `status --run <id>` (atividade e `next_action`) e `cancel --run <id>` (encerra e preserva o diff). O prazo é o `timeout_sec` do contrato. Várias execuções podem correr em paralelo.
-   Dentro do Claude Code, uma execução pelo Claude fica em `handoff`, sem supervisor: chame a ferramenta Agent com `handoff.subagent_type` e o conteúdo de `handoff.prompt_file`, e rode `verify --run <id>` quando o subagente terminar.
-   `run --run <id>` repete a execução na mesma worktree: o executor recebe os critérios que falharam, a nota da sua recusa, a falha do `deliver` e os achados abertos da última revisão, e a sessão dele é retomada quando a CLI permite. Conta em `max_attempts`.
-4. Leia o diff completo e confira os critérios. Use `review --run <id>` em mudança de risco ou a pedido; sem `--executor`, vale o padrão `review` da config. A revisão registra a independência: `cross_family`, `same_family_other_model` ou `same_model_clean_context`. `risk: high` exige pelo menos outro modelo e avisa quando não é outra família. Dentro do Claude Code, o revisor Claude volta como `handoff.prompt_file`: chame a ferramenta Agent, grave o JSON em `handoff.record_file` e registre-o com o comando de `next_action`. Após correção, `verify` e `review --follow-up`.
-5. Decida com `finish --run <id> --accepted yes --notes "..."` (ou `no`). Se o checkout principal mudou fora do escopo, a resposta traz `main_changes` e `ack_required`: confira que cada item é seu ou do usuário e repita com `--ack <ack_hash>`.
-6. Resuma no chat o que mudou, por quê, como foi feito, o que foi verificado e o que falta. Com o ok do usuário para integrar, `deliver --run <id> --yes` confere o patch aceito sobre o HEAD atual numa worktree descartável (aplica limpo, roda o `setup.command` do plano e passa nos critérios) e o aplica no checkout principal, sem commit nem stage. Sem `--yes` só mostra os arquivos. O commit é seu; push e deploy só com autorização.
-7. Depois de commitar, `finish --run <id> --cleanup` (ou `cleanup --run <id> --yes --delete-branch`) remove a worktree e a branch.
 
-Fluxo: `plan` → `run` → `wait` → `review` → `finish` → `deliver` → `cleanup`.
+   `executor` can be left out if the config has an `implement` default. Regente never picks one on its own. Use `risk: "high"` for security, real data, migrations, concurrency or money: it makes a review by another model mandatory. All fields: [references/contract.md](references/contract.md).
+2. **Get the user's ok before the first write.** Show the `choice`, the scope, the acceptance criteria and the warnings. Show any `setup.command` word for word: it runs outside the sandbox. A changed plan needs a new ok.
+3. **Run.** `run --approved <plan_id>` returns at once. A detached supervisor prepares the worktree, executes and verifies, even if this session ends. Follow it with `wait --run <id>` (in the background, or with `--timeout-sec N`; `wait_timeout` means it is still running) or `status --run <id>`. `cancel --run <id>` stops it and keeps the diff.
+   - Inside Claude Code, a Claude run comes back as a `handoff`: call the Agent tool with `handoff.subagent_type` and the content of `handoff.prompt_file`, then run `verify --run <id>`.
+   - To retry, `run --run <id>` uses the same worktree and sends the executor what failed. It counts towards `max_attempts` (default 4).
+4. **Check.** `run` already verifies. Run `verify --run <id>` again after a handoff or any change in the worktree. Then read the whole diff yourself.
+5. **Review.** Run `review --run <id>` when `review_required` is true or the user asks. Check each finding in the code. After a fix, review again. See [references/review.md](references/review.md).
+6. **Finish.** `finish --run <id> --accepted yes --notes "..."`, or `--accepted no` with the reason, which goes to the executor on the next attempt. On `ack_required`, check that each item in `main_changes` is yours or the user's, then repeat with `--ack <ack_hash>`.
+7. **Get the user's ok before delivering.** Tell them what changed, why, how it was checked and what is missing. `deliver --run <id> --yes` tests the accepted patch on the current HEAD and applies it to the main checkout, with no commit and no staging. Commit, push and deploy only if the user authorized it.
+8. **Clean up** after the commit: `finish --run <id> --cleanup`. `cleanup --merged --yes` is safe to run without asking: it only removes runs that were delivered, rejected or merged, or that have no changes. Anything that needs `--discard` needs the user's ok.
 
-## Testes que o executor não escreve
+Independent tasks can run at the same time. A `scope_overlap` warning means another open run touches the same paths: tell the user.
 
-Em tarefa crítica, ou quando passar no teste não garante o comportamento, escreva os testes antes e passe-os no contrato: `"tests":{"visible":["tests/a.test.js"],"hidden":[{"source":"/fora/b.test.js","target":"tests/b.test.js"}]}`. O executor lê os visíveis e não pode mudá-los; os ocultos ele nunca vê e só rodam no `verify` e no `deliver`. Não cite um oculto no brief. Confira `acceptance_passes_on_base`: um critério que já passa na base não prova nada. Regras e limites em [references/contrato.md](references/contrato.md); testes de propriedade e testes em paralelo com a implementação (`verify --with-tests-from`) em [references/property-testing.md](references/property-testing.md).
+## Suggest when it pays off
 
-## Best-of-n
+- **Tests the executor does not write**, for critical work or when a passing test does not prove the behavior. Write them first and pass them in `tests.visible` (read-only) or `tests.hidden` (the executor does not receive them). Never mention a hidden test in the brief. See [references/contract.md](references/contract.md#coordinator-tests) and [references/property-testing.md](references/property-testing.md).
+- **Best-of-n**, when the solution is uncertain or the task is critical and there are tests to decide. It costs 2 to 3 times the usage: say so and wait for the user's ok. See [references/best-of-n.md](references/best-of-n.md).
 
-Sugira só quando a solução é incerta ou a tarefa é crítica, e há testes que o executor não escreveu para decidir. Avise que custa 2 a 3 vezes a cota e só rode com o ok do usuário para isso. No contrato, `"candidates":["codex:<m>","cursor:<m>"]` (2 ou 3, de preferência de famílias diferentes) substitui `executor` e `model`. Depois do `run --approved`, `wait --group <id>` devolve o `ranking` com os motivos, e `cancel --group <id>` encerra os que ainda rodam. Se mais de um passou, desempate com `review`, leia os diffs e decida: `finish --run <escolhido> --accepted yes` recusa os demais.
+## Ask other models
 
-## Consultar
+`ask --question -` reads the question from stdin and uses `--executor <e> [--model <m>]`, the config default, or a panel: `--panel e:m,e:m[,e:m]`. It does not edit code. Sum up where the answers agree and disagree. For screenshots, use `--attach`. See [references/review.md](references/review.md#ask).
 
-- `ask --question -` (pergunta por stdin) usa `--executor <e> [--model <m>]` ou o padrão `ask` da config; duas ou três entradas viram painel. Painel explícito: `--panel e:m,e:m[,e:m]` (o mesmo executor com modelos diferentes vale). `--check` valida sem rodar. Mudança no checkout principal durante a consulta sai em `main_changes`. Dentro do Claude Code, cada entrada Claude volta como `handoff.prompt_file`.
-- Para uma tela, passe prints com `--attach` em `review --only-attachments` ou `ask --only-attachments`. Isso não vale como revisão do código.
-
-## Faxina
-
-`cleanup --merged --yes` pode rodar sem perguntar: só remove worktrees entregues, recusadas, integradas ou vazias. Execução aceita e não entregue, ou com diff, exige `--discard`, e o descarte, a branch não integrada e os órfãos pedem confirmação. Guarda, escopo e recuperação: [references/contrato.md](references/contrato.md). Kondo: [references/kondo.md](references/kondo.md).
+The kondo plugin is optional: [references/kondo.md](references/kondo.md).

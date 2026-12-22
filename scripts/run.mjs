@@ -31,32 +31,32 @@ import {
   linkDestination, linkPrint, makeLayeredLink, removeCreatedWorktree, resolveSha, runSetup, submoduleWarnings
 } from "./workspace.mjs";
 
-// Execução: preparo da worktree, executor, verificação e supervisor.
+// Run: worktree prepare, executor, verification and supervisor.
 
 const SCHEMA_VERSION = 2;
 
 const SELF = path.join(path.dirname(fileURLToPath(import.meta.url)), "dispatch.mjs");
 
-// O que impede o preparo, sem gravar nada: o run confere antes de subir o supervisor, que confere de
-// novo com a trava.
+// What blocks prepare, without writing anything: run checks it before starting the supervisor, which
+// checks again under the lock.
 function checkPrepare(top, task) {
-  if (fs.existsSync(runPath(top, task.id))) fail("id_in_use", `Este id já tem uma execução. Use status --run ${task.id} ou run --run ${task.id}.`, { next_action: step.status(task.id) });
+  if (fs.existsSync(runPath(top, task.id))) fail("id_in_use", `This id already has a run. Use status --run ${task.id} or run --run ${task.id}.`, { next_action: step.status(task.id) });
   const quota = budget(top, task);
   if (!quota.remaining) fail("cap_reached", undefined, { exit: 3, ...quota });
   const dirty = dirtySplit(top, task.allowed_paths).in_scope.length > 0;
   if (dirty && (!task.dirty || task.allow_dirty_base !== true)) {
-    fail("dirty_checkout", "Checkout sujo. A worktree não receberia essas alterações. Confirme allow_dirty_base ou limpe o checkout.");
+    fail("dirty_checkout", "Dirty checkout. The worktree would not receive these changes. Confirm allow_dirty_base or clean the checkout.");
   }
   const base = resolveSha(top, task.base_sha);
-  if (base !== resolveSha(top, "HEAD")) fail("base_changed", "A base mudou. Refaça o plano para HEAD.");
+  if (base !== resolveSha(top, "HEAD")) fail("base_changed", "The base changed. Create the plan again for HEAD.");
   for (const previous of runsFor(top).filter(r => r.task_key === task.task_key && r.status !== "cleaned" && r.executor !== task.executor && !(task.group && r.group === task.group))) {
     if (runningState(previous) || computeDiffHash(previous).paths.length) {
-      fail("previous_work_pending", "Há trabalho anterior para esta tarefa. Retome " + previous.id + " antes de trocar de executor.", { run: previous.id, next_action: step.retry(previous.id) });
+      fail("previous_work_pending", "This task has earlier work. Resume " + previous.id + " before switching executors.", { run: previous.id, next_action: step.retry(previous.id) });
     }
   }
   const worktree = path.join(runWorktreesDir(top), task.id);
   if (fs.existsSync(worktree) || gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/regente/${task.id}`])) {
-    fail("id_in_use", `Já existe run ou branch para ${task.id}.`);
+    fail("id_in_use", `A run or branch already exists for ${task.id}.`);
   }
   const links = (task.setup?.link || []).map((rel) => ({ rel, source: assertLinkFile(top, rel) }));
   const symlinks = (task.setup?.symlink || []).map((rel) => ({ rel, source: assertSymlinkSource(top, rel) }));
@@ -64,20 +64,20 @@ function checkPrepare(top, task) {
   return { base, dirty, worktree, links, symlinks, context: contextFiles(top, task.context_files) };
 }
 
-// Os critérios sobre a base, antes do executor: um que já passa não prova nada sobre a tarefa.
+// The acceptance criteria on the base, before the executor: one that already passes proves nothing about the task.
 function baselineOf(run, worktree, gitDir) {
   phase("baseline");
   const { checks } = runCriteria(run, worktree, { gitDir, all: true });
   const passing = checks.filter((check) => check.exit_code === 0).map((check) => check.argv);
   const warnings = passing.length ? [{ code: "acceptance_passes_on_base", criteria: passing,
-    message: `Já passa na base, antes de qualquer mudança: ${passing.map((argv) => JSON.stringify(argv)).join(", ")}. Um critério assim não prova que a tarefa foi feita.` }] : [];
+    message: `Already passes in the base, before any change: ${passing.map((argv) => JSON.stringify(argv)).join(", ")}. Such a criterion does not prove the task was done.` }] : [];
   return { baseline: { passed: passing.length === checks.length, checks, at: new Date().toISOString() }, warnings };
 }
 
 function prepare(opts) {
   const { repo, task } = readPlan(opts);
   const { model, effort } = task;
-  // Só este ID fica reservado durante o setup. Outras worktrees já podem iniciar.
+  // Only this ID stays reserved during setup. Other worktrees may already start.
   return withLock(repo, () => withLock(repo, release => {
     const top = repoTop(repo);
     const { base, dirty, worktree, links, symlinks, context } = checkPrepare(top, task);
@@ -94,23 +94,23 @@ function prepare(opts) {
       phase("prepare", { worktree });
       runGit(top, ["worktree", "add", "-b", `regente/${task.id}`, worktree, base]);
       created = true;
-      // Lido antes de qualquer setup ou executor, quando a worktree ainda é confiável.
+      // Read before any setup or executor, while the worktree is still trusted.
       gitDir = runGit(worktree, ["rev-parse", "--absolute-git-dir"]).trim();
       release();
       for (const link of links) fs.copyFileSync(link.source, linkDestination(worktree, link.rel), fs.constants.COPYFILE_EXCL);
       for (const link of symlinks) {
         const dest = path.join(worktree, link.rel);
-        if (fs.lstatSync(dest, { throwIfNoEntry: false })) fail("invalid_contract", `setup.symlink: ${link.rel} já existe na worktree.`, { field: "setup.symlink" });
+        if (fs.lstatSync(dest, { throwIfNoEntry: false })) fail("invalid_contract", `setup.symlink: ${link.rel} already exists in the worktree.`, { field: "setup.symlink" });
         ensureDir(path.dirname(dest));
         if (layeredLink(link.rel)) makeLayeredLink(link.source, dest);
         else fs.symlinkSync(link.source, dest);
       }
       if (task.setup?.command) {
         const failure = runSetup(task.setup, worktree);
-        if (failure) fail("setup_failed", `Setup falhou: ${failure}`);
+        if (failure) fail("setup_failed", `Setup failed: ${failure}`);
       }
       if (!snapshotDiff(mainSnapshot, snapshot(top)).clean) {
-        fail("prepare_changed_main", "O prepare alterou o checkout principal.");
+        fail("prepare_changed_main", "Prepare changed the main checkout.");
       }
       const measured = baselineOf({ ...task, repo: top }, worktree, gitDir);
       baseline = measured.baseline;
@@ -163,23 +163,23 @@ function prepare(opts) {
       ...(warnings.length ? { warnings } : {}),
       created_at: new Date().toISOString(),
     });
-    return { run, warning: run.dirty_base_warning ? "A worktree não contém as alterações locais não commitadas." : null };
+    return { run, warning: run.dirty_base_warning ? "The worktree does not contain the uncommitted local changes." : null };
   }), "id-" + hash(task.id));
 }
 
-// Execução por Claude dentro do Claude Code: o Claude não roda como processo do Regente. A escrita
-// é contada, o prompt do subagente fica num arquivo e a execução fica em `handoff` até o verify.
+// A Claude run inside Claude Code: Claude does not run as a Regente process. The attempt is counted, the
+// subagent prompt is stored in a file and the run stays in `handoff` until verify.
 function handoffPrompt(run, file) {
   return [
     `# Tarefa ${run.id} (Regente)`,
     "",
-    `Trabalhe só na worktree ${run.worktree} (caminhos relativos a ela). Não edite o checkout principal em ${run.repo}.`,
-    `Modelo: ${run.model || "padrão"}${run.effort ? ` (esforço ${run.effort})` : ""}.`,
-    "Não faça commit: o coordenador confere e integra o diff.",
+    `Work only in the worktree ${run.worktree} (paths relative to it). Do not edit the main checkout at ${run.repo}.`,
+    `Model: ${run.model || "default"}${run.effort ? ` (effort ${run.effort})` : ""}.`,
+    "Do not commit: the coordinator checks and integrates the diff.",
     "",
-    promptFor({ ...run, executor: "claude" }).replace("Termine com um JSON que siga o schema pedido.", "Termine com um resumo do que mudou e do que você rodou."),
+    promptFor({ ...run, executor: "claude" }).replace("End with a JSON object that follows the requested schema.", "End with a summary of what changed and what you ran."),
     "",
-    `(Prompt gravado em ${file}.)`,
+    `(Prompt stored in ${file}.)`,
   ].join("\n");
 }
 
@@ -204,8 +204,8 @@ function handoff(opts) {
 
 const STARTABLE = new Set(["prepared", "handoff", "completed", "verified", "failed", "timeout", "cancelled", "limited", "unavailable", "needs_auth", "interrupted"]);
 
-// Confere se a execução pode começar e, com o comando pronto, conta a escrita e a marca como em
-// andamento. Sem comando, só confere e devolve o retrato do run.
+// Checks whether the run can start and, with the command ready, counts the attempt and marks it as in
+// progress. Without a command, it only checks and returns the run snapshot.
 function reserve(repo, id, snapshot, command) {
   return withLock(repo, () => {
     let current = readRun(repo, id);
@@ -223,12 +223,12 @@ function reserve(repo, id, snapshot, command) {
     }
     const blocked = blockingPool(current.executor, current.model);
     if (blocked) {
-      return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, resets_at: blocked.pool.until, message: `${MESSAGES.pool_limited} Confira o diff antes de planejar outra execução com o mesmo task_key e outro executor.`, run: current } };
+      return { code: 4, body: { error: "pool_limited", pool_key: blocked.key, resets_at: blocked.pool.until, message: `${MESSAGES.pool_limited} Check the diff before planning another run with the same task_key and another executor.`, run: current } };
     }
     const quota = budget(repo, current);
     if (!quota.remaining) return { code: 3, body: { error: "cap_reached", ...quota } };
-    // Cursor (--trust) e agy carregam config de agente da pasta. Numa worktree que outro
-    // executor já alterou, essa config pode ter vindo dele.
+    // Cursor (--trust) and agy load agent config from the directory. In a worktree another executor already
+    // changed, that config may have come from it.
     if (["cursor", "antigravity", "claude"].includes(current.executor) && current.status !== "prepared") {
       const touched = agentConfigChanges(current, computeDiffHash(current).paths);
       if (touched.length) {
@@ -241,7 +241,7 @@ function reserve(repo, id, snapshot, command) {
     }
     if (command.missing) {
       const run = writeRun(repo, { ...current, status: "unavailable", termination: "unavailable", pid: null });
-      return { code: 6, body: { error: "executor_unavailable", missing: command.missing, next_action: next("doctor", "Mostra o que está instalado."), run } };
+      return { code: 6, body: { error: "executor_unavailable", missing: command.missing, next_action: next("doctor", "Shows what is installed."), run } };
     }
     const startedAt = Date.now();
     const run = writeRun(repo, {
@@ -266,8 +266,8 @@ async function start(opts) {
   const first = readRun(repo, opts.run);
   if (first.executor === "claude" && insideClaudeCode() && first.plan_id) return handoff(opts);
   phase("execute");
-  // O teste real de isolamento pode durar minutos. Faça-o fora da trava e
-  // revalide o estado e o teto ao voltar antes de contabilizar uma escrita.
+  // The real isolation test may take minutes. Run it outside the lock and check the state and the
+  // attempt limit again before counting an attempt.
   const preflight = reserve(repo, opts.run);
   if (!preflight.snapshot) return preflight;
   const session = sessionToResume(preflight.current);
@@ -300,7 +300,7 @@ async function start(opts) {
   return finishedRun;
 }
 
-// O agy pode sair com 0 e ainda assim terminar com status ERROR; o Claude, com is_error.
+// agy may exit with 0 and still end with status ERROR; Claude, with is_error.
 function executorFailed(run, result) {
   if (result.code !== 0) return true;
   if (run.executor === "antigravity") return agyOutcome(readText(run.log_stdout))?.status !== "SUCCESS";
@@ -340,7 +340,7 @@ function finishExecution(repo, run, result) {
     termination = "failed";
     code = result.code || 1;
   }
-  // O Claude Code em -p nega o que precisaria de aprovação e segue; o relato pode dizer que fez.
+  // Claude Code in -p denies what would need approval and goes on; its report may claim it was done.
   const denials = run.executor === "claude" ? claudeOutcome(stdout)?.permission_denials || [] : agyOutcome(stdout)?.denied_actions || [];
   let diff = { diff_hash: null, files_changed: [] };
   try {
@@ -391,8 +391,8 @@ function finishExecution(repo, run, result) {
   };
 }
 
-// O trabalho de uma execução, no supervisor (ou, no handoff do Claude dentro do Claude Code, no próprio
-// comando): prepara a worktree se for a primeira, executa e verifica.
+// The work of a run, in the supervisor (or, in the Claude handoff inside Claude Code, in the command
+// itself): prepares the worktree if it is the first time, executes and verifies.
 async function execute(opts) {
   const check = (params) => {
     phase("verify");
@@ -403,8 +403,8 @@ async function execute(opts) {
     const result = await start(params);
     return result.code || result.body.run?.status === "handoff" ? result : check(params);
   }
-  // O mesmo task_key compartilha o teto até a reserva. Libere antes de esperar o executor. Os
-  // candidatos de um best-of-n preparam em paralelo: o plan já conferiu o teto para todos.
+  // The same task_key shares the attempt limit until the reservation. Release it before waiting for the
+  // executor. Best-of-n candidates prepare in parallel: plan already checked the limit for all of them.
   const { repo, task } = readPlan(opts);
   const release = acquireLock(repo, "task-" + hash(task.group ? task.id : task.task_key));
   try {
@@ -422,11 +422,11 @@ async function execute(opts) {
   }
 }
 
-// run: confere o que dá para conferir na hora, sobe o supervisor e devolve o id. --wait espera o fim.
+// run: checks what can be checked at once, starts the supervisor and returns the id. --wait waits for the end.
 export async function launch(opts) {
   assertFlag(opts, "wait");
   const again = opts.run !== undefined;
-  if (again && opts.approved !== undefined) fail("invalid_arguments", "Use run --approved <plan_id> ou run --run <id>, não os dois.", { flag: "--approved" });
+  if (again && opts.approved !== undefined) fail("invalid_arguments", "Use run --approved <plan_id> or run --run <id>, not both.", { flag: "--approved" });
   const repo = repoTop(opts.repo || process.cwd());
   const task = again ? readRun(repo, opts.run) : readPlan(opts).task;
   if (task.candidates) return launchGroup(repo, task, opts);
@@ -459,12 +459,12 @@ export async function launch(opts) {
   return result;
 }
 
-// Comando interno, no processo destacado que o run sobe. O resultado fica no registro para o wait.
+// Internal command, in the detached process that run starts. The result stays in the record for wait.
 export async function supervise(opts) {
   const { repo, run: id } = opts;
-  // O run grava o registro com a trava: quem a obtém depois já o encontra.
+  // run writes the record under the lock: whoever gets it later already finds the record.
   const job = withJobLock(repo, id, () => readJob(repo, id));
-  if (!job || job.token !== opts.token || job.pid !== process.pid || job.state !== "running") fail("unknown_command", "supervise é interno: use run.");
+  if (!job || job.token !== opts.token || job.pid !== process.pid || job.state !== "running") fail("unknown_command", "supervise is internal: use run.");
   Object.assign(supervising, { repo, job });
   let result;
   try {
@@ -477,7 +477,7 @@ export async function supervise(opts) {
   finishJob(repo, supervising.job, result);
 }
 
-// Best-of-n: confere os candidatos antes de iniciar o primeiro e sobe um supervisor para cada um.
+// Best-of-n: checks the candidates before starting the first one and starts one supervisor for each.
 async function launchGroup(repo, plan, opts) {
   const group = plan.group;
   for (const item of plan.candidates) {
@@ -485,7 +485,7 @@ async function launchGroup(repo, plan, opts) {
     if (jobActive(readJob(repo, item.id))) return { code: 2, body: { error: "already_running", group, next_action: step.waitGroup(group) } };
     checkPrepare(repo, readPlan({ repo, approved: item.plan_id }).task);
   }
-  // O handoff do Claude prepara a worktree neste processo: os outros saem na frente.
+  // The Claude handoff prepares the worktree in this process: the others go first.
   const native = (item) => Number(item.executor === "claude" && insideClaudeCode());
   const runs = [];
   for (const item of [...plan.candidates].sort((a, b) => native(a) - native(b))) {

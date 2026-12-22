@@ -1,6 +1,6 @@
 import fs from "node:fs";
 
-// Fim do objeto JSON que começa em `start`, respeitando strings e escapes (ou -1).
+// End of the JSON object that starts at `start`, respecting strings and escapes (or -1).
 function objectEnd(text, start) {
   let depth = 0;
   let inString = false;
@@ -16,7 +16,7 @@ function objectEnd(text, start) {
   return -1;
 }
 
-// O último objeto JSON do texto que `accept` aceita. Texto antes, depois ou entre objetos não atrapalha.
+// The last JSON object in the text that `accept` accepts. Text before, after or between objects does not matter.
 export function lastJsonObject(text, accept = () => true) {
   const source = String(text || "");
   let tries = 0;
@@ -50,18 +50,18 @@ const TYPES = {
   object: v => v !== null && typeof v === "object" && !Array.isArray(v),
 };
 
-// Validação do subconjunto de JSON Schema que os schemas do plugin usam: type, enum, required,
-// properties, additionalProperties false e items.
+// Validates the JSON Schema subset the plugin schemas use: type, enum, required, properties,
+// additionalProperties false and items.
 export function schemaErrors(schema, value, where = "$") {
   const errors = [];
   const types = [].concat(schema.type || []);
-  if (types.length && !types.some(type => TYPES[type]?.(value))) return [`${where}: esperado ${types.join(" ou ")}`];
-  if (schema.enum && !schema.enum.includes(value)) errors.push(`${where}: valor fora de ${schema.enum.join(", ")}`);
+  if (types.length && !types.some(type => TYPES[type]?.(value))) return [`${where}: expected ${types.join(" or ")}`];
+  if (schema.enum && !schema.enum.includes(value)) errors.push(`${where}: value not in ${schema.enum.join(", ")}`);
   if (TYPES.object(value)) {
-    for (const key of schema.required || []) if (!Object.hasOwn(value, key)) errors.push(`${where}.${key}: obrigatório`);
+    for (const key of schema.required || []) if (!Object.hasOwn(value, key)) errors.push(`${where}.${key}: required`);
     for (const [key, item] of Object.entries(value)) {
       if (schema.properties?.[key]) errors.push(...schemaErrors(schema.properties[key], item, `${where}.${key}`));
-      else if (schema.additionalProperties === false) errors.push(`${where}.${key}: campo não previsto`);
+      else if (schema.additionalProperties === false) errors.push(`${where}.${key}: unexpected field`);
     }
   }
   if (Array.isArray(value) && schema.items) value.forEach((item, i) => errors.push(...schemaErrors(schema.items, item, `${where}[${i}]`)));

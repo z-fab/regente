@@ -16,10 +16,10 @@ import {
   runSetup, SAFE_GIT
 } from "./workspace.mjs";
 
-// Entrega do patch aceito no checkout principal.
+// Delivery of the accepted patch to the main checkout.
 
-// Patch do que está na pasta sobre um commit, por um índice temporário: inclui arquivos novos,
-// remoções e binários, e deixa de fora os links do setup.symlink.
+// Patch of what is in the directory over a commit, through a temporary index: includes new files,
+// removals and binaries, and leaves out the setup.symlink links.
 function patchOver(dir, base, links, gitArgs = []) {
   const indexFile = path.join(stateRoot(), "indexes", `deliver-${process.pid}-${crypto.randomBytes(3).toString("hex")}`);
   ensureDir(path.dirname(indexFile));
@@ -39,7 +39,7 @@ function patchOver(dir, base, links, gitArgs = []) {
   }
 }
 
-// A worktree descartável do deliver recebe os mesmos links e arquivos locais do prepare.
+// The disposable deliver worktree gets the same links and local files as prepare.
 function linkBox(run, box) {
   for (const rel of run.setup_links || []) fs.copyFileSync(assertLinkFile(run.repo, rel), linkDestination(box, rel), fs.constants.COPYFILE_EXCL);
   for (const link of runLinks(run)) {
@@ -53,10 +53,10 @@ function linkBox(run, box) {
 
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 
-// deliver: só para execução aceita. Numa worktree descartável no HEAD atual do checkout principal,
-// aplica o patch aceito, roda o setup.command do plano e, na sandbox, os critérios; passando, aplica
-// no checkout principal o resultado conferido, sem commit e sem stage. Quem commita é o coordenador.
-// Sem --yes, só mostra.
+// deliver: only for an accepted run. In a disposable worktree at the current HEAD of the main checkout,
+// applies the accepted patch, runs the plan setup.command and, in the sandbox, the acceptance criteria; if
+// they pass, applies the checked result to the main checkout, without commit or stage. The coordinator
+// commits. Without --yes, it only shows.
 export function deliver(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   return withLock(repo, () => {
@@ -73,7 +73,7 @@ export function deliver(opts) {
     const problem = pending(run, diff, "delivery");
     if (problem) return problem;
     if (opts.yes !== true) {
-      return { code: 0, body: { applied: false, files: diff.files_changed, diff_hash: diff.diff_hash, next_action: step.deliver(run.id, "Mostre a lista de files ao usuário. Só com o ok dele para integrar.") } };
+      return { code: 0, body: { applied: false, files: diff.files_changed, diff_hash: diff.diff_hash, next_action: step.deliver(run.id, "Show the list in files to the user. Only with their approval to integrate.") } };
     }
     const head = resolveSha(repo, "HEAD");
     const dir = path.join(repoKey(repo).dir, "deliver");
@@ -88,10 +88,10 @@ export function deliver(opts) {
       for (const file of [accepted, tested]) fs.rmSync(file, { force: true });
     };
     const unregister = onExit(drop);
-    // O que falhou sobre o HEAD atual vai ao executor na próxima tentativa.
+    // What failed on the current HEAD goes to the executor in the next attempt.
     const failed = (error, body, checks = []) => {
       const saved = updateRun(repo, run.id, (current) => ({ ...current, deliver_failure: { error, head, detail: body.detail, checks: feedbackChecks(run, checks) } }));
-      return { code: 8, body: { error, head, ...body, next_action: step.retry(run.id, "O executor recebe o que falhou sobre o HEAD atual do repositório."), run: saved } };
+      return { code: 8, body: { error, head, ...body, next_action: step.retry(run.id, "The executor receives what failed on the current HEAD of the repository."), run: saved } };
     };
     try {
       fs.writeFileSync(accepted, diff.patch, { mode: 0o600 });
@@ -99,43 +99,43 @@ export function deliver(opts) {
       const applied = spawnSync("git", [...SAFE_GIT, "apply", "--3way", "--whitespace=nowarn", accepted], { cwd: box, env: gitEnv(), encoding: "utf8" });
       if (applied.status !== 0) {
         return failed("deliver_conflict", { detail: `${applied.stderr || ""}${applied.stdout || ""}`.trim().slice(-2000),
-          message: "O patch aceito não aplica limpo sobre o HEAD atual do checkout principal. Nada foi aplicado." });
+          message: "The accepted patch does not apply cleanly to the current HEAD of the main checkout. Nothing was applied." });
       }
       linkBox(run, box);
       const result = patchOver(box, head, runLinks(run));
-      // O patch entregue já está calculado: o que o setup.command gerar e os testes ocultos servem só
-      // aos critérios, que rodam numa cópia.
+      // The delivered patch is already computed: what setup.command generates and the hidden tests serve only
+      // the acceptance criteria, which run in a copy.
       const { task } = readPlan({ repo, approved: run.plan_id });
       if (task.setup?.command) {
         assertSetupCommand(task.setup.command);
         const before = snapshot(repo);
-        const failure = runSetup(task.setup, box) || (snapshotDiff(before, snapshot(repo)).clean ? null : "O checkout principal mudou durante o setup.command.");
+        const failure = runSetup(task.setup, box) || (snapshotDiff(before, snapshot(repo)).clean ? null : "The main checkout changed during setup.command.");
         if (failure) {
-          return { code: 8, body: { error: "deliver_setup_failed", head, command: task.setup.command, detail: failure, next_action: step.deliver(run.id, "Repete a entrega depois de corrigir o setup."), run } };
+          return { code: 8, body: { error: "deliver_setup_failed", head, command: task.setup.command, detail: failure, next_action: step.deliver(run.id, "Repeats the delivery after the setup is fixed."), run } };
         }
       }
       const gitDir = runGit(box, ["rev-parse", "--absolute-git-dir"]).trim();
       const { checks, mutated } = runCriteria(run, box, { gitDir, ref: head });
       if (checks.some(sandboxFailed)) {
-        return { code: 8, body: { error: "verification_unavailable", message: `${MESSAGES.verification_unavailable} Nada foi aplicado.`, checks, next_action: step.deliver(run.id, "Repete a entrega, com a permissão que faltou."), run } };
+        return { code: 8, body: { error: "verification_unavailable", message: `${MESSAGES.verification_unavailable} Nothing was applied.`, checks, next_action: step.deliver(run.id, "Repeats the delivery, with the missing permission."), run } };
       }
       const failing = checks.filter((check) => check.exit_code !== 0);
       if (failing.length || mutated.length) {
-        return failed("deliver_acceptance_failed", { failed: failing, ...(failing.length ? {} : { mutated, detail: "Os critérios mudaram arquivos do repositório enquanto rodavam." }) }, failing);
+        return failed("deliver_acceptance_failed", { failed: failing, ...(failing.length ? {} : { mutated, detail: "The acceptance criteria changed repository files while running." }) }, failing);
       }
-      // A worktree e o checkout não podem ter mudado durante a conferência.
+      // The worktree and the checkout must not have changed during the check.
       if (computeDiffHash(run).diff_hash !== diff.diff_hash) return stopRun("diff_changed_since_acceptance", step.verify(run.id), run);
-      if (resolveSha(repo, "HEAD") !== head) return stopRun("deliver_conflict", step.deliver(run.id, "Repete a entrega sobre o HEAD novo."), run, "O HEAD do checkout principal mudou durante a entrega. Nada foi aplicado.");
+      if (resolveSha(repo, "HEAD") !== head) return stopRun("deliver_conflict", step.deliver(run.id, "Repeats the delivery on the new HEAD."), run, "The HEAD of the main checkout changed during the delivery. Nothing was applied.");
       fs.writeFileSync(tested, result, { mode: 0o600 });
       const check = spawnSync("git", [...SAFE_GIT, "apply", "--check", "--whitespace=nowarn", tested], { cwd: repo, env: gitEnv(), encoding: "utf8" });
       if (check.status !== 0) {
         return { code: 8, body: { error: "deliver_conflict", head, detail: `${check.stderr || ""}${check.stdout || ""}`.trim().slice(-2000),
-          message: "O checkout principal tem mudanças locais nos caminhos do patch. Nada foi aplicado: mostre-as ao usuário.", next_action: step.deliver(run.id, "Repete a entrega depois de resolver as mudanças locais."), run } };
+          message: "The main checkout has local changes in the patch paths. Nothing was applied: show them to the user.", next_action: step.deliver(run.id, "Repeats the delivery after the local changes are resolved."), run } };
       }
       const apply = spawnSync("git", [...SAFE_GIT, "apply", "--whitespace=nowarn", tested], { cwd: repo, env: gitEnv(), encoding: "utf8" });
       if (apply.status !== 0) {
         return { code: 8, body: { error: "deliver_conflict", head, detail: `${apply.stderr || ""}${apply.stdout || ""}`.trim().slice(-2000),
-          message: "O git apply falhou no checkout principal. Confira o git status com o usuário.", next_action: step.status(run.id), run } };
+          message: "git apply failed in the main checkout. Check git status with the user.", next_action: step.status(run.id), run } };
       }
       const delivered = { diff_hash: diff.diff_hash, head, patch_hash: sha256(result), files: diff.files_changed,
         checks: checks.map(({ argv, exit_code, duration_ms }) => ({ argv, exit_code, duration_ms })), at: new Date().toISOString() };

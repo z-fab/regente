@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
-// Dicas de leitura. Nunca executar comandos do checkout, mover cartões ou alterar o
-// resultado da execução se o Kondo não estiver instalado ou o registro for ilegível.
+// Read-only hints. Never run commands from the checkout, move cards or change the run result
+// when Kondo is not installed or the record is unreadable.
 export async function suggestKondo(task, result, runsFor, finishing = false) {
   if (!task || task.role === "explore") return;
   try {
@@ -15,27 +15,27 @@ export async function suggestKondo(task, result, runsFor, finishing = false) {
       const status = /^status:[ \t]*"?(ready|building)"?[ \t]*$/m.exec(header)?.[1];
       if (!status || (!finishing && status !== "ready")) return;
       const hint = result.body.kondo = { card, status, suggested_command: "kondo brief " + card,
-        message: "Confira o cartão inteiro, suas tarefas e evidências antes de avançar." };
+        message: "Check the whole card, its tasks and evidence before moving on." };
       if (/^hold:[ \t]*\S/m.test(header)) {
-        hint.message = "Cartão em pausa. Confira a decisão do usuário antes de retomar.";
+        hint.message = "Card on hold. Check the user's decision before resuming.";
         return;
       }
       if (status === "ready") {
-        hint.message = "Cartão em Ready. Após a aprovação, registre o início com a fala literal do usuário.";
-        hint.suggested_command = 'kondo move ' + card + ' building --user-said "<aprovação literal>"';
+        hint.message = "Card in Ready. After approval, record the start with the user's literal words.";
+        hint.suggested_command = 'kondo move ' + card + ' building --user-said "<literal approval>"';
         return;
       }
-      // Um parecer cobre só esta execução. Não confundir uma worktree sem
-      // commit com uma entrega que já está no checkout principal.
+      // A review covers only this run. Do not mistake a worktree without a commit for a delivery that is
+      // already in the main checkout.
       if (runsFor(repo).some(r => r.id !== task.id && r.role !== "explore" &&
           r.status !== "cleaned" && !(task.group && r.group === task.group) && (r.task_key === card || r.id === card))) {
-        hint.message = "Há outras execuções do cartão. Confira a entrega conjunta e suas evidências.";
+        hint.message = "The card has other runs. Check the combined delivery and its evidence.";
         return;
       }
-      hint.message = "Quando a entrega estiver completa e conferida, registre-a no cartão com o que foi verificado. A aprovação final continua com o usuário.";
+      hint.message = "When the delivery is complete and checked, record it on the card with what was verified. Final approval stays with the user.";
       return;
     }
   } catch {
-    // A integração é opcional, inclusive em versões diferentes dos plugins.
+    // The integration is optional, even across different plugin versions.
   }
 }

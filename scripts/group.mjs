@@ -8,12 +8,12 @@ import { readRun, runPath, runsFor, updateRun, validId } from "./state.mjs";
 import { jobActive, jobsFor, killSupervised, readJob, withJobLock } from "./supervisor.mjs";
 import { boundTo, computeDiffHash } from "./workspace.mjs";
 
-// Candidatos de um best-of-n e cancelamento.
+// Best-of-n candidates and cancellation.
 
 function groupMembers(repo, group) {
-  if (!validId(group)) fail("invalid_arguments", "--group exige um id válido.", { flag: "--group" });
+  if (!validId(group)) fail("invalid_arguments", "--group requires a valid id.", { flag: "--group" });
   const ids = new Set([...jobsFor(repo), ...runsFor(repo)].filter((item) => item.group === group).map((item) => item.id));
-  if (!ids.size) fail("group_not_found", `Grupo não encontrado: ${group}`, { group });
+  if (!ids.size) fail("group_not_found", `Group not found: ${group}`, { group });
   return [...ids].sort().map((id) => {
     settle(repo, id);
     const job = readJob(repo, id);
@@ -24,14 +24,14 @@ function groupMembers(repo, group) {
   });
 }
 
-// O que o ranking precisa saber de um candidato que terminou.
+// What the ranking needs to know about a finished candidate.
 function candidateResult({ id, job, run }) {
   const out = (error, message = MESSAGES[error]) => ({ run: id, eligible: false, error, message });
   if (!run) return out(job?.result?.body.error || "failed", job?.result?.body.message);
   if (run.status === "cleaned") return out(run.delivered ? "already_delivered" : "worktree_removed");
   if (!run.verification?.passed) {
     const failed = run.verification?.checks.find((check) => check.exit_code !== 0);
-    if (failed) return { ...out("checks_failed", `O critério ${JSON.stringify(failed.argv)} falhou${failed.hidden ? " num teste oculto" : ""}.`), criterion: failed.argv, hidden: Boolean(failed.hidden) };
+    if (failed) return { ...out("checks_failed", `Criterion ${JSON.stringify(failed.argv)} failed${failed.hidden ? " in a hidden test" : ""}.`), criterion: failed.argv, hidden: Boolean(failed.hidden) };
     if (run.rejected) return out(run.rejected.error);
     return out(Object.hasOwn(MESSAGES, run.termination ?? "") ? run.termination : "verification_required");
   }
@@ -47,7 +47,7 @@ function candidateResult({ id, job, run }) {
   }
 }
 
-// Situação do grupo e, com todos terminados, o ranking. A escolha é do coordenador.
+// State of the group and, once all have finished, the ranking. The choice is the coordinator's.
 export function groupStatus(repo, group) {
   const members = groupMembers(repo, group);
   const runs = members.map(({ id, job, run, state }) => ({ run: id, executor: run?.executor, model: run?.model,
@@ -55,16 +55,16 @@ export function groupStatus(repo, group) {
     ...(state === "running" && job ? { phase: job.phase } : {}), ...(run?.termination ? { termination: run.termination } : {}),
     ...runWarnings(run), ...(run?.verdict ? { accepted: run.verdict.accepted } : {}) }));
   const body = { group, runs, done: members.every((item) => item.state === "ended") };
-  if (members.some((item) => item.state === "running")) return { code: 0, body: { ...body, next_action: [step.waitGroup(group), next(`cancel --group ${group}`, "Encerra os candidatos que ainda rodam e preserva os diffs.")] } };
+  if (members.some((item) => item.state === "running")) return { code: 0, body: { ...body, next_action: [step.waitGroup(group), next(`cancel --group ${group}`, "Stops the candidates still running and keeps the diffs.")] } };
   const waiting = members.find((item) => item.state === "handoff");
   if (waiting) return { code: 0, body: { ...body, next_action: handoffNext(waiting.run) } };
   const ranking = rankCandidates(members.map(candidateResult));
   const eligible = ranking.filter((item) => item.eligible).map((item) => item.run);
   const chosen = members.find(({ run }) => run?.verdict?.accepted);
   const next_action = chosen ? nextAction(chosen.run)
-    : eligible.length > 1 ? eligible.map((id) => step.review(id, "Mais de um candidato passou: revise cada um, leia os diffs e aceite um com finish, que recusa os demais."))
+    : eligible.length > 1 ? eligible.map((id) => step.review(id, "More than one candidate passed: review each one, read the diffs and accept one with finish, which refuses the others."))
     : eligible.length ? nextAction(members.find((item) => item.id === eligible[0]).run)
-    : [...members.filter((item) => item.run && !["cleaned", "delivered"].includes(item.run.status)).map((item) => step.retry(item.id)), step.plan("Ou refaça o plano, com o que o ranking mostrou.")];
+    : [...members.filter((item) => item.run && !["cleaned", "delivered"].includes(item.run.status)).map((item) => step.retry(item.id)), step.plan("Or create the plan again, with what the ranking showed.")];
   return { code: 0, body: { ...body, ranking, next_action } };
 }
 
@@ -77,17 +77,17 @@ export async function waitGroup(repo, opts) {
   return { code: 8, body: { error: "no_eligible_candidate", ...result.body } };
 }
 
-// Aceitar um candidato recusa os demais. Antes, todos precisam ter terminado, e nenhum estar entregue.
+// Accepting a candidate refuses the others. Before that, all must have finished and none be delivered.
 export function groupProblem(repo, run) {
   if (!run.group) return null;
   const others = groupMembers(repo, run.group).filter((item) => item.id !== run.id);
   const open = others.find((item) => item.state !== "ended");
   if (open) {
-    const release = open.state === "handoff" ? step.refuse(open.id, "Dispensa o candidato que espera o subagente.") : next(`cancel --run ${open.id}`, "Encerra o candidato que ainda roda.");
+    const release = open.state === "handoff" ? step.refuse(open.id, "Dismisses the candidate waiting for the subagent.") : next(`cancel --run ${open.id}`, "Stops the candidate still running.");
     return stopRun("group_still_running", [step.waitGroup(run.group), release], run);
   }
   const delivered = others.find((item) => item.run?.delivered);
-  return delivered ? stopRun("group_already_delivered", step.refuse(run.id, `O candidato ${delivered.id} já foi entregue: recuse este.`), run) : null;
+  return delivered ? stopRun("group_already_delivered", step.refuse(run.id, `Candidate ${delivered.id} was already delivered: refuse this one.`), run) : null;
 }
 
 export function refuseSiblings(repo, run) {
@@ -98,18 +98,18 @@ export function refuseSiblings(repo, run) {
     try {
       diff = computeDiffHash(other);
     } catch {
-      // Worktree não confiável: a faxina dela pede --discard.
+      // Untrusted worktree: its cleanup requires --discard.
     }
     updateRun(repo, id, (current) => ({ ...current, ...(diff && { diff_hash: diff.diff_hash, files_changed: diff.files_changed }),
       verdict: { accepted: false, plan_id: current.plan_id, base_sha: current.base_sha, diff_hash: diff?.diff_hash ?? null,
-        notes: `Recusada automaticamente: ${run.id} foi aceita no best-of-n ${run.group}.`, at: new Date().toISOString() } }));
+        notes: `Refused automatically: ${run.id} was accepted in best-of-n ${run.group}.`, at: new Date().toISOString() } }));
     refused.push(id);
   }
   return refused;
 }
 
-// Encerra todos os candidatos do grupo que ainda rodam. Um que termina sozinho antes do sinal fica com
-// o resultado que gravou; um handoff não tem processo e continua esperando o subagente.
+// Stops every candidate in the group that is still running. One that finishes by itself before the signal
+// keeps the result it wrote; a handoff has no process and keeps waiting for the subagent.
 function cancelGroup(repo, group) {
   const active = groupMembers(repo, group).filter((item) => item.state === "running");
   if (!active.length) return { code: 8, body: { error: "group_not_running", ...groupStatus(repo, group).body } };
@@ -122,7 +122,7 @@ function cancelGroup(repo, group) {
 export function cancel(opts) {
   const repo = repoTop(opts.repo || process.cwd());
   if (opts.group !== undefined) {
-    if (opts.run !== undefined) fail("invalid_arguments", "Use cancel --run <id> ou cancel --group <id>, não os dois.", { flag: "--group" });
+    if (opts.run !== undefined) fail("invalid_arguments", "Use cancel --run <id> or cancel --group <id>, not both.", { flag: "--group" });
     return cancelGroup(repo, opts.group);
   }
   return withJobLock(repo, opts.run, () => {
@@ -132,7 +132,7 @@ export function cancel(opts) {
     if (!job) readRun(repo, opts.run);
     if (!jobActive(job)) return idle();
     killSupervised(job, saved());
-    // Terminou sozinha antes do sinal: vale o resultado que ela gravou.
+    // It finished by itself before the signal: the result it wrote stands.
     const after = readJob(repo, opts.run);
     if (after.state === "finished") return idle();
     if (jobActive(after)) return stopRun("cancel_failed", step.status(opts.run), saved() || undefined);
@@ -140,10 +140,10 @@ export function cancel(opts) {
   });
 }
 
-// Ordena os candidatos de um best-of-n que terminaram: primeiro os que passaram nos critérios, do menor
-// diff para o maior; depois os outros, com o motivo. Não escolhe: quem aceita é o coordenador.
+// Orders the finished best-of-n candidates: first those that passed the acceptance criteria, from the
+// smallest diff to the largest; then the others, with the reason. It does not choose: the coordinator accepts.
 export function rankCandidates(results) {
   const order = (a, b) => Number(b.eligible) - Number(a.eligible) || (a.eligible ? a.lines - b.lines || a.files - b.files : 0) || a.run.localeCompare(b.run);
   return [...results].sort(order).map((item, i) => ({ position: i + 1, ...item,
-    ...(item.eligible ? { message: `Passou nos critérios com ${item.lines} linha(s) em ${item.files} arquivo(s).` } : {}) }));
+    ...(item.eligible ? { message: `Passed the acceptance criteria with ${item.lines} line(s) in ${item.files} file(s).` } : {}) }));
 }

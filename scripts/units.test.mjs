@@ -14,11 +14,11 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "regente-units-"));
 after(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
-test("no Linux, a sandbox cobre o que está fechado antes de reabrir a cópia e o temporário da rodada", () => {
-  const closed = path.join(scratch, "fechado");
-  const cwd = path.join(closed, "copia");
+test("on Linux, the sandbox covers what is closed before reopening the round's copy and temporary directory", () => {
+  const closed = path.join(scratch, "closed");
+  const cwd = path.join(closed, "copy");
   const tmp = path.join(closed, "tmp");
-  const source = path.join(scratch, "oculto.sh");
+  const source = path.join(scratch, "hidden.sh");
   fs.mkdirSync(cwd, { recursive: true });
   fs.writeFileSync(source, "x");
   const args = isolated(["true"], { cwd, tmp, closed: [closed, source], platform: "linux" });
@@ -28,7 +28,7 @@ test("no Linux, a sandbox cobre o que está fechado antes de reabrir a cópia e 
   assert(at("--bind", cwd, cwd) > at("--tmpfs", closed) && at("--bind", tmp, tmp) > at("--tmpfs", closed), args.join(" "));
 });
 
-test("isSecret casa nome de arquivo ou pasta por padrão, não trecho no meio do caminho", () => {
+test("isSecret matches a file or directory name by pattern, not a fragment in the middle of the path", () => {
   for (const file of [".env", ".env.local", "app/.ENV.production", "server.pem", "tls.key", "id_rsa", "id_ed25519.pub",
     "credentials.json", "credentials", "secrets.yaml", "secrets", "client_secret.json", ".npmrc", "cert.P12"]) {
     assert.equal(isSecret(file), true, file);
@@ -39,30 +39,30 @@ test("isSecret casa nome de arquivo ou pasta por padrão, não trecho no meio do
   }
 });
 
-test("parseReport pega o último relatório válido, com texto e outros objetos em volta", () => {
-  const report = { summary: "ok", findings: [{ severity: "low", file: "a.js", line: null, summary: "chave { solta", failure_scenario: "}" }] };
-  const text = `Antes {"x": 1} e então ${JSON.stringify(report)} e no fim {não é json`;
+test("parseReport takes the last valid report, with text and other objects around it", () => {
+  const report = { summary: "ok", findings: [{ severity: "low", file: "a.js", line: null, summary: "stray { brace", failure_scenario: "}" }] };
+  const text = `Before {"x": 1} and then ${JSON.stringify(report)} and at the end {not json`;
   assert.deepEqual(parseReport(text), report);
-  const two = `${JSON.stringify({ summary: "primeiro", findings: [] })}\n${JSON.stringify({ summary: "último", findings: [] })}`;
-  assert.equal(parseReport(two).summary, "último");
-  assert.equal(parseReport("sem json"), null);
+  const two = `${JSON.stringify({ summary: "first", findings: [] })}\n${JSON.stringify({ summary: "last", findings: [] })}`;
+  assert.equal(parseReport(two).summary, "last");
+  assert.equal(parseReport("no json"), null);
   assert.equal(parseReport('{"summary": 1, "findings": []}'), null);
 });
 
-test("schemaErrors confere tipo, obrigatório, enum, item e campo não previsto do schema de revisão", () => {
+test("schemaErrors checks type, required, enum, item and unexpected field of the review schema", () => {
   const schema = path.join(here, "..", "schemas", "review-report.schema.json");
   const good = { summary: "s", findings: [], diff_read: true, files_reviewed: ["a"], limitations: [], supplemental_sha256: null, resolutions: [] };
   assert.deepEqual(schemaErrorsFromFile(schema, good), []);
-  const bad = { ...good, findings: [{ severity: "grave", file: "a", line: 1.5, summary: "x", failure_scenario: "y", extra: 1 }], diff_read: "sim" };
+  const bad = { ...good, findings: [{ severity: "grave", file: "a", line: 1.5, summary: "x", failure_scenario: "y", extra: 1 }], diff_read: "yes" };
   delete bad.resolutions;
   const errors = schemaErrorsFromFile(schema, bad).join("\n");
-  for (const piece of ["$.resolutions: obrigatório", "$.diff_read: esperado boolean", "severity: valor fora", "line: esperado integer ou null", "extra: campo não previsto"]) {
+  for (const piece of ["$.resolutions: required", "$.diff_read: expected boolean", "severity: value not in", "line: expected integer or null", "extra: unexpected field"]) {
     assert.ok(errors.includes(piece), `${piece}\n${errors}`);
   }
-  assert.deepEqual(schemaErrors({ type: "array" }, {}), ["$: esperado array"]);
+  assert.deepEqual(schemaErrors({ type: "array" }, {}), ["$: expected array"]);
 });
 
-test("writeRun recusa versão velha e updateRun não perde mutações concorrentes", async () => {
+test("writeRun refuses a stale version and updateRun does not lose concurrent changes", async () => {
   const repo = path.join(scratch, "repo");
   fs.mkdirSync(repo);
   spawnSync("git", ["init", "-q", repo]);
@@ -71,8 +71,8 @@ test("writeRun recusa versão velha e updateRun não perde mutações concorrent
   fs.writeFileSync(script, `
 import { updateRun, writeRun, readRun } from ${JSON.stringify(path.join(here, "state.mjs"))};
 const [repo, field, times] = process.argv.slice(2);
-if (field === "init") writeRun(repo, { id: "corrida", repo, a: 0, b: 0 });
-else for (let i = 0; i < Number(times); i++) updateRun(repo, "corrida", (run) => ({ ...run, [field]: run[field] + 1 }));
+if (field === "init") writeRun(repo, { id: "race", repo, a: 0, b: 0 });
+else for (let i = 0; i < Number(times); i++) updateRun(repo, "race", (run) => ({ ...run, [field]: run[field] + 1 }));
 `);
   const env = { ...process.env, ORCHESTRATOR_STATE_DIR: stateDir };
   assert.equal(spawnSync(process.execPath, [script, repo, "init"], { env }).status, 0);
@@ -83,10 +83,10 @@ else for (let i = 0; i < Number(times); i++) updateRun(repo, "corrida", (run) =>
   fs.writeFileSync(probe, `
 import { writeRun, readRun } from ${JSON.stringify(path.join(here, "state.mjs"))};
 const repo = process.argv[2];
-const run = readRun(repo, "corrida");
-let stale = "aceitou";
+const run = readRun(repo, "race");
+let stale = "accepted";
 try { writeRun(repo, { ...run, rev: run.rev - 1, a: -1 }); } catch (error) { stale = error.code; }
-console.log(JSON.stringify({ run: readRun(repo, "corrida"), stale }));
+console.log(JSON.stringify({ run: readRun(repo, "race"), stale }));
 `);
   const out = JSON.parse(spawnSync(process.execPath, [probe, repo], { env, encoding: "utf8" }).stdout);
   assert.equal(out.run.a, 25);
@@ -95,12 +95,12 @@ console.log(JSON.stringify({ run: readRun(repo, "corrida"), stale }));
   assert.equal(out.stale, "run_changed_since_snapshot");
 });
 
-test("no Linux, um processo zumbi conta como encerrado", { skip: process.platform !== "linux" && "só Linux" }, () => {
-  // O sh vira sleep por exec e nunca recolhe o filho, que termina e fica zumbi.
+test("on Linux, a zombie process counts as ended", { skip: process.platform !== "linux" && "Linux only" }, () => {
+  // sh becomes sleep through exec and never reaps the child, which ends and stays a zombie.
   const code = `import { pidAlive } from ${JSON.stringify(path.join(here, "state.mjs"))};
     import { spawn } from "node:child_process";
     const parent = spawn("sh", ["-c", "true & echo $!; exec sleep 5"], { stdio: ["ignore", "pipe", "ignore"] });
     parent.stdout.once("data", (data) => setTimeout(() => { console.log(pidAlive(Number(data)), pidAlive(parent.pid)); parent.kill(); }, 300));`;
-  const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: { ...process.env, ORCHESTRATOR_STATE_DIR: path.join(scratch, "zumbi") } });
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: { ...process.env, ORCHESTRATOR_STATE_DIR: path.join(scratch, "zombie") } });
   assert.equal(result.stdout.trim(), "false true", result.stderr);
 });

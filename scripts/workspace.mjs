@@ -7,9 +7,9 @@ import { fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
 import { ensureDir, repoKey, safeName, stateRoot } from "./state.mjs";
 
-// A worktree de uma execução: git seguro, links, setup, contexto e o diff.
+// The worktree of a run: safe git, links, setup, context and the diff.
 
-// Lê o status com -z: caminho cru, sem aspas nem escape, e o par de um rename.
+// Reads the status with -z: raw path, no quotes or escapes, and the pair of a rename.
 export function porcelainZ(text) {
   const entries = new Map();
   const parts = String(text || "").split("\0");
@@ -20,77 +20,77 @@ export function porcelainZ(text) {
     entries.set(item.slice(3), xy);
     if (xy[0] === "R" || xy[0] === "C") {
       i += 1;
-      // A origem de um rename também mudou (sumiu do lugar): sem ela, um `git mv src/x fora/x`
-      // apareceria só como o destino, fora do escopo.
+      // The source of a rename changed too (it left its place): without it, a `git mv src/x outside/x`
+      // would show only the destination, outside the scope.
       if (xy[0] === "R" && parts[i]) entries.set(parts[i], "R<");
     }
   }
   return entries;
 }
 
-// Anexo lido pelo caminho real: um link com nome inocente para um .env, ou .ENV num disco sem
-// distinção de caixa, é segredo do mesmo jeito.
+// Attachment read by its real path: a link with an innocent name to a .env, or .ENV on a
+// case-insensitive disk, is a secret all the same.
 export function secretAttachment(source) {
   const real = fs.realpathSync(source);
   return [source, real].some((file) => isSecret(file) || isSecret(path.join(path.dirname(file), path.basename(file).toLowerCase())));
 }
 
-// setup.link: arquivo ignorado pelo git (configuração local) copiado para a worktree, com as mesmas
-// regras do setup.symlink. Um arquivo versionado já vem na worktree; copiá-lo poria no diff as
-// mudanças locais do checkout principal.
+// setup.link: a git-ignored file (local configuration) copied to the worktree, with the same rules as
+// setup.symlink. A tracked file already comes in the worktree; copying it would put the local changes
+// of the main checkout in the diff.
 export function assertLinkFile(top, rel) {
   assertSafeLink(rel);
   for (const part of rel.split(/[\\/]/)) {
-    if (isSecret(part)) fail("sensitive_file", `Recusa de link para arquivo sensível: ${rel}`, { field: "setup" });
+    if (isSecret(part)) fail("sensitive_file", `Link to a sensitive file refused: ${rel}`, { field: "setup" });
   }
   const source = path.join(top, rel);
-  if (!fs.existsSync(source)) fail("invalid_contract", `Arquivo para link não existe: ${rel}`, { field: "setup.link" });
-  if (!fs.statSync(source).isFile()) fail("invalid_contract", `Link só aceita arquivo regular: ${rel}`, { field: "setup.link" });
+  if (!fs.existsSync(source)) fail("invalid_contract", `File to link does not exist: ${rel}`, { field: "setup.link" });
+  if (!fs.statSync(source).isFile()) fail("invalid_contract", `A link accepts only a regular file: ${rel}`, { field: "setup.link" });
   const realTop = fs.realpathSync(top);
   const real = fs.realpathSync(source);
   if (real !== realTop && !real.startsWith(`${realTop}${path.sep}`)) {
-    fail("invalid_contract", `Link aponta para fora do repositório: ${rel}`, { field: "setup.link" });
+    fail("invalid_contract", `The link points outside the repository: ${rel}`, { field: "setup.link" });
   }
   if (!gitOk(top, ["check-ignore", "-q", rel])) {
-    fail("invalid_contract", `setup.link só aceita arquivo ignorado pelo git (configuração local): ${rel}`, { field: "setup.link" });
+    fail("invalid_contract", `setup.link accepts only a git-ignored file (local configuration): ${rel}`, { field: "setup.link" });
   }
   return source;
 }
 
-// O destino do link fica dentro da worktree, sem sobrescrever nada que já esteja lá.
+// The link destination stays inside the worktree, without overwriting anything already there.
 export function linkDestination(worktree, rel) {
   const dest = path.join(worktree, rel);
-  if (fs.lstatSync(dest, { throwIfNoEntry: false })) fail("invalid_contract", `setup.link: ${rel} já existe na worktree.`, { field: "setup.link" });
+  if (fs.lstatSync(dest, { throwIfNoEntry: false })) fail("invalid_contract", `setup.link: ${rel} already exists in the worktree.`, { field: "setup.link" });
   ensureDir(path.dirname(dest));
   const realWt = fs.realpathSync(worktree);
   const parent = fs.realpathSync(path.dirname(dest));
-  if (parent !== realWt && !parent.startsWith(realWt + path.sep)) fail("invalid_contract", `setup.link: o destino de ${rel} sai da worktree.`, { field: "setup.link" });
+  if (parent !== realWt && !parent.startsWith(realWt + path.sep)) fail("invalid_contract", `setup.link: the destination of ${rel} leaves the worktree.`, { field: "setup.link" });
   return dest;
 }
 
-// setup.symlink: pasta pesada e ignorada pelo git (node_modules, .venv) ligada ao checkout
-// principal em vez de instalada de novo. O link fica fora do diff, do "uncommitted" e da guarda.
-// Escrita através dele cai no checkout principal: só para pasta de dependência.
+// setup.symlink: a heavy, git-ignored directory (node_modules, .venv) linked to the main checkout instead
+// of installed again. The link stays out of the diff, of "uncommitted" and of the guard.
+// A write through it lands in the main checkout: only for a dependency directory.
 export function assertSymlinkSource(top, rel) {
   assertSafeLink(rel);
   for (const part of rel.split(/[\\/]/)) {
-    if (isSecret(part)) fail("sensitive_file", `Recusa de link para arquivo sensível: ${rel}`, { field: "setup" });
+    if (isSecret(part)) fail("sensitive_file", `Link to a sensitive file refused: ${rel}`, { field: "setup" });
   }
   const source = path.join(top, rel);
-  if (!fs.existsSync(source)) fail("invalid_contract", `setup.symlink: ${rel} não existe no checkout principal.`, { field: "setup.symlink" });
+  if (!fs.existsSync(source)) fail("invalid_contract", `setup.symlink: ${rel} does not exist in the main checkout.`, { field: "setup.symlink" });
   const realTop = fs.realpathSync(top);
   const real = fs.realpathSync(source);
-  if (!real.startsWith(`${realTop}${path.sep}`)) fail("invalid_contract", `setup.symlink aponta para fora do repositório: ${rel}`, { field: "setup.symlink" });
+  if (!real.startsWith(`${realTop}${path.sep}`)) fail("invalid_contract", `setup.symlink points outside the repository: ${rel}`, { field: "setup.symlink" });
   if (!gitOk(top, ["check-ignore", "-q", rel])) {
-    fail("invalid_contract", `setup.symlink só aceita pasta ignorada pelo git (como node_modules ou .venv): ${rel}`, { field: "setup.symlink" });
+    fail("invalid_contract", `setup.symlink accepts only a git-ignored directory (such as node_modules or .venv): ${rel}`, { field: "setup.symlink" });
   }
   return source;
 }
 
-// node_modules em camadas: a worktree ganha uma pasta própria com um link para cada entrada do
-// node_modules do checkout principal, menos as pastas de cache das ferramentas (.astro, .vite...),
-// que ficam locais. Assim o build grava o cache dentro da worktree, onde a sandbox do verify deixa
-// gravar, e não no checkout principal através do link.
+// Layered node_modules: the worktree gets its own directory with a link for each entry of the main
+// checkout's node_modules, except the tool cache directories (.astro, .vite...), which stay local. That way
+// the build writes its cache inside the worktree, where the verify sandbox allows it, and not in the main
+// checkout through the link.
 const LINK_CACHES = new Set([".astro", ".vite", ".vitest", ".cache", ".turbo", ".svelte-kit", ".next", ".nuxt", ".parcel-cache", ".tmp"]);
 export const layeredLink = (rel) => path.basename(rel) === "node_modules";
 
@@ -106,34 +106,34 @@ export function runLinks(run) {
   return (run.symlinks || []).map((link) => (typeof link === "string" ? { rel: link, target: path.join(run.repo, link) } : link));
 }
 
-// Cada link tem de continuar sendo o link do prepare. Se o executor o trocou por uma pasta ou
-// apontou para outro lugar, o que está ali não pode ficar escondido do diff.
+// Each link must still be the one from prepare. If the executor replaced it with a directory or pointed it
+// elsewhere, what is there must not stay hidden from the diff.
 function verifyLinks(run) {
   for (const link of runLinks(run)) {
     const dest = path.join(run.worktree, link.rel);
     const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (!stat) continue;
     if (link.layered) {
-      // Cada entrada continua sendo o link do prepare; só as pastas de cache conhecidas podem ser locais
-      // (um .bin local, por exemplo, rodaria executáveis escondidos do diff no verify).
+      // Each entry is still the link from prepare; only the known cache directories may be local (a local
+      // .bin, for example, would run executables hidden from the diff in verify).
       const swapped = !stat.isDirectory() || stat.isSymbolicLink() ? link.rel : fs.readdirSync(dest).find((name) => {
         const entry = fs.lstatSync(path.join(dest, name));
         if (entry.isSymbolicLink()) return fs.readlinkSync(path.join(dest, name)) !== path.join(link.target, name);
         return !LINK_CACHES.has(name) || !entry.isDirectory();
       });
       if (swapped) {
-        fail("link_changed", `setup.symlink: ${link.rel} deixou de ser o link para ${link.target} (${swapped === link.rel ? "a pasta" : swapped}). Mostre ao usuário: o executor trocou o link.`, { path: link.rel, entry: swapped });
+        fail("link_changed", `setup.symlink: ${link.rel} is no longer the link to ${link.target} (${swapped === link.rel ? "the directory" : swapped}). Show it to the user: the executor replaced the link.`, { path: link.rel, entry: swapped });
       }
       continue;
     }
     if (!stat.isSymbolicLink() || fs.readlinkSync(dest) !== link.target) {
-      fail("link_changed", `setup.symlink: ${link.rel} deixou de ser o link para ${link.target}. Mostre ao usuário: o executor trocou o link.`, { path: link.rel });
+      fail("link_changed", `setup.symlink: ${link.rel} is no longer the link to ${link.target}. Show it to the user: the executor replaced the link.`, { path: link.rel });
     }
   }
 }
 
-// Antes dos critérios, as pastas de cache locais voltam vazias: o executor pode gravar nelas, o diff
-// não as vê, e algumas ferramentas carregam código guardado ali (o .vite/deps, por exemplo).
+// Before the acceptance criteria, the local cache directories are emptied: the executor can write to them,
+// the diff does not see them, and some tools load code stored there (.vite/deps, for example).
 export function resetLinkCaches(run) {
   verifyLinks(run);
   const root = fs.realpathSync(run.worktree);
@@ -143,7 +143,7 @@ export function resetLinkCaches(run) {
     const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (!stat || !stat.isDirectory() || stat.isSymbolicLink()) continue;
     if (fs.realpathSync(dest) !== path.join(root, link.rel)) {
-      fail("link_changed", `setup.symlink: ${link.rel} saiu da worktree. Mostre ao usuário: o executor trocou uma pasta por link.`, { path: link.rel });
+      fail("link_changed", `setup.symlink: ${link.rel} left the worktree. Show it to the user: the executor replaced a directory with a link.`, { path: link.rel });
     }
     for (const name of LINK_CACHES) {
       const cache = path.join(dest, name);
@@ -153,7 +153,7 @@ export function resetLinkCaches(run) {
   }
 }
 
-// Tira do índice temporário só a entrada do link (o .gitignore com "node_modules/" não pega um link).
+// Removes only the link entry from the temporary index (a .gitignore with "node_modules/" does not match a link).
 export function dropLinks(run, env) {
   verifyLinks(run);
   for (const link of runLinks(run)) {
@@ -168,8 +168,8 @@ export function worktreeStatus(run) {
   return [...entries].filter(([file, xy]) => !(xy === "??" && links.has(file.replace(/\/$/, "")))).map(([file, xy]) => `${xy} ${file}`).join("\n");
 }
 
-// Impressão barata da pasta ligada (quantidade de entradas e mtime mais recente): escrita
-// através do link cai no checkout principal, numa pasta que o git ignora e a guarda não vê.
+// Cheap fingerprint of the linked directory (number of entries and latest mtime): a write through the
+// link lands in the main checkout, in a directory git ignores and the guard does not see.
 export function linkPrint(dir, cap = 400000) {
   let count = 0;
   let newest = 0;
@@ -195,18 +195,18 @@ export function linkPrint(dir, cap = 400000) {
 
 function assertSafeLink(rel) {
   if (typeof rel !== "string" || !rel || path.isAbsolute(rel) || rel.split(/[\\/]/).some((part) => part === ".." || part === ".git")) {
-    fail("invalid_contract", `Link inválido: ${rel}`, { field: "setup" });
+    fail("invalid_contract", `Invalid link: ${rel}`, { field: "setup" });
   }
   if (isSecret(rel)) {
-    fail("sensitive_file", `Recusa de link para arquivo sensível: ${rel}`, { field: "setup" });
+    fail("sensitive_file", `Link to a sensitive file refused: ${rel}`, { field: "setup" });
   }
 }
 
-// Pega engano óbvio. Não é barreira: o comando roda fora do sandbox e precisa da
-// aprovação do usuário no plano (ver SKILL.md).
+// Catches obvious mistakes. It is not a barrier: the command runs outside the sandbox and needs the
+// user's approval in the plan (see SKILL.md).
 export function assertSetupCommand(command) {
   if (/git\s+push|reset\s+--hard|clean\s+-fd|rm\s+-rf\s+\//i.test(command)) {
-    fail("setup_command_refused", "O comando de setup contém uma operação destrutiva.");
+    fail("setup_command_refused", "The setup command contains a destructive operation.");
   }
 }
 
@@ -216,7 +216,7 @@ export function resolveSha(repo, base) {
 
 export function removeCreatedWorktree(top, worktree, branch) {
   if (worktree && worktree !== top && fs.existsSync(worktree)) {
-    // Dois --force: um git worktree add interrompido deixa a worktree travada ("initializing").
+    // Two --force: an interrupted git worktree add leaves the worktree locked ("initializing").
     spawnSync("git", ["worktree", "remove", "--force", "--force", worktree], { cwd: top, env: gitEnv(), encoding: "utf8" });
     fs.rmSync(worktree, { recursive: true, force: true });
     spawnSync("git", ["worktree", "prune"], { cwd: top, env: gitEnv(), encoding: "utf8" });
@@ -226,10 +226,10 @@ export function removeCreatedWorktree(top, worktree, branch) {
   }
 }
 
-// Depois que o executor rodou, a worktree não é confiável: ele pode reescrever o arquivo
-// `.git` para apontar um git dir com core.fsmonitor ou hooks, e o git do dispatcher, que
-// roda fora do sandbox, executaria isso. Então o git dir vem do que foi gravado no prepare,
-// o `.git` da worktree é conferido, e fsmonitor e hooks ficam desligados.
+// After the executor ran, the worktree is not trusted: it can rewrite the `.git` file to point to a
+// git dir with core.fsmonitor or hooks, and the dispatcher's git, which runs outside the sandbox,
+// would execute that. So the git dir comes from what prepare recorded, the worktree `.git` is
+// checked, and fsmonitor and hooks stay off.
 export const SAFE_GIT = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
 
 export function trustedGitDir(run) {
@@ -244,11 +244,11 @@ export function assertWorktreeGit(run) {
   const dotGit = path.join(run.worktree, ".git");
   const stat = fs.lstatSync(dotGit, { throwIfNoEntry: false });
   if (!stat || !stat.isFile()) {
-    fail("worktree_git_changed", `O .git da worktree foi trocado: ${dotGit} não é mais um arquivo regular.`);
+    fail("worktree_git_changed", `The worktree .git was replaced: ${dotGit} is no longer a regular file.`);
   }
   const pointed = fs.readFileSync(dotGit, "utf8").trim().replace(/^gitdir:\s*/, "");
   if (fs.realpathSync(path.resolve(run.worktree, pointed)) !== fs.realpathSync(gitDir)) {
-    fail("worktree_git_changed", `O .git da worktree aponta para outro git dir: ${pointed}`);
+    fail("worktree_git_changed", `The worktree .git points to another git dir: ${pointed}`);
   }
   return gitDir;
 }
@@ -265,7 +265,7 @@ export function worktreeGit(run, args, { env = process.env, encoding = "utf8" } 
   return result.stdout;
 }
 
-// Verificação, revisão e veredito valem só para o plano, a base e o diff em que foram feitos.
+// Verification, review and verdict count only for the plan, base and diff they were made on.
 export function boundTo(item, run, diff) {
   return Boolean(item) && item.diff_hash === diff.diff_hash && item.base_sha === run.base_sha && (item.plan_id ?? run.plan_id) === run.plan_id;
 }
@@ -283,7 +283,7 @@ export function computeDiffHash(run, { withPatch = false, withSize = false } = {
     const diff = worktreeGit(run, ["diff", "--cached", "--binary", base], { env, encoding: "buffer" });
     const names = worktreeGit(run, ["diff", "--cached", "--name-status", base], { env });
     const raw = worktreeGit(run, ["diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", base], { env }).split("\0");
-    // Modo e blob de cada caminho no fim do diff: mostra o que mudou entre dois cálculos.
+    // Mode and blob of each path at the end of the diff: shows what changed between two computations.
     const paths = [];
     const blobs = {};
     for (let i = 0; i + 1 < raw.length; i += 2) {
@@ -298,7 +298,7 @@ export function computeDiffHash(run, { withPatch = false, withSize = false } = {
       paths,
       blobs,
       ...(withPatch ? { patch: diff } : {}),
-      // Linhas acrescentadas e removidas; um binário conta como uma.
+      // Added and removed lines; a binary counts as one.
       ...(withSize ? { lines: worktreeGit(run, ["diff", "--cached", "--numstat", base], { env }).split("\n").filter(Boolean)
         .reduce((total, line) => total + (line.startsWith("-") ? 1 : Number(line.split("\t")[0]) + Number(line.split("\t")[1])), 0) } : {}),
     };
@@ -307,29 +307,29 @@ export function computeDiffHash(run, { withPatch = false, withSize = false } = {
   }
 }
 
-// context_files: arquivos do checkout principal (com mudanças locais) que o executor precisa ler.
-// Vão como cópia somente leitura para o estado do Regente, fora da worktree e do diff.
+// context_files: main checkout files (with local changes) the executor needs to read. They go as a
+// read-only copy to the Regente state, outside the worktree and the diff.
 const CONTEXT_LIMIT = 5 * 1024 * 1024;
 
 export function contextFiles(top, list) {
   if (list === undefined) return [];
-  if (!Array.isArray(list) || !list.length) fail("invalid_contract", "context_files deve ser uma lista de caminhos relativos.", { field: "context_files" });
+  if (!Array.isArray(list) || !list.length) fail("invalid_contract", "context_files must be a list of relative paths.", { field: "context_files" });
   const realTop = fs.realpathSync(top);
   const files = [];
   let total = 0;
   const visit = (rel) => {
     const parts = rel.split("/");
-    if (parts.some((part) => part === ".git")) fail("invalid_contract", `context_files não aceita .git: ${rel}`, { field: "context_files" });
-    if (parts.some((part) => isSecret(part) || isSecret(part.toLowerCase()))) fail("sensitive_file", `context_files recusa arquivo sensível: ${rel}`, { field: "context_files" });
+    if (parts.some((part) => part === ".git")) fail("invalid_contract", `context_files does not accept .git: ${rel}`, { field: "context_files" });
+    if (parts.some((part) => isSecret(part) || isSecret(part.toLowerCase()))) fail("sensitive_file", `context_files refuses a sensitive file: ${rel}`, { field: "context_files" });
     const full = path.join(top, rel);
     const stat = fs.lstatSync(full, { throwIfNoEntry: false });
-    if (!stat) fail("invalid_contract", `context_files: ${rel} não existe no checkout.`, { field: "context_files" });
+    if (!stat) fail("invalid_contract", `context_files: ${rel} does not exist in the checkout.`, { field: "context_files" });
     const real = fs.realpathSync(full);
-    if (real !== realTop && !real.startsWith(realTop + path.sep)) fail("invalid_contract", `context_files aponta para fora do repositório: ${rel}`, { field: "context_files" });
+    if (real !== realTop && !real.startsWith(realTop + path.sep)) fail("invalid_contract", `context_files points outside the repository: ${rel}`, { field: "context_files" });
     const realParts = path.relative(realTop, real).split(path.sep);
-    if (realParts.includes(".git")) fail("invalid_contract", `context_files não aceita .git (nem por link): ${rel}`, { field: "context_files" });
-    if (realParts.some((part) => isSecret(part) || isSecret(part.toLowerCase()))) fail("sensitive_file", `context_files recusa arquivo sensível: ${rel}`, { field: "context_files" });
-    if (secretAttachment(full)) fail("sensitive_file", `context_files recusa arquivo sensível: ${rel}`, { field: "context_files" });
+    if (realParts.includes(".git")) fail("invalid_contract", `context_files does not accept .git (not even through a link): ${rel}`, { field: "context_files" });
+    if (realParts.some((part) => isSecret(part) || isSecret(part.toLowerCase()))) fail("sensitive_file", `context_files refuses a sensitive file: ${rel}`, { field: "context_files" });
+    if (secretAttachment(full)) fail("sensitive_file", `context_files refuses a sensitive file: ${rel}`, { field: "context_files" });
     const target = fs.statSync(real);
     if (target.isDirectory()) {
       for (const name of fs.readdirSync(real).sort()) visit(rel.replace(/\/$/, "") + "/" + name);
@@ -337,12 +337,12 @@ export function contextFiles(top, list) {
     }
     if (!target.isFile()) return;
     total += target.size;
-    if (total > CONTEXT_LIMIT) fail("invalid_contract", `context_files passa de ${CONTEXT_LIMIT / 1024 / 1024} MB. Escolha menos arquivos.`, { field: "context_files" });
+    if (total > CONTEXT_LIMIT) fail("invalid_contract", `context_files is larger than ${CONTEXT_LIMIT / 1024 / 1024} MB. Choose fewer files.`, { field: "context_files" });
     files.push({ rel, real, bytes: target.size });
   };
   for (const item of list) {
     if (typeof item !== "string" || !item.trim() || path.isAbsolute(item) || item.split("/").includes("..")) {
-      fail("invalid_contract", `context_files inválido: ${item}. Use caminhos relativos ao repositório.`, { field: "context_files" });
+      fail("invalid_contract", `Invalid context_files: ${item}. Use paths relative to the repository.`, { field: "context_files" });
     }
     visit(item.replace(/^\.\//, ""));
   }
@@ -362,27 +362,27 @@ export function copyContext(top, task, files) {
   return dir;
 }
 
-// Caminhos dos submódulos declarados no .gitmodules da pasta (vazio sem submódulos).
+// Paths of the submodules declared in the directory's .gitmodules (empty without submodules).
 export function submodulePaths(dir) {
   if (!fs.existsSync(path.join(dir, ".gitmodules"))) return [];
   const result = spawnSync("git", ["config", "-f", ".gitmodules", "--get-regexp", "^submodule\\..*\\.path$"], { cwd: dir, env: gitEnv(), encoding: "utf8" });
   return String(result.stdout || "").split("\n").map((line) => line.split(" ").slice(1).join(" ").trim()).filter(Boolean);
 }
 
-// A worktree nasce sem os submódulos (git worktree add não os inicializa): avisa sem falhar.
+// The worktree starts without the submodules (git worktree add does not initialize them): warns without failing.
 export function submoduleWarnings(worktree) {
   const empty = submodulePaths(worktree).filter((rel) => {
     const full = path.join(worktree, rel);
     return !fs.existsSync(full) || !fs.statSync(full).isDirectory() || fs.readdirSync(full).length === 0;
   });
-  return empty.length ? [{ code: "submodules_empty", paths: empty, message: `Submódulos vazios na worktree: ${empty.join(", ")}. O executor não vê esse código; se a tarefa precisar dele, use setup.command com git submodule update --init.` }] : [];
+  return empty.length ? [{ code: "submodules_empty", paths: empty, message: `Empty submodules in the worktree: ${empty.join(", ")}. The executor does not see that code; if the task needs it, use setup.command with git submodule update --init.` }] : [];
 }
 
-// setup.command aprovado no plano, no ambiente do coordenador. Devolve o motivo da falha ou null.
+// setup.command approved in the plan, in the coordinator's environment. Returns the failure reason or null.
 export function runSetup(setup, cwd) {
   const timeoutSec = setup.timeout_sec || 900;
   const result = spawnSync("sh", ["-c", setup.command], { cwd, encoding: "utf8", timeout: timeoutSec * 1000, maxBuffer: MAX_BUFFER });
   if (result.status === 0) return null;
-  if (result.error?.code === "ETIMEDOUT") return `Passou do prazo de ${timeoutSec} s.`;
-  return (result.stderr || result.stdout || "").trim().slice(-2000) || result.error?.message || `saída ${result.status}`;
+  if (result.error?.code === "ETIMEDOUT") return `Timed out after ${timeoutSec} s.`;
+  return (result.stderr || result.stdout || "").trim().slice(-2000) || result.error?.message || `exit code ${result.status}`;
 }

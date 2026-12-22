@@ -2,13 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureDir, stateRoot, withLock } from "./state.mjs";
 
-// Limites, login e modelo recusado: o que as CLIs dizem e o que fica registrado.
+// Usage limits, login and refused model: what the CLIs say and what is recorded.
 
 function poolsFile() {
   return path.join(stateRoot(), "pools.json");
 }
 
-// Só limites confirmados pela CLI, com resets_at. Sem data de volta, nada fica bloqueado.
+// Only limits confirmed by the CLI, with resets_at. Without a reset date, nothing is blocked.
 function readPools() {
   try {
     return JSON.parse(fs.readFileSync(poolsFile(), "utf8"));
@@ -29,7 +29,7 @@ function poolOpen(pool) {
   return !pool?.until || pool.assumed || Date.parse(pool.until) <= Date.now();
 }
 
-// Limites ainda em vigor, para o doctor e o status.
+// Limits still in force, for doctor and status.
 export function activeLimits() {
   return Object.fromEntries(Object.entries(readPools()).filter(([, pool]) => !poolOpen(pool)).map(([key, pool]) => [key, { resets_at: pool.until, at: pool.at }]));
 }
@@ -39,10 +39,10 @@ export function detectLimit(text) {
     return null;
   }
   const match = text.match(/resets_at["']?\s*[:=]\s*["']?([0-9T:Z.+-]+)/i);
-  // O reset pode vir como data ISO ou como epoch em segundos.
+  // The reset may come as an ISO date or as an epoch in seconds.
   const raw = match ? match[1] : "";
   const parsed = /^\d{9,}$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw);
-  // Sem resets_at, o limite é informado mas não bloqueia nada: não há estimativa de volta.
+  // Without resets_at, the limit is reported but blocks nothing: the reset is not estimated.
   return { until: Number.isNaN(parsed) ? null : new Date(parsed).toISOString() };
 }
 
@@ -59,7 +59,7 @@ export function detectAuth(text) {
 
 export const CLAUDE_MODELS = new Set(["haiku", "sonnet", "opus", "fable"]);
 
-// O Claude tem limite por modelo (ex.: "You've hit your Fable limit") além do geral.
+// Claude has a limit per model (for example "You've hit your Fable limit") besides the general one.
 function poolKeys(executor, model) {
   return executor === "claude" && model ? ["claude", `claude-${model}`] : [executor];
 }
@@ -72,7 +72,7 @@ export function blockingPool(executor, model) {
   return null;
 }
 
-// Grava só o limite confirmado (com resets_at). O limite sem data é devolvido sem bloquear.
+// Stores only the confirmed limit (with resets_at). A limit without a date is returned without blocking.
 export function markLimited(executor, model, limit, text) {
   const named = String(text || "").match(/hit your (\w+) limit/i)?.[1]?.toLowerCase();
   const key = executor === "claude" && named && CLAUDE_MODELS.has(named) ? `claude-${named}` : executor;

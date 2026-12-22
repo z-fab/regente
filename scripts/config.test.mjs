@@ -16,18 +16,18 @@ function setup(t, global, local) {
   return { env, repo, dir };
 }
 
-test("pasta da config: variável de teste, XDG e padrão", () => {
+test("config directory: test variable, XDG and default", () => {
   assert.equal(configHome({ REGENTE_CONFIG_HOME: "/x/y" }), "/x/y");
   assert.equal(configHome({ XDG_CONFIG_HOME: "/cfg" }), "/cfg/regente");
   assert.equal(configHome({}), path.join(os.homedir(), ".config", "regente"));
 });
 
-test("never aceita executor ou executor:glob, e harnesses restringe", () => {
+test("never accepts executor or executor:glob, and harnesses restricts", () => {
   const config = { harnesses: ["claude", "cursor"], never: ["cursor:claude-*", "antigravity"] };
   assert.equal(forbidden(config, "codex", "gpt-9").reason, "not_in_harnesses");
   assert.equal(forbidden(config, "cursor", "claude-opus-5").rule, "cursor:claude-*");
   assert.equal(forbidden(config, "cursor", "grok-4.7"), null);
-  // O padrão da CLI (sem modelo) não casa com um glob de modelo.
+  // The CLI default (no model) does not match a model glob.
   assert.equal(forbidden(config, "cursor", null), null);
   assert.equal(forbidden({ never: ["antigravity"] }, "antigravity", null).reason, "never");
   assert.deepEqual(parseSpec("codex:gpt-9"), { executor: "codex", model: "gpt-9" });
@@ -35,7 +35,7 @@ test("never aceita executor ou executor:glob, e harnesses restringe", () => {
   assert.throws(() => parseSpec("openai:gpt"), { code: "invalid_executor" });
 });
 
-test("sem arquivo, config vazia; arquivo inválido dá erro claro", t => {
+test("no file gives an empty config; an invalid file gives a clear error", t => {
   const { env, repo } = setup(t);
   assert.deepEqual(loadConfig(repo, env).config, {});
   fs.writeFileSync(path.join(repo, ".regente.json"), JSON.stringify({ harnesses: ["openai"] }));
@@ -44,25 +44,25 @@ test("sem arquivo, config vazia; arquivo inválido dá erro claro", t => {
   assert.throws(() => loadConfig(repo, env), { code: "invalid_config", body: { file: path.join(repo, ".regente.json"), field: "defaults.build" } });
 });
 
-test("o repositório só restringe: não libera o que o global proíbe", t => {
+test("the repository only restricts: it does not allow what the global config forbids", t => {
   const global = { harnesses: ["claude", "codex"], never: ["codex:gpt-9-mini"], defaults: { implement: "codex:gpt-9", review: "claude:opus" } };
   const local = { harnesses: ["codex", "cursor"], never: ["claude"], defaults: { implement: "cursor:grok-4.7", review: "codex:gpt-9-mini" } };
   const { env, repo } = setup(t, global, local);
   const { config, sources, warnings } = loadConfig(repo, env);
-  // Interseção de harnesses: cursor não entra, mesmo pedido pelo repositório.
+  // Intersection of harnesses: cursor stays out, even if the repository asks for it.
   assert.deepEqual(config.harnesses, ["codex"]);
   assert.deepEqual(config.never, ["codex:gpt-9-mini", "claude"]);
   assert.equal(sources.harnesses, "global+repo");
-  // O padrão do repositório que viola o global é ignorado; o global segue se ainda for permitido.
+  // A repository default that violates the global config is ignored; the global one stays if still allowed.
   assert.equal(config.defaults.implement, "codex:gpt-9");
   assert.equal(sources["defaults.implement"], "global");
-  // review: o do repositório é proibido pelo never global e o global (claude) é proibido pelo never do repositório.
+  // review: the repository default is forbidden by the global never and the global one (claude) by the repository never.
   assert.equal(config.defaults.review, undefined);
   assert.ok(warnings.some((w) => w.code === "default_ignored" && w.source === "repo" && w.activity === "implement"), warnings.join("\n"));
   assert.equal(forbidden(config, "cursor", "grok-4.7").reason, "not_in_harnesses");
 });
 
-test("padrão do repositório permitido vale no lugar do global", t => {
+test("an allowed repository default replaces the global one", t => {
   const { env, repo } = setup(t, { defaults: { implement: "codex:gpt-9" } }, { defaults: { implement: "claude:sonnet", ask: ["codex:gpt-9", "claude:opus"] } });
   const { config, sources } = loadConfig(repo, env);
   assert.equal(config.defaults.implement, "claude:sonnet");

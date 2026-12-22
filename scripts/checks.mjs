@@ -6,13 +6,13 @@ import { dropBox, openBoxes, runWorktreesDir, scratchRoot, stateRoot } from "./s
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
 const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
-const REMOVED = { role: "papel saiu: o executor e o modelo vêm do contrato ou da config", profile: "perfil saiu: informe executor e model",
-  isolation: "toda execução roda em worktree", confirm_inplace: "inplace saiu", base_sha: "o plano parte sempre do HEAD", repo: "use --repo na linha de comando", brief_path: "ponha o pedido em brief",
-  guard_ignore: "a guarda tem uma regra só: mudança fora de allowed_paths não bloqueia e o aceite pede --ack",
-  guard_tolerate: "a guarda tem uma regra só: mudança fora de allowed_paths não bloqueia e o aceite pede --ack" };
+const REMOVED = { role: "role was removed: the executor and model come from the contract or the config", profile: "profile was removed: give executor and model",
+  isolation: "every run uses a worktree", confirm_inplace: "inplace was removed", base_sha: "the plan always starts from HEAD", repo: "use --repo on the command line", brief_path: "put the request in brief",
+  guard_ignore: "the guard has a single rule: a change outside allowed_paths does not block, and acceptance requires --ack",
+  guard_tolerate: "the guard has a single rule: a change outside allowed_paths does not block, and acceptance requires --ack" };
 
-// O caminho está dentro de allowed_paths (pasta com / no fim, ou o próprio arquivo), sem
-// distinguir caixa nem forma Unicode: num disco sem distinção de caixa, SRC/x é src/x.
+// The path is inside allowed_paths (a directory ending in /, or the file itself), ignoring case and
+// Unicode form: on a case-insensitive disk, SRC/x is src/x.
 export function inScope(file, allowed = []) {
   const norm = (value) => value.normalize("NFC").toLowerCase();
   const f = norm(file);
@@ -31,50 +31,50 @@ export const relative = p => text(p) && !p.startsWith("/") && !/[\\*?]/.test(p) 
 
 function checkTests(tests, allowed) {
   if (!tests || typeof tests !== "object" || Array.isArray(tests) || Object.keys(tests).some(key => !["visible", "hidden"].includes(key))) {
-    fail("invalid_contract", "tests aceita visible e hidden.", { field: "tests" });
+    fail("invalid_contract", "tests accepts visible and hidden.", { field: "tests" });
   }
   const { visible = [], hidden = [] } = tests;
-  if (!Array.isArray(visible) || !visible.every(relative)) fail("invalid_contract", "tests.visible exige caminhos relativos do repositório.", { field: "tests.visible" });
+  if (!Array.isArray(visible) || !visible.every(relative)) fail("invalid_contract", "tests.visible requires paths relative to the repository.", { field: "tests.visible" });
   if (!Array.isArray(hidden) || hidden.some(item => !item || Object.keys(item).sort().join() !== "source,target" || !text(item.source) || !relative(item.target) || item.target.endsWith("/"))) {
-    fail("invalid_contract", 'tests.hidden exige uma lista de {"source": "<arquivo>", "target": "<caminho relativo no repositório>"}.', { field: "tests.hidden" });
+    fail("invalid_contract", 'tests.hidden requires a list of {"source": "<file>", "target": "<path relative to the repository>"}.', { field: "tests.hidden" });
   }
-  if (!visible.length && !hidden.length) fail("invalid_contract", "tests está vazio.", { field: "tests" });
+  if (!visible.length && !hidden.length) fail("invalid_contract", "tests is empty.", { field: "tests" });
   const open = visible.find(p => allowed.some(item => overlapsScope(p, item)));
-  if (open) fail("invalid_contract", `tests.visible: ${open} cruza allowed_paths. O executor não pode alterar os testes do coordenador.`, { field: "tests.visible" });
+  if (open) fail("invalid_contract", `tests.visible: ${open} overlaps allowed_paths. The executor may not change the coordinator tests.`, { field: "tests.visible" });
   const targets = hidden.map(item => item.target);
   for (const target of targets) {
-    if (targets.filter(other => overlapsScope(target, other)).length > 1) fail("invalid_contract", `tests.hidden: target repetido ou dentro de outro: ${target}.`, { field: "tests.hidden" });
-    if (visible.some(p => overlapsScope(target, p))) fail("invalid_contract", `tests.hidden: ${target} cruza tests.visible.`, { field: "tests.hidden" });
-    if (allowed.some(p => !p.endsWith("/") && overlapsScope(target, p))) fail("hidden_test_exposed", `tests.hidden: ${target} está em allowed_paths pelo caminho exato, e o executor leria esse caminho.`, { field: "tests.hidden" });
+    if (targets.filter(other => overlapsScope(target, other)).length > 1) fail("invalid_contract", `tests.hidden: target repeated or inside another one: ${target}.`, { field: "tests.hidden" });
+    if (visible.some(p => overlapsScope(target, p))) fail("invalid_contract", `tests.hidden: ${target} overlaps tests.visible.`, { field: "tests.hidden" });
+    if (allowed.some(p => !p.endsWith("/") && overlapsScope(target, p))) fail("hidden_test_exposed", `tests.hidden: ${target} is in allowed_paths by exact path, and the executor would read that path.`, { field: "tests.hidden" });
   }
 }
 
 export function checkTask(task) {
   for (const key of Object.keys(task)) {
-    if (REMOVED[key]) fail("unknown_field", `Campo ${key} não existe mais no contrato: ${REMOVED[key]}.`, { field: key, removed: true });
-    if (!fields.has(key)) fail("unknown_field", "Campo desconhecido: " + key, { field: key });
+    if (REMOVED[key]) fail("unknown_field", `Field ${key} no longer exists in the contract: ${REMOVED[key]}.`, { field: key, removed: true });
+    if (!fields.has(key)) fail("unknown_field", "Unknown field: " + key, { field: key });
   }
-  if (!text(task.brief)) fail("invalid_contract", "Informe o objetivo em brief.", { field: "brief" });
+  if (!text(task.brief)) fail("invalid_contract", "Give the goal in brief.", { field: "brief" });
   if (task.risk !== undefined && !["normal", "high"].includes(task.risk)) {
-    fail("invalid_contract", `risk "${task.risk}" não existe: use "normal" (o padrão) ou "high" (segurança, dados reais, migração, concorrência, dinheiro).`, { field: "risk" });
+    fail("invalid_contract", `risk "${task.risk}" does not exist: use "normal" (the default) or "high" (security, real data, migration, concurrency, money).`, { field: "risk" });
   }
-  if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) fail("invalid_contract", "timeout_sec inválido.", { field: "timeout_sec" });
+  if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) fail("invalid_contract", "Invalid timeout_sec.", { field: "timeout_sec" });
   if (task.max_attempts !== undefined && (!Number.isSafeInteger(task.max_attempts) || task.max_attempts <= 0 || task.max_attempts > 20)) {
-    fail("invalid_contract", "max_attempts deve ser um inteiro entre 1 e 20.", { field: "max_attempts" });
+    fail("invalid_contract", "max_attempts must be an integer from 1 to 20.", { field: "max_attempts" });
   }
   const paths = task.allowed_paths;
   if (!Array.isArray(paths) || !paths.length || !paths.every(relative)) {
-    fail("invalid_contract", "allowed_paths exige arquivos ou pastas relativas, com / no fim das pastas.", { field: "allowed_paths" });
+    fail("invalid_contract", "allowed_paths requires relative files or directories, with / at the end of directories.", { field: "allowed_paths" });
   }
   if (!Array.isArray(task.acceptance) || !task.acceptance.length ||
       task.acceptance.some(argv => !Array.isArray(argv) || !argv.length || !argv.every(text))) {
-    fail("invalid_contract", 'acceptance exige comandos em listas de argumentos, por exemplo [["npm","test"]].', { field: "acceptance" });
+    fail("invalid_contract", 'acceptance requires commands as argument lists, for example [["npm","test"]].', { field: "acceptance" });
   }
   if (task.tests !== undefined) checkTests(task.tests, paths);
   if (task.candidates !== undefined) {
-    if (task.executor !== undefined || task.model !== undefined) fail("invalid_contract", "candidates substitui executor e model: informe só candidates.", { field: "candidates" });
+    if (task.executor !== undefined || task.model !== undefined) fail("invalid_contract", "candidates replaces executor and model: give only candidates.", { field: "candidates" });
     if (!Array.isArray(task.candidates) || ![2, 3].includes(task.candidates.length) || !task.candidates.every(text) || new Set(task.candidates.map(item => item.trim())).size !== task.candidates.length) {
-      fail("invalid_contract", 'candidates exige 2 ou 3 executor:modelo distintos, como ["codex:<m>", "cursor:<m>"].', { field: "candidates" });
+      fail("invalid_contract", 'candidates requires 2 or 3 distinct executor:model entries, such as ["codex:<m>", "cursor:<m>"].', { field: "candidates" });
     }
   }
 }
@@ -90,20 +90,20 @@ export function reviewRequired(run, paths) {
 
 const within = (file, dir) => file === dir || file.startsWith(dir + path.sep);
 
-// Roda o comando com um vigia no mesmo grupo de processos: se quem chamou morrer, o grupo morre junto,
-// como faz o --die-with-parent do bwrap.
+// Runs the command with a watcher in the same process group: if the caller dies, the group dies with it,
+// as bwrap's --die-with-parent does.
 const WATCHED = 'caller=$1; shift; (while kill -0 "$caller"; do sleep 1; done; kill -9 -$$) </dev/null >/dev/null 2>&1 & exec "$@"';
 
-// Os comandos vêm do plano aprovado e rodam sem shell implícito. Se o isolamento do sistema não estiver
-// disponível, nenhuma validação ganha um passe livre. O código do executor roda aqui: `closed` são as
-// pastas e os arquivos que ele não lê (só `cwd` e `tmp` reabrem dentro deles). Com `hidden`, fecha também
-// o que passaria um teste oculto da rodada com ele para a próxima tentativa: memória compartilhada,
-// preferências e área de transferência sobrevivem ao processo; a lista de processos e os sinais mostrariam
-// um que escapou do grupo (setsid). No Linux os namespaces já separam isso e nada sobrevive à rodada.
+// The commands come from the approved plan and run without an implicit shell. If the system isolation is
+// not available, no validation gets a free pass. The executor's code runs here: `closed` lists the
+// directories and files it cannot read (only `cwd` and `tmp` are reopened inside them). With `hidden`, also
+// closes what could carry a hidden test from its round to the next attempt: shared memory, preferences and
+// the pasteboard outlive the process; the process list and signals would reveal one that escaped the group
+// (setsid). On Linux the namespaces already separate all this and nothing outlives the round.
 export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform = process.platform }) {
   if (platform === "darwin") {
     const rule = (kind, dirs) => dirs.map((dir) => ` (${kind} ${JSON.stringify(dir)})`).join("");
-    // Resolver o caminho real de cwd exige o stat das pastas acima dele, mas não a listagem.
+    // Resolving the real path of cwd needs a stat of the directories above it, but not their listing.
     const above = [];
     for (const open of [cwd, tmp]) {
       for (let dir = path.dirname(open); closed.some((item) => within(dir, item)); dir = path.dirname(dir)) above.push(dir);
@@ -121,29 +121,29 @@ export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform
     return ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", ...hide,
       "--bind", cwd, cwd, "--ro-bind", path.join(cwd, ".git"), path.join(cwd, ".git"), "--bind", tmp, tmp, "--chdir", cwd, "--", ...argv];
   }
-  fail("verification_unavailable", "Verificação isolada indisponível neste sistema.", { exit: 8 });
+  fail("verification_unavailable", "Isolated verification is not available on this system.", { exit: 8 });
 }
 
-// O que os critérios não leem: todo o estado, as cópias e os temporários de outras rodadas, as outras
-// worktrees do repositório e os arquivos de onde vieram os testes ocultos.
+// What the acceptance criteria cannot read: the whole state, the copies and temporary files of other
+// rounds, the other worktrees of the repository and the files the hidden tests came from.
 function closedPaths(run) {
   const sources = (run.tests?.hidden || []).map((item) => path.resolve(run.repo, item.source));
   return [stateRoot(), scratchRoot(), runWorktreesDir(run.repo), ...sources].filter((item) => fs.existsSync(item)).map((item) => fs.realpathSync(item));
 }
 
-// Prazo de cada critério (ORCHESTRATOR_CHECK_TIMEOUT_SEC muda; o padrão é 300 s).
+// Time limit of each criterion (ORCHESTRATOR_CHECK_TIMEOUT_SEC changes it; the default is 300 s).
 export function checkTimeoutSec(env = process.env) {
   const value = Number(env.ORCHESTRATOR_CHECK_TIMEOUT_SEC);
   return Number.isFinite(value) && value > 0 ? value : 300;
 }
 
-// O critério não chegou a rodar por falha da sandbox.
+// The criterion never ran because the sandbox failed.
 export const sandboxFailed = check => !check.timed_out && (check.exit_code === null || /sandbox-exec:|sandbox_apply:|^bwrap:/m.test(check.detail || ""));
 
-// Para no primeiro critério que falha; com `all`, roda todos.
+// Stops at the first criterion that fails; with `all`, runs every one.
 export function runChecks(run, { all = false } = {}) {
   const cwd = fs.realpathSync(run.worktree);
-  // Na pasta da execução: se ela morrer no meio, o temporário sai junto com as cópias.
+  // In the run directory: if it dies midway, the temporary directory goes away with the copies.
   const tmp = fs.mkdtempSync(path.join(openBoxes(run.repo, run.id), "check-"));
   const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, CI: "true", LANG: process.env.LANG };
   const timeout = checkTimeoutSec() * 1000;
@@ -154,11 +154,11 @@ export function runChecks(run, { all = false } = {}) {
       const [bin, ...args] = isolated(argv, box);
       const start = Date.now();
       const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, detached: true });
-      // Grupo próprio: o que o critério deixou em segundo plano não chega à próxima rodada.
-      if (result.pid) try { process.kill(-result.pid, "SIGKILL"); } catch { /* O grupo já saiu. */ }
-      // Estourar o prazo é falha do critério, não da sandbox.
+      // Own group: what the criterion left in the background does not reach the next round.
+      if (result.pid) try { process.kill(-result.pid, "SIGKILL"); } catch { /* The group is already gone. */ }
+      // A timeout is a criterion failure, not a sandbox failure.
       const timedOut = result.error?.code === "ETIMEDOUT";
-      const detail = timedOut ? `Passou do prazo de ${timeout / 1000} s e foi encerrado.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);
+      const detail = timedOut ? `Timed out after ${timeout / 1000} s and was stopped.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);
       checks.push({ argv, exit_code: result.status, duration_ms: Date.now() - start, ...(timedOut && { timed_out: true }), ...(result.status !== 0 && { detail }) });
       if (result.status !== 0 && !all) break;
     }

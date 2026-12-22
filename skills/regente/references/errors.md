@@ -1,171 +1,171 @@
-# Contrato de saída e códigos de erro
+# Output and error codes
 
-Cada comando responde um JSON no stdout.
+Every command prints one JSON object to stdout.
 
 ```json
-{"ok": false, "error": "ack_required", "message": "O checkout principal mudou fora do escopo...", "next_action": {"command": "regente finish --repo /repo --run fix --accepted yes --ack 3f...", "why": "Aceita o diff com ciência das mudanças..."}}
+{"ok": false, "error": "ack_required", "message": "The main checkout changed outside the scope...", "next_action": {"command": "regente finish --repo /repo --run fix --accepted yes --ack 3f...", "why": "Accepts the diff and acknowledges the changes..."}}
 ```
 
-- `ok` é `true` só com código de saída 0.
-- `error` aparece só na falha e é um código estável em `snake_case`, da lista abaixo. Decida por ele, nunca pelo texto.
-- `message` é o texto para gente. Pode mudar entre versões. Alguns sucessos também trazem um.
-- `next_action`, quando existe, é `{command, why}` ou uma lista de alternativas nesse formato. `regente` no `command` é `node <raiz>/scripts/dispatch.mjs`; o `--repo` da chamada já vem nele. Troque o que estiver entre `<>`. Leia o `why` antes de rodar: ele diz quando o passo depende do ok do usuário ou de outra ação, como chamar o subagente.
-- `detail` traz a saída crua de uma ferramenta (git, setup). Outros campos dizem o que falhou: `field` (campo do contrato ou da config), `flag`, `files`, `paths`, `options`, `resets_at`.
-- `warnings` é uma lista de `{code, message, ...}` e não muda o resultado.
-- O mesmo par `error` e `message` aparece em cada item que falhou dentro de `answers` (painel), `runs` e `ranking` (best-of-n) e `failed` (`cleanup --merged`).
+- `ok` is `true` only with exit code 0.
+- `error` appears only on failure. It is a stable `snake_case` code from the lists below. Decide by it, never by the text.
+- `message` is for people and can change between versions. Some successes also have one.
+- `next_action`, when present, is `{command, why}` or a list of alternatives. `regente` is `node <root>/scripts/dispatch.mjs`, and the `--repo` of your call is already included. Replace anything between `<>`. Read the `why` first: it says when the step needs the user's ok or another action, such as calling a subagent.
+- `detail` has the raw output of a tool (git, setup). Other fields point to what failed: `field` (contract or config), `flag`, `files`, `paths`, `options`, `resets_at`.
+- `warnings` is a list of `{code, message, ...}` and does not change the result.
+- Failed items inside `answers` (panel), `runs` and `ranking` (best-of-n) and `failed` (`cleanup --merged`) have their own `error` and `message`.
 
-## Códigos de saída
+## Exit codes
 
-| Saída | Quando |
+| Exit | When |
 | --- | --- |
-| 0 | sucesso |
-| 1 | o executor ou uma consulta falhou |
-| 2 | uso, contrato, config ou estado que impede começar |
+| 0 | success |
+| 1 | the executor, a review or a question failed |
+| 2 | usage, contract, config or a state that prevents the start |
 | 3 | `cap_reached` |
-| 4 | limite de uso |
-| 5 | guarda, na execução ou na revisão |
-| 6 | executor, modelo, login ou sandbox indisponível |
+| 4 | usage limit |
+| 5 | guard, in a run, `verify` or `review` |
+| 6 | executor, model, login or sandbox test not available |
 | 7 | `agent_config_changed` |
-| 8 | a etapa não pode avançar |
+| 8 | the step cannot go on |
 | 9 | `wait_timeout` |
-| 124 | `timeout` do executor |
+| 124 | `timeout` of the executor, review or question |
 
-`wait` sai com o código da execução. Quando a CLI do executor falha, `run --wait` e `wait` repassam o código de saída dela.
+`wait` exits with the code of the run. When the executor's CLI fails, `run --wait` and `wait` pass on its exit code, which can match one of these: check `error`.
 
-## Uso e contrato
+## Usage and contract
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `unknown_command` | Rode `help`. |
-| `invalid_arguments` | Corrija a opção em `flag`. |
-| `invalid_contract` | Corrija o campo em `field`. |
-| `unknown_field` | Tire o campo em `field`; `removed: true` diz que ele existia e saiu. |
-| `invalid_config` | Corrija `field` no arquivo `file`. |
-| `invalid_executor`, `invalid_model`, `invalid_effort` | Corrija o valor em `value`. |
-| `executor_required` | Escolha um de `options` ou grave padrões com `init`. |
-| `executor_forbidden` | A config proíbe (`reason`, `rule`). Escolha um de `options`. |
-| `sensitive_file` | Tire o arquivo do contrato ou dos anexos. |
-| `setup_command_refused` | Tire a operação destrutiva do `setup.command`. |
-| `hidden_test_exposed` | Mude o que faria o executor ver o teste oculto. |
-| `dirty_checkout` | Há mudança local no escopo (`paths`). Commite antes ou use `allow_dirty_base` com o ok do usuário. |
+| `unknown_command` | Run `help`. |
+| `invalid_arguments` | Fix the option in `flag`. |
+| `invalid_contract` | Fix the field in `field`. |
+| `unknown_field` | Remove the field in `field`. `removed: true` means it existed in an older version. |
+| `invalid_config` | Fix `field` in the file in `file`. |
+| `invalid_executor`, `invalid_model`, `invalid_effort` | Fix the value in `value`. |
+| `executor_required` | Choose one of `options`, or save defaults with `init`. |
+| `executor_forbidden` | The config forbids it (`reason`, `rule`). Choose one of `options`. |
+| `sensitive_file` | Remove the file from the contract or the attachments. |
+| `setup_command_refused` | Remove the destructive operation from `setup.command`. |
+| `hidden_test_exposed` | Change what would let the executor see the hidden test. |
+| `dirty_checkout` | There are local changes in the scope (`paths`). Commit them first, or use `allow_dirty_base` with the user's ok. |
 
-## Plano e preparo
+## Plan and preparation
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `plan_not_found`, `plan_changed`, `new_plan_required`, `base_changed` | Faça um plano novo e peça o ok. |
-| `approval_mismatch` | Gere a proposta do `amend` de novo e peça o ok. |
-| `id_in_use` | Use outro `id` ou retome a execução. |
-| `previous_work_pending` | Retome a execução em `run` antes de trocar de executor. |
-| `cap_reached` | Pare e consulte o usuário sobre `max_attempts`. |
-| `setup_failed` | Corrija o `setup.command`. A worktree foi removida. |
-| `prepare_changed_main` | O setup escreveu no checkout principal. Mostre ao usuário. |
+| `plan_not_found`, `plan_changed`, `new_plan_required`, `base_changed` | Make a new plan and ask for the user's ok. |
+| `approval_mismatch` | Generate the `amend` proposal again and ask for the user's ok. |
+| `id_in_use` | Use another `id` or resume the run. |
+| `previous_work_pending` | Another executor's run of this task still has a diff. Resume the run in `run`, or clean it up with the user's ok. |
+| `cap_reached` | Stop and ask the user about `max_attempts`. |
+| `setup_failed` | Fix `setup.command`. The worktree was removed. |
+| `prepare_changed_main` | The setup wrote to the main checkout. Show it to the user. |
 
-## Execução
+## Run
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `already_running`, `run_still_running` | Espere com `wait` ou encerre com `cancel`. |
-| `run_not_startable`, `write_not_allowed` | Veja o estado em `status`. |
-| `run_not_found`, `group_not_found`, `job_not_found` | Confira o id e o `--repo`. |
-| `job_exists` | Use outro `--job`. |
-| `group_not_started` | Veja o `error` de cada item de `runs`. |
-| `run_not_running`, `group_not_running` | Não há o que cancelar. |
-| `run_not_supervised` | Não há o que esperar: siga o `next_action`. |
-| `run_changed_since_snapshot`, `repo_locked` | Outro comando usou a execução ao mesmo tempo. Leia o estado e repita. |
-| `supervisor_failed`, `cancel_failed` | Confira os processos da máquina e repita. |
-| `wait_timeout` | A execução continua. Espere de novo. |
-| `cancelled`, `interrupted` | O diff parcial ficou: verifique, repita ou descarte. |
-| `timeout`, `failed`, `permission_denied` | Leia o log e o diff parcial antes de repetir. |
-| `limited`, `pool_limited` | Espere `resets_at` ou consulte o usuário sobre outro executor. |
-| `needs_auth` | Peça ao usuário para entrar na CLI. |
-| `unavailable`, `executor_unavailable`, `model_unavailable`, `model_not_in_plan` | Veja o que há em `doctor` e escolha outro. |
-| `sandbox_unverified` | Leia `canary` e não use o executor até o teste passar. |
-| `agent_config_changed` | Mostre `files` ao usuário antes de abrir a worktree com outro executor. |
+| `already_running`, `run_still_running` | Wait with `wait` or stop it with `cancel`. |
+| `run_not_startable`, `write_not_allowed` | Check the state with `status`. |
+| `run_not_found`, `group_not_found`, `job_not_found` | Check the id and `--repo`. |
+| `job_exists` | Use another `--job`. |
+| `group_not_started` | Check the `error` of each item in `runs`. |
+| `run_not_running`, `group_not_running` | There is nothing to cancel. |
+| `run_not_supervised` | There is nothing to wait for: follow `next_action`. |
+| `run_changed_since_snapshot`, `repo_locked` | Another command used the run at the same time. Read the state and try again. |
+| `supervisor_failed`, `cancel_failed` | Check the processes on the machine and try again. |
+| `wait_timeout` | The run goes on. Wait again. |
+| `cancelled`, `interrupted` | The partial diff was kept: verify, retry or discard it. |
+| `timeout`, `failed`, `permission_denied` | Read the log and the partial diff before you retry. |
+| `limited`, `pool_limited` | Wait until `resets_at`, or ask the user about another executor. |
+| `needs_auth` | Ask the user to log in to the CLI. |
+| `unavailable`, `executor_unavailable`, `model_unavailable`, `model_not_in_plan` | See what `doctor` shows and choose another. |
+| `sandbox_unverified` | Read `canary`. Do not use the executor until the test passes. |
+| `agent_config_changed` | Show `files` to the user. The executor will not open this worktree while the change is there. |
 
-## Guarda
+## Guard
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `guard_failed` | Leia `guard.reason`, que é um dos dois abaixo. |
-| `main_in_scope` | Mostre `guard.blocking` ao usuário. Desfeita a mudança, a guarda volta a passar. |
-| `worktree_git_changed` | Não leia o diff com git. Mostre ao usuário e descarte. |
-| `worktree_modified` | A worktree mudou durante a revisão. Investigue antes de reutilizá-la. |
-| `worktree_unreachable` | Confira a permissão da pasta. |
-| `link_changed` | O executor trocou o link em `path`. Mostre ao usuário. |
-| `ack_required` | Confira cada item de `main_changes` e repita com `--ack`. `ack_stale` diz que o conjunto mudou. |
+| `guard_failed` | Read `guard.reason`: one of the two below. |
+| `main_in_scope` | Show `guard.blocking` to the user. Once the change is undone, the guard passes again. |
+| `worktree_git_changed` | Do not read the diff with git. Show it to the user and discard the run. |
+| `worktree_modified` | The worktree changed during the review. Investigate before you use it again. |
+| `worktree_unreachable` | Check the folder's permissions. |
+| `link_changed` | The executor replaced the link in `path`. Show it to the user. |
+| `ack_required` | Check each item in `main_changes` and repeat with `--ack`. `ack_stale` means the set changed. |
 
-## Verificação
+## Verification
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `execution_required` | Rode a execução. |
-| `collect_pending`, `verification_required` | Rode `verify`. |
-| `empty_diff` | O executor não mudou nada. Repita. |
-| `outside_scope` | Tire `files` do diff ou proponha `amend`. |
-| `tests_tampered` | Repita: o executor recebe a lista para desfazer. |
-| `acceptance_tampered` | O diff alterou ou removeu um arquivo da base citado num critério, ou trocou um link, submódulo ou arquivo que está no caminho dele. Repita ou, se a mudança é legítima, `amend` com o caminho exato. Arquivo criado numa pasta permitida não causa este erro, só o aviso `acceptance_authored_by_executor`. |
-| `hidden_test_leaked` | Mostre ao usuário e descarte. |
-| `hidden_test_changed` | Faça um plano novo. |
-| `tests_run_not_verified`, `no_test_files` | Corrija a execução passada em `--with-tests-from`. |
-| `checks_failed` | Leia `run.verification.checks` e repita. |
-| `acceptance_timeout` | Resolva o que trava o critério ou divida-o. |
-| `verification_mutated` | Os critérios escreveram em `mutated` ou `main_changed`. Mude o teste. |
-| `verification_unavailable` | Peça a permissão que faltou à sandbox e repita. |
+| `execution_required` | Run the task first. |
+| `collect_pending`, `verification_required` | Run `verify`. |
+| `empty_diff` | The executor changed nothing. Retry. |
+| `outside_scope` | Take `files` out of the diff or propose an `amend`. |
+| `tests_tampered` | Retry: the executor gets the list to undo. |
+| `acceptance_tampered` | The diff changed or removed a base file cited in a criterion, or replaced a link, submodule or file on the way to it. Retry or, if the change is right, `amend` with the exact path. |
+| `hidden_test_leaked` | Show it to the user and discard the run. |
+| `hidden_test_changed` | Make a new plan. |
+| `tests_run_not_verified`, `no_test_files` | Fix the run passed in `--with-tests-from`. |
+| `checks_failed` | Read `run.verification.checks` and retry. |
+| `acceptance_timeout` | Fix what blocks the criterion, or split it. |
+| `verification_mutated` | The criteria wrote to `mutated` or `main_changed`. Change the test. |
+| `verification_unavailable` | Ask for the permission the sandbox lacked and repeat. |
 
-## Revisão e consulta
+## Review and ask
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `review_required` | Rode `review` até cobrir o diff atual com a independência pedida. |
-| `review_findings` | Confira os achados e aceite com `--notes`. |
-| `review_incomplete` | Veja `review.coverage` e repita. |
-| `invalid_review` | O parecer não segue o schema (`errors`). Repita. |
-| `review_invalidated`, `diff_changed_before_review` | O diff ou o run mudou. Revise de novo. |
-| `full_review_required` | Revise sem `--follow-up`. |
-| `visual_cap` | Mostre as imagens ao usuário. |
-| `claude_uses_agent_tool` | Use a ferramenta Agent. |
-| `denied_actions` | Repita pedindo só leitura de arquivos. |
-| `empty_answer` | Confira os logs e repita. |
-| `panel_failed` | Veja o `error` de cada item de `answers`; as outras respostas valem. |
+| `review_required` | Run `review` until it covers the current diff with the required independence. |
+| `review_findings` | Check the findings and accept with `--notes`. |
+| `review_incomplete` | Read `review.coverage` and repeat. |
+| `invalid_review` | The review does not follow the schema (`errors`). Repeat. |
+| `review_invalidated`, `diff_changed_before_review` | The diff or the run changed. Review again. |
+| `full_review_required` | Review without `--follow-up`. |
+| `visual_cap` | Show the images to the user. |
+| `claude_uses_agent_tool` | Use the Agent tool, or another executor. |
+| `denied_actions` | Repeat and ask only for file reads. |
+| `empty_answer` | Check the logs and repeat. |
+| `panel_failed` | Check the `error` of each item in `answers`. The other answers are valid. |
 
-## Aceite, entrega e faxina
+## Accept, deliver and clean up
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `verdict_required` | Leia o diff e decida com `finish`. |
-| `diff_changed_since_collect`, `diff_changed_since_verification`, `diff_changed_since_acceptance` | Verifique e decida sobre o diff atual. |
-| `group_still_running` | Espere ou encerre o outro candidato. |
-| `group_already_delivered` | Recuse este candidato. |
-| `no_eligible_candidate` | Leia o `ranking` e repita um candidato ou refaça o plano. |
-| `already_delivered` | Só falta a faxina. |
-| `deliver_conflict` | Nada foi aplicado. Siga o `next_action`. |
-| `deliver_acceptance_failed` | Repita: o executor recebe o que falhou sobre o HEAD atual. |
-| `deliver_setup_failed` | Corrija o setup e repita a entrega. |
-| `worktree_removed` | A execução já foi encerrada. |
-| `discard_required` | Mostre o diff e só descarte com o ok do usuário. |
-| `branch_unmerged` | Mostre os commits de `branch` e só descarte com o ok do usuário. |
+| `verdict_required` | Read the diff and decide with `finish`. |
+| `diff_changed_since_collect`, `diff_changed_since_verification`, `diff_changed_since_acceptance` | Verify and decide on the current diff. |
+| `group_still_running` | Wait for the other candidate or stop it. |
+| `group_already_delivered` | Reject this candidate. |
+| `no_eligible_candidate` | Read the `ranking`, then retry a candidate or make a new plan. |
+| `already_delivered` | Only the cleanup is left. |
+| `deliver_conflict` | The patch does not apply to the main checkout. Read `message` and follow `next_action`. |
+| `deliver_acceptance_failed` | Retry: the executor gets what failed on the current HEAD. |
+| `deliver_setup_failed` | Fix the setup and deliver again. |
+| `worktree_removed` | The run was already closed. |
+| `discard_required` | Show the diff. Discard only with the user's ok. |
+| `branch_unmerged` | Show the commits of `branch`. Discard only with the user's ok. |
 
-## Ambiente
+## Environment
 
-| Código | O que fazer |
+| Code | What to do |
 | --- | --- |
-| `not_a_repository` | Passe em `--repo` a pasta de um repositório git. |
-| `git_failed` | Leia a mensagem do git. |
-| `command_failed`, `internal_error` | Falha sem código próprio. Leia `message` e o log. |
+| `not_a_repository` | Pass the folder of a git repository in `--repo`. |
+| `git_failed` | Read the git message. |
+| `command_failed`, `internal_error` | A failure without its own code. Read `message` and the log. |
 
-## Avisos
+## Warnings
 
-Vêm em `warnings` e não mudam o resultado.
+They come in `warnings` and do not change the result.
 
-- `hidden_tests_readable`: a CLI em `executor` não impede a leitura do estado, onde ficam os testes ocultos. Apague os `source` depois do `plan`; se o sigilo for essencial, use o Claude pela CLI.
-- `hidden_test_in_checkout`: o `source` está no checkout principal. Tire-o de lá antes do `run`.
-- `acceptance_file_not_listed`: um critério cita um arquivo da base coberto só pela pasta. Se o executor deve alterá-lo, liste o caminho exato em `allowed_paths`.
-- `acceptance_file_missing`: um critério cita um arquivo que a base não tem, numa pasta que o executor pode escrever. Se ele o criar, a prova é mais fraca; em `risk: high`, prefira `tests.hidden` ou `tests.visible`.
-- `acceptance_authored_by_executor`: o executor criou os arquivos de `paths`, citados nos critérios. Leia-os antes de aceitar; em `risk: high`, prefira um plano novo com `tests.hidden` ou `tests.visible`.
-- `acceptance_passes_on_base`: o critério já passa sem a mudança e não prova que a tarefa foi feita.
-- `scope_overlap`: outra execução aberta mexe nos mesmos caminhos.
-- `submodules_missing`, `submodules_empty`: a worktree vem sem os submódulos. Se a tarefa precisar deles, inicialize-os no `setup.command`.
-- `candidates_cost`: o best-of-n gasta a cota de uma execução por candidato. Diga isso ao pedir o ok.
-- `default_ignored`: um padrão da config não pôde ser usado.
-- `review_independence`: a revisão foi feita pela mesma família ou pelo mesmo modelo do autor.
+- `hidden_tests_readable`: the CLI in `executor` does not block reads of the state, where the hidden tests are. Delete the `source` files after `plan`. If secrecy matters, use Claude through its CLI.
+- `hidden_test_in_checkout`: the `source` is in the main checkout. Move it out before `run`.
+- `acceptance_file_not_listed`: a criterion cites a base file that `allowed_paths` covers only by its folder. If the executor should change it, list the exact path.
+- `acceptance_file_missing`: a criterion cites a file that the base does not have, in a folder the executor can write to. If the executor creates it, the proof is weaker. With `risk: high`, prefer `tests.hidden` or `tests.visible`.
+- `acceptance_authored_by_executor`: the executor created the files in `paths`, which the criteria cite. Read them before you accept. With `risk: high`, prefer a new plan with `tests.hidden` or `tests.visible`.
+- `acceptance_passes_on_base`: the criterion already passes without the change and does not prove that the task was done.
+- `scope_overlap`: another open run touches the same paths.
+- `submodules_missing`, `submodules_empty`: the worktree comes without the submodules. If the task needs them, initialize them in `setup.command`.
+- `candidates_cost`: best-of-n uses the quota of one run per candidate. Say so when you ask for the user's ok.
+- `default_ignored`: a default in the config could not be used.
+- `review_independence`: the reviewer is not from another known family.

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { origin, familyOf, independence, discover, modelsOf, codexModels, cursorModelId, agyModelId, baseModel } from "./models.mjs";
 
-test("origem da sessão", () => {
+test("session origin", () => {
   assert.equal(origin({}), null);
   assert.equal(origin({ CODEX_THREAD_ID: "x" }), "codex");
   assert.equal(origin({ CLAUDECODE: "1" }), "claude");
@@ -13,7 +13,7 @@ test("origem da sessão", () => {
   assert.equal(origin({ AGY_AGENT: "1" }), "antigravity");
 });
 
-test("família pelo fabricante no id do modelo, não pelo executor; sem fabricante, presumida", () => {
+test("family from the vendor in the model id, not from the executor; without a vendor, presumed", () => {
   assert.deepEqual(familyOf("cursor", "gpt-6.3-astra"), { family: "openai", presumed: false });
   assert.deepEqual(familyOf("cursor", "grok-4.7-medium"), { family: "xai", presumed: false });
   assert.deepEqual(familyOf("cursor", "claude-opus-5"), { family: "anthropic", presumed: false });
@@ -21,24 +21,24 @@ test("família pelo fabricante no id do modelo, não pelo executor; sem fabrican
   assert.deepEqual(familyOf("codex", "o4-mini"), { family: "openai", presumed: false });
   assert.deepEqual(familyOf("claude", "fable"), { family: "anthropic", presumed: false });
   assert.deepEqual(familyOf("cursor", "composer-2.5"), { family: "cursor?", presumed: true });
-  // Sem modelo vale o padrão da CLI: no Codex e no Claude o fabricante é certo; no Cursor, não.
+  // Without a model the CLI default applies: in Codex and Claude the vendor is certain; in Cursor it is not.
   assert.deepEqual(familyOf("codex", null), { family: "openai", presumed: false });
   assert.deepEqual(familyOf("claude", undefined), { family: "anthropic", presumed: false });
   assert.deepEqual(familyOf("cursor", null), { family: "cursor?", presumed: true });
 });
 
-test("independência da revisão: outra família, mesma família com outro modelo, mesmo modelo", () => {
+test("review independence: another family, same family with another model, same model", () => {
   assert.equal(independence({ executor: "cursor", model: "grok-4.7" }, { executor: "cursor", model: "gpt-6.3-astra" }), "cross_family");
   assert.equal(independence({ executor: "claude", model: "sonnet" }, { executor: "claude", model: "opus" }), "same_family_other_model");
   assert.equal(independence({ executor: "codex", model: "gpt-6.3-astra" }, { executor: "codex", model: "gpt-6.3-astra" }), "same_model_clean_context");
   assert.equal(independence({ executor: "cursor", model: "grok-4.7-high" }, { executor: "cursor", model: "grok-4.7-low" }), "same_model_clean_context");
-  // Família presumida não vale como cruzada.
+  // A presumed family does not count as cross-family.
   assert.equal(independence({ executor: "cursor", model: "composer-2" }, { executor: "cursor", model: "grok-4.7" }), "same_family_other_model");
   assert.equal(independence({ executor: "codex", model: null }, { executor: "codex", model: null }), "same_model_clean_context");
   assert.equal(independence({ executor: "codex", model: null }, { executor: "antigravity", model: "gemini-4-neon" }), "cross_family");
 });
 
-test("catálogo das CLIs sem filtro por palavra e com família de cada modelo", t => {
+test("CLI catalogs without a word filter and with the family of each model", t => {
   const dir = mkdtempSync(join(tmpdir(), "regente-models-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, "fake");
@@ -62,7 +62,7 @@ MODELS
   assert.deepEqual(modelsOf("codex", null), { models: [], source: "not_installed" });
 });
 
-test("Codex lê o catálogo da conta e, sem ele, não inventa modelos", t => {
+test("Codex reads the account catalog and, without it, does not invent models", t => {
   const home = mkdtempSync(join(tmpdir(), "regente-codex-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   assert.deepEqual(codexModels({ CODEX_HOME: home }), { ids: [], source: "unavailable" });
@@ -71,7 +71,7 @@ test("Codex lê o catálogo da conta e, sem ele, não inventa modelos", t => {
   assert.deepEqual(codexModels({ CODEX_HOME: home }), { ids: ["gpt-9-x"], source: "codex_cache" });
 });
 
-test("esforço no nome só no executor que o põe ali, e -max nunca é esforço", () => {
+test("effort in the name only in executors that put it there, and -max is never an effort", () => {
   assert.equal(cursorModelId("grok-47", "max"), "grok-47-xhigh");
   assert.equal(cursorModelId("grok-47-high", "low"), "grok-47-high");
   assert.equal(cursorModelId("grok-47-high-fast", "low"), "grok-47-high-fast");

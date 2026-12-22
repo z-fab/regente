@@ -9,10 +9,10 @@ import { readRun, withLock } from "./state.mjs";
 import { verify } from "./verify.mjs";
 import { boundTo, computeDiffHash } from "./workspace.mjs";
 
-// Veredito do coordenador.
+// The coordinator's verdict.
 
-// Faxina no mesmo passo do finish: com a entrega aplicada pelo deliver, a worktree pode sair. Sem
-// --cleanup, só diz o comando.
+// Cleanup in the same step as finish: once deliver applied the delivery, the worktree can go. Without
+// --cleanup, it only gives the command.
 function withCleanup(repo, run, opts, result) {
   const state = classifyCleanup(repo, run);
   if (!state.safe_to_clean || state.state !== "delivered") return result;
@@ -22,12 +22,12 @@ function withCleanup(repo, run, opts, result) {
   }
   const saved = withLock(repo, () => removeRunWorktree(repo, readRun(repo, run.id), { deleteBranch: true }));
   result.body.cleanup = { done: true, state: state.state, branch_deleted: Boolean(saved.branch_deleted) };
-  result.body.message = "Entrega concluída e worktree removida. O commit no checkout principal é do coordenador.";
+  result.body.message = "Delivery finished and worktree removed. The commit in the main checkout is up to the coordinator.";
   delete result.body.next_action;
   return result;
 }
 
-// finish com aceite avisa quando a revisão de risk high não é de outra família.
+// finish with acceptance warns when a risk high review is not from another family.
 export function finish(opts) {
   const result = finishRun(opts);
   if (opts.accepted === "yes" && result.body) {
@@ -40,11 +40,11 @@ export function finish(opts) {
 
 function finishRun(opts) {
   const repo = repoTop(opts.repo || process.cwd());
-  if (opts.accepted !== undefined && !["yes", "no"].includes(opts.accepted)) fail("invalid_arguments", "--accepted yes ou no.", { flag: "--accepted" });
+  if (opts.accepted !== undefined && !["yes", "no"].includes(opts.accepted)) fail("invalid_arguments", "--accepted yes or no.", { flag: "--accepted" });
   if (opts.accepted === "no") return recordVerdict(opts);
   let run = readRun(repo, opts.run);
   if (runningState(run) === "active") return stopRun("run_still_running", step.wait(run.id), run);
-  if (run.status === "cleaned") return { code: 0, body: { run, message: "Execução encerrada: a worktree já saiu." } };
+  if (run.status === "cleaned") return { code: 0, body: { run, message: "Run closed: the worktree is already gone." } };
   if (run.status === "delivered") {
     return withCleanup(repo, run, opts, { code: 0, body: { delivered: run.delivered, run,
       next_action: step.cleanup(run.id, AFTER_DELIVERY) } });
@@ -64,8 +64,8 @@ function finishRun(opts) {
   return stopRun("verdict_required", step.decide(run.id), run);
 }
 
-// Veredito do coordenador sobre o diff atual (finish --accepted). O aceite pede --ack quando o
-// checkout principal mudou fora do escopo.
+// The coordinator's verdict on the current diff (finish --accepted). Acceptance requires --ack when the
+// main checkout changed outside the scope.
 function recordVerdict(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const initialRun = readRun(repo, opts.run);
@@ -94,7 +94,7 @@ function recordVerdict(opts) {
     ...run,
     diff_hash: diff.diff_hash,
     files_changed: diff.files_changed,
-    // A nota da recusa vai ao executor na próxima tentativa.
+    // The rejection note goes to the executor in the next attempt.
     refusal: (!accepted && typeof opts.notes === "string" && opts.notes.trim()) || undefined,
     verdict: {
       accepted,
@@ -110,5 +110,5 @@ function recordVerdict(opts) {
   const refused = accepted && run.group ? refuseSiblings(repo, saved) : [];
   return { code: 0, body: { run: saved, ...(refused.length ? { refused } : {}), ...(accepted
     ? { next_action: step.deliver(saved.id) }
-    : { next_action: [step.retry(saved.id, "Para corrigir na mesma worktree: o executor recebe a nota da recusa."), step.cleanup(saved.id, "Para encerrar: remove a worktree e a branch recusadas.")] }) } };
+    : { next_action: [step.retry(saved.id, "To fix it in the same worktree: the executor receives the rejection note."), step.cleanup(saved.id, "To close it: removes the refused worktree and branch.")] }) } };
 }

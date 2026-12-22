@@ -43,21 +43,21 @@ function writeCard(repo, id, status) {
   fs.writeFileSync(path.join(dir, `${id}.md`), `---\nid: ${id}\nstatus: ${status}\n---\n`);
 }
 
-test("suggestKondo: o cartão do task_key vale; o id não o substitui", async () => {
+test("suggestKondo: the task_key card counts; the id does not replace it", async () => {
   const repo = makeRepo("keys");
-  writeCard(repo, "outro", "building");
-  writeCard(repo, "alvo", "ready");
+  writeCard(repo, "other", "building");
+  writeCard(repo, "target", "ready");
   git(repo, ["add", ".kondo"]);
   git(repo, ["commit", "-m", "cards"]);
   const body = {};
-  await suggestKondo({ id: "alvo", task_key: "outro", repo }, { body }, () => [], false);
-  assert.equal(body.kondo, undefined, "outro está em building: nada a lembrar no plan, e alvo não entra no lugar");
+  await suggestKondo({ id: "target", task_key: "other", repo }, { body }, () => [], false);
+  assert.equal(body.kondo, undefined, "other is in building: nothing to remind at plan, and target does not take its place");
   const only = {};
-  await suggestKondo({ id: "alvo", task_key: "inexistente", repo }, { body: only }, () => [], false);
-  assert.equal(only.kondo?.card, "alvo", "sem cartão para o task_key, o id é o candidato seguinte");
+  await suggestKondo({ id: "target", task_key: "absent", repo }, { body: only }, () => [], false);
+  assert.equal(only.kondo?.card, "target", "without a card for the task_key, the id is the next candidate");
 });
 
-test("suggestKondo: run com cartão ready repete o lembrete de building", async () => {
+test("suggestKondo: run with a ready card repeats the building reminder", async () => {
   const repo = makeRepo("run-ready");
   writeCard(repo, "feat", "ready");
   git(repo, ["add", ".kondo"]);
@@ -67,16 +67,16 @@ test("suggestKondo: run com cartão ready repete o lembrete de building", async 
   assert.equal(body.kondo?.status, "ready");
   assert.match(body.kondo.suggested_command, /move feat building/);
 });
-test("o Regente não importa nada fora da própria pasta (kondo é opcional)", () => {
+test("Regente imports nothing outside its own directory (kondo is optional)", () => {
   const dir = path.dirname(new URL(import.meta.url).pathname);
   for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".mjs") && !f.endsWith(".test.mjs"))) {
     const src = fs.readFileSync(path.join(dir, file), "utf8");
-    assert.doesNotMatch(src, /import\(?\s*["']\.\.\//, file + " importa algo fora de scripts/");
+    assert.doesNotMatch(src, /import\(?\s*["']\.\.\//, file + " imports something outside scripts/");
   }
 });
 
-test("suggestKondo: building sem o plugin kondo dá só o lembrete de leitura", async () => {
-  const repo = makeRepo("sem-plugin");
+test("suggestKondo: building without the kondo plugin gives only the read reminder", async () => {
+  const repo = makeRepo("no-plugin");
   writeCard(repo, "card", "building");
   const body = {};
   await suggestKondo({ id: "card", repo }, { body }, () => [], true);

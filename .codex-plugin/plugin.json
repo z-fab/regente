@@ -1,14 +1,14 @@
 {
   "name": "regente",
   "version": "0.11.1",
-  "description": "Delega tarefas entre Claude, Cursor, Codex e Antigravity. Verifica o resultado na worktree e resume a entrega no chat.",
+  "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it only after your approval.",
   "author": {
     "name": "Fabricio Zillig"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "regente",
-    "shortDescription": "Delega tarefas entre Claude, Cursor, Codex e Antigravity. Verifica o resultado na worktree e resume a entrega no chat.",
+    "shortDescription": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it only after your approval.",
     "developerName": "Fabricio Zillig",
     "category": "Productivity"
   }

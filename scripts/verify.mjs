@@ -8,7 +8,7 @@ import { fail, step } from "./output.mjs";
 import { readRun } from "./state.mjs";
 import { boundTo, computeDiffHash, resetLinkCaches, trustedGitDir } from "./workspace.mjs";
 
-// Coleta e verificação do diff de uma execução.
+// Collection and verification of a run's diff.
 
 function collect(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
@@ -16,8 +16,8 @@ function collect(opts) {
   const run = runningState(initialRun) === "interrupted" ? interruptedRun(initialRun) : initialRun;
   const guard = guardStatus(run);
   const guardOk = guard.ok;
-  // Com a worktree confiável, o diff sai mesmo com o checkout principal mudado: dá para ler o
-  // trabalho enquanto se decide o que fazer com a mudança no principal.
+  // With a trusted worktree, the diff comes out even if the main checkout changed: the work can be read
+  // while someone decides what to do about the change in the main checkout.
   const diff = guard.worktree_trusted ? computeDiffHash(run) : { diff_hash: null, files_changed: [] };
   const verdict = run.verdict && run.verdict.diff_hash === diff.diff_hash ? run.verdict : null;
   let state;
@@ -33,7 +33,7 @@ function collect(opts) {
   } else if (run.status === "guard_failed") {
     state = { ...statusBeforeGuard(run), guard_recovered_at: new Date().toISOString() };
   } else if (run.status === "handoff") {
-    // O subagente devolveu a vez: a coleta (no verify) fecha o ciclo do handoff.
+    // The subagent gave the turn back: collecting (in verify) closes the handoff cycle.
     state = { status: "completed", termination: "completed", handoff_closed_at: new Date().toISOString() };
   } else {
     state = { status: run.status, termination: run.termination };
@@ -54,16 +54,16 @@ function collect(opts) {
   return { code: guardOk ? 0 : 5, body };
 }
 
-// Os arquivos que outra execução verificada escreveu entram como testes ocultos desta: assim os testes e
-// a implementação podem correr em paralelo. Ficam no run e valem também na entrega.
+// The files another verified run wrote come in as hidden tests of this one: that way the tests and the
+// implementation can go in parallel. They stay in the run and also apply to the delivery.
 function attachTests(repo, run, fromId) {
-  if (typeof fromId !== "string" || fromId === run.id) fail("invalid_arguments", "--with-tests-from exige o id da execução que escreveu os testes.", { flag: "--with-tests-from" });
+  if (typeof fromId !== "string" || fromId === run.id) fail("invalid_arguments", "--with-tests-from requires the id of the run that wrote the tests.", { flag: "--with-tests-from" });
   const from = readRun(repo, fromId);
   if (runningState(from) === "active") return stopRun("run_still_running", step.wait(from.id), from);
   const diff = computeDiffHash(from);
   if (!from.verification?.passed || !boundTo(from.verification, from, diff)) return stopRun("tests_run_not_verified", step.verify(from.id), from);
   const files = diff.paths.filter((file) => fs.lstatSync(path.join(from.worktree, file), { throwIfNoEntry: false })?.isFile());
-  if (!files.length) fail("no_test_files", `A execução ${from.id} não tem arquivos de teste no diff.`);
+  if (!files.length) fail("no_test_files", `Run ${from.id} has no test files in its diff.`);
   const visible = run.tests?.visible || [];
   const contract = { brief: run.brief, allowed_paths: run.allowed_paths, acceptance: run.acceptance,
     tests: { visible, hidden: files.map((target) => ({ source: path.join(from.worktree, target), target })) } };
@@ -101,8 +101,8 @@ function verifyRun(opts) {
     return failed ? { ...problem, body: { ...problem.body, run: failed } } : stopRun("run_changed_since_snapshot", step.verify(run.id));
   }
   resetLinkCaches(run);
-  // Com testes do coordenador, os critérios rodam numa cópia: na worktree, eles e os rastros que deixam
-  // (cache, relatório) ficariam à vista da próxima tentativa.
+  // With coordinator tests, the acceptance criteria run in a copy: in the worktree, the tests and the traces
+  // they leave (cache, report) would be visible to the next attempt.
   const { checks, mutated: boxed } = run.tests ? runCriteria(run, run.worktree, { gitDir: trustedGitDir(run) }) : { checks: runChecks(run), mutated: [] };
   const after = computeDiffHash(run);
   const guardAfter = guardStatus(run);
@@ -111,25 +111,25 @@ function verifyRun(opts) {
   const authored = authoredCriteria(run, diff.paths);
   const verification = { plan_id: run.plan_id, base_sha: run.base_sha, diff_hash: diff.diff_hash, passed, checks,
     ...(authored.length ? { authored } : {}), at: new Date().toISOString() };
-  // Sem sandbox não houve verificação: o status continua o da execução.
+  // Without a sandbox there was no verification: the run keeps its status.
   const unavailable = !changed && checks.some(sandboxFailed);
   const saved = saveRunSnapshot(repo, run, { ...run, status: passed ? "verified" : unavailable ? run.status : "failed", feedback: undefined, rejected: undefined, verification, verdict: null });
   if (!saved) return stopRun("run_changed_since_snapshot", step.verify(run.id));
   const slow = checks.find(c => c.timed_out);
   if (!changed && slow) {
-    return stopRun("acceptance_timeout", step.verify(saved.id, "Repete a verificação depois de resolver o que trava o critério."), saved,
-      `O critério ${JSON.stringify(slow.argv)} passou de ${checkTimeoutSec()} s. Confira se ele trava ou espera entrada, ou divida-o em critérios menores.`);
+    return stopRun("acceptance_timeout", step.verify(saved.id, "Repeats the verification after fixing what makes the criterion hang."), saved,
+      `Criterion ${JSON.stringify(slow.argv)} took more than ${checkTimeoutSec()} s. Check whether it hangs or waits for input, or split it into smaller criteria.`);
   }
   if (unavailable) {
-    return stopRun("verification_unavailable", step.verify(run.id, "Repete só a verificação, com a permissão que faltou."), saved);
+    return stopRun("verification_unavailable", step.verify(run.id, "Repeats only the verification, with the missing permission."), saved);
   }
   if (changed) {
-    // Os critérios escreveram no diff (ou fora da worktree): diga onde.
+    // The acceptance criteria wrote in the diff (or outside the worktree): say where.
     const mutated = [...boxed, ...[...new Set([...diff.paths, ...after.paths])].filter((file) => diff.blobs[file] !== after.blobs[file]).sort()];
     return { code: 8, body: { error: "verification_mutated", mutated, ...(guardAfter.ok ? {} : { main_changed: guardAfter.blocking }),
       next_action: step.verify(saved.id), run: saved } };
   }
-  if (!passed) return stopRun("checks_failed", step.retry(saved.id, "Repete na mesma worktree: o executor recebe os critérios que falharam."), saved);
+  if (!passed) return stopRun("checks_failed", step.retry(saved.id, "Retries in the same worktree: the executor receives the failed acceptance criteria."), saved);
   const missing = pending(saved, diff, "delivery");
   const warning = !missing && independenceWarning(saved);
   return { code: 0, body: { run: saved, verification, accepted: false, guard_ok: true, ...mainChangesNote(guardAfter),

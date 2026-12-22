@@ -1,13 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { fail } from "./output.mjs";
 
-// Diff com imagem passa fácil de 1 MB, o limite padrão do spawnSync, e aí o git sai sem mensagem.
+// A diff with an image easily exceeds 1 MB, the spawnSync default limit, and then git exits without a message.
 export const MAX_BUFFER = 1024 * 1024 * 1024;
 
 export function gitFailure(args, result) {
   const text = String(result.stderr || "").trim() || String(result.stdout || "").trim();
   if (result.error) return `git ${args.join(" ")}: ${result.error.code || result.error.message}${text ? `: ${text}` : ""}`;
-  return text || `git ${args.join(" ")} falhou (código ${result.status})`;
+  return text || `git ${args.join(" ")} failed (code ${result.status})`;
 }
 
 export function gitEnv(extra = process.env) {

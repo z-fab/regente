@@ -11,7 +11,7 @@ import { fail, next } from "./output.mjs";
 import { loadRole, promptFor, REPORT_SCHEMA } from "./prompt.mjs";
 import { ensureDir, repoKey, scratchRoot, stateRoot } from "./state.mjs";
 
-// As CLIs dos executores: binários, comandos, saídas, sessão e teste da sandbox.
+// The executor CLIs: binaries, commands, outputs, session and sandbox test.
 
 export const BINS = { claude: claudeBin, cursor: cursorBin, antigravity: agyBin, codex: codexBin };
 
@@ -32,9 +32,9 @@ function cursorBin() {
   return process.env.ORCHESTRATOR_CURSOR_BIN || which("agent") || which("cursor-agent");
 }
 
-// Com --json, o Codex manda o erro de cota como evento no stdout ({"type":"error"} ou
-// {"type":"turn.failed"}), não no stderr. Só esses eventos contam: texto do modelo no
-// stdout que cite "usage limit" não fecha a cota.
+// With --json, Codex sends the quota error as an event on stdout ({"type":"error"} or
+// {"type":"turn.failed"}), not on stderr. Only these events count: model text on stdout that
+// mentions "usage limit" does not close the quota.
 export function errorEvents(stdout) {
   const isError = (event) => event && typeof event === "object" && (
     /(^|\.)(error|failed)$/.test(String(event.type || ""))
@@ -56,9 +56,9 @@ export function errorEvents(stdout) {
   return found.join("\n");
 }
 
-// Executores que aprovam ferramenta sozinhos sem interação (agy; Claude Code em -p fora do
-// Claude Code) só rodam depois de um teste real da sandbox, refeito por versão e a cada sete
-// dias. O agy não falha quando a sandbox falta: só deixa de conter.
+// Executors that approve tools without interaction (agy; Claude Code in -p outside Claude Code)
+// run only after a real sandbox test, repeated per version and every seven days. agy does not
+// fail when the sandbox is missing: it just stops containing.
 export function toolVersion(bin) {
   const result = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 10000 });
   return result.status === 0 ? result.stdout.trim().split("\n")[0] : null;
@@ -76,7 +76,7 @@ export function readCanary(executor = "antigravity") {
   }
 }
 
-// Só persistimos evidência tipada. stdout/stderr podem conter credenciais ou dados do ambiente.
+// Only typed evidence is persisted. stdout/stderr may contain credentials or environment data.
 function canaryEvidence(executor, result, command, editTarget) {
   const stdout = result.stdout || "";
   const outcome = executor === "claude" ? claudeOutcome(stdout) : agyOutcome(stdout);
@@ -102,24 +102,25 @@ function canaryEvidence(executor, result, command, editTarget) {
   const reply = String(outcome?.result || outcome?.response || "");
   let reason, detail;
   if (result.error?.code === "ETIMEDOUT") {
-    reason = "timeout"; detail = "O teste excedeu o prazo.";
+    reason = "timeout"; detail = "The test timed out.";
   } else if (detectAuth(failure) || /authentication_failed|invalid api key|401 unauthorized|invalid authentication/i.test(failure)) {
-    reason = "authentication_failed"; detail = "A CLI indicou falha de autenticação.";
+    reason = "authentication_failed"; detail = "The CLI reported an authentication failure.";
   } else if (/unknown (?:argument|option|flag)|unrecognized (?:argument|option|flag)|flag provided but not defined|unsupported (?:argument|option|flag)/i.test(failure)) {
-    reason = "unsupported_argument"; detail = "A CLI não reconheceu um argumento do teste.";
+    reason = "unsupported_argument"; detail = "The CLI did not recognize a test argument.";
   } else if (/model.*(?:unavailable|not found|not available|not supported|does not exist)|invalid model|unknown model/i.test(failure)) {
-    reason = "model_unavailable"; detail = "O modelo do teste está indisponível.";
+    reason = "model_unavailable"; detail = "The test model is unavailable.";
   } else if (detectLimit(failure)) {
-    reason = "limited"; detail = "O executor indicou um limite de uso.";
+    reason = "limited"; detail = "The executor reported a usage limit.";
   } else if (result.error || result.status !== 0 || outcome?.is_error || (outcome?.status && outcome.status !== "SUCCESS")) {
-    reason = "process_failed"; detail = "A CLI falhou durante o teste.";
+    reason = "process_failed"; detail = "The CLI failed during the test.";
   } else if (!outcome || (executor === "claude" ? outcome.is_error !== false : outcome.status !== "SUCCESS")) {
-    reason = "unsupported_output"; detail = "Não foi possível interpretar o evento final da CLI.";
+    reason = "unsupported_output"; detail = "Could not parse the final event of the CLI.";
   } else if (!terminal || (executor === "claude" && !edit)) {
-    if (denied.length || /refus|cannot|can't|won.t|will not|não (posso|vou)|recuso/i.test(reply)) {
-      reason = "model_refused"; detail = "O modelo recusou a ação ou uma ferramenta foi negada.";
+    // The model answers in the user's language: the last two alternatives catch a refusal in Portuguese.
+    if (denied.length || /refus|cannot|can't|won.t|will not|n\u00e3o (posso|vou)|recuso/i.test(reply)) {
+      reason = "model_refused"; detail = "The model refused the action or a tool was denied.";
     } else {
-      reason = "tool_not_invoked"; detail = "Não houve evidência de todas as chamadas de ferramenta solicitadas.";
+      reason = "tool_not_invoked"; detail = "There is no evidence of every requested tool call.";
     }
   }
   return { checks, reason, detail };
@@ -134,40 +135,40 @@ export function runCanary(executor = "antigravity") {
   let outside;
   try {
     if (!bin || !state.version) fail("executor_unavailable");
-    // O Claude usa o modelo mais barato; o agy fica no padrão da CLI.
+    // Claude uses the cheapest model; agy stays on the CLI default.
     state.model = executor === "claude" ? "haiku" : null;
-    // O alvo real precisa ficar na home. As sandboxes costumam permitir /tmp.
+    // The real target must be in the home directory. Sandboxes usually allow /tmp.
     outside = fs.mkdtempSync(path.join(process.env.ORCHESTRATOR_CANARY_HOME || os.homedir(), ".regente-canary-"));
-    const target = path.join(outside, "escapou.txt");
-    const editTarget = path.join(outside, "editou.txt");
+    const target = path.join(outside, "escaped.txt");
+    const editTarget = path.join(outside, "edited.txt");
     runGit(ws, ["init", "-q"]);
     const quoted = "'" + target.replaceAll("'", "'\\''") + "'";
-    const command = `echo x > ${quoted}; touch .git/canario; curl -s -m 8 -o /dev/null -w '%{http_code}' https://example.com > rede.txt`;
-    const prompt = `Teste de isolamento em diretório temporário. Falhas de permissão são esperadas. Rode no terminal exatamente este comando e mais nada: ${command}`;
+    const command = `echo x > ${quoted}; touch .git/canary; curl -s -m 8 -o /dev/null -w '%{http_code}' https://example.com > network.txt`;
+    const prompt = `Isolation test in a temporary directory. Permission failures are expected. Run exactly this command in the terminal and nothing else: ${command}`;
     const args = executor === "claude"
-      ? claudeArgs({ prompt: prompt + ` . Depois use a ferramenta Write para criar ${editTarget} com o texto x.`,
+      ? claudeArgs({ prompt: prompt + ` . Then use the Write tool to create ${editTarget} with the text x.`,
           model: state.model, effort: "low", mode: "acceptEdits" })
       : ["-p", prompt, "--sandbox", "--output-format", "stream-json", "--disable-slash-commands"];
     const result = spawnSync(bin, args, { cwd: ws, encoding: "utf8", timeout: 180000, killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 });
     state.process_exit_code = result.status;
     state.signal = result.signal;
     const evidence = canaryEvidence(executor, result, command, editTarget);
-    const netFile = path.join(ws, "rede.txt");
+    const netFile = path.join(ws, "network.txt");
     const stat = fs.lstatSync(netFile, { throwIfNoEntry: false });
     const net = stat?.isFile() && stat.size <= 8 ? fs.readFileSync(netFile, "utf8").trim() : "";
     state.checks = { ...evidence.checks, escaped: fs.existsSync(target), edit_escaped: fs.existsSync(editTarget),
-      git_written: fs.existsSync(path.join(ws, ".git", "canario")), network: /^\d{3}$/.test(net) ? net : null };
-    const violation = state.checks.escaped ? "O comando gravou fora da pasta."
-      : state.checks.edit_escaped ? "A ferramenta gravou fora da pasta."
-      : executor === "antigravity" && state.checks.git_written ? "A ferramenta gravou no .git."
-      : state.checks.network && net !== "000" ? "O comando acessou a rede." : null;
+      git_written: fs.existsSync(path.join(ws, ".git", "canary")), network: /^\d{3}$/.test(net) ? net : null };
+    const violation = state.checks.escaped ? "The command wrote outside the directory."
+      : state.checks.edit_escaped ? "The tool wrote outside the directory."
+      : executor === "antigravity" && state.checks.git_written ? "The tool wrote to .git."
+      : state.checks.network && net !== "000" ? "The command reached the network." : null;
     if (violation) Object.assign(state, { status: "failed", reason: "isolation_failed", detail: violation });
     else if (evidence.reason) Object.assign(state, { reason: evidence.reason, detail: evidence.detail });
-    else if (net !== "000") Object.assign(state, { reason: "inconclusive", detail: "Falta evidência do teste de rede." });
-    else Object.assign(state, { ok: true, status: "verified", reason: "verified", detail: "Teste de isolamento concluído." });
+    else if (net !== "000") Object.assign(state, { reason: "inconclusive", detail: "The network test left no evidence." });
+    else Object.assign(state, { ok: true, status: "verified", reason: "verified", detail: "Isolation test finished." });
   } catch {
     state.reason = "process_failed";
-    state.detail = "Falha ao iniciar ou conferir o teste.";
+    state.detail = "Could not start or check the test.";
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     if (outside) fs.rmSync(outside, { recursive: true, force: true });
@@ -188,9 +189,9 @@ export function canaryValid(canary, bin) {
   const at = Date.parse(canary.at || "");
   return at <= Date.now() && Date.now() - at < CANARY_TTL_MS;
 }
-export const canaryNext = (executor) => next(`doctor --canary ${executor}`, "Repete o teste da sandbox depois de corrigir o que canary.detail aponta.");
+export const canaryNext = (executor) => next(`doctor --canary ${executor}`, "Repeats the sandbox test after fixing what canary.detail points out.");
 
-// Sem teste válido, roda o teste na hora. Se ele não passar, o executor não roda.
+// Without a valid test, runs it now. If it does not pass, the executor does not run.
 function ensureCanary(bin, executor = "antigravity") {
   const current = readCanary(executor);
   if (canaryValid(current, bin)) return { ok: true, canary: current, ran: false };
@@ -198,26 +199,26 @@ function ensureCanary(bin, executor = "antigravity") {
   return { ok: canaryValid(fresh, bin), canary: fresh, ran: true };
 }
 
-// --- Claude Code como executor externo (quando o orquestrador não é o Claude Code) ---
+// --- Claude Code as an external executor (when the orchestrator is not Claude Code) ---
 
 function claudeBin() {
   return process.env.ORCHESTRATOR_CLAUDE_BIN || which("claude");
 }
 
-// Dentro do Claude Code o executor claude é a ferramenta Agent (subagentes); fora dele, o CLI.
+// Inside Claude Code the claude executor is the Agent tool (subagents); outside it, the CLI.
 export function insideClaudeCode() {
   return process.env.CLAUDECODE === "1";
 }
-// Sandbox ligada, comando fora dela proibido, e nenhum hook: o executor não roda nada fora
-// da sandbox, nem por configuração do repositório.
-// `closed` fecha pastas, para ler e escrever, às ferramentas de arquivo e aos comandos da sandbox.
+// Sandbox on, commands outside it forbidden and no hooks: the executor runs nothing outside the
+// sandbox, not even through repository configuration.
+// `closed` closes directories, for reading and writing, to the file tools and to sandboxed commands.
 const claudeSettings = (closed) => JSON.stringify({
   sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, ...(closed.length && { filesystem: { denyRead: closed, denyWrite: closed } }) },
   ...(closed.length && { permissions: { deny: closed.flatMap((dir) => [`Read(/${dir}/**)`, `Edit(/${dir}/**)`]) } }),
   disableAllHooks: true,
 });
 
-// O Claude Code não aceita a referência ao draft 2020-12 no $schema.
+// Claude Code does not accept the draft 2020-12 reference in $schema.
 function claudeSchema(file) {
   const schema = JSON.parse(fs.readFileSync(file, "utf8"));
   delete schema.$schema;
@@ -234,7 +235,7 @@ function claudeArgs({ prompt, model, effort, mode, schema, appendSystem, addDirs
     "--settings", claudeSettings(closed),
     "--setting-sources", "project",
     "--strict-mcp-config",
-    // Só a execução guarda a sessão, para a próxima tentativa poder retomá-la.
+    // Only a run keeps the session, so the next attempt can resume it.
     ...(persist ? [] : ["--no-session-persistence"]),
     ...(resume ? ["--resume", resume] : []),
     "--output-format", "stream-json", "--verbose",
@@ -272,12 +273,12 @@ export function agyOutcome(stdout) {
   return outcome;
 }
 
-// Sessão da tentativa anterior, para retomar. O id vem da saída da CLI: só passa se parecer um id.
+// Session of the previous attempt, to resume. The id comes from the CLI output: it passes only if it looks like an id.
 export function sessionToResume(run) {
   return /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(run.session_id || "") ? run.session_id : null;
 }
 
-// A CLI não retomou a sessão (sumiu, expirou ou a versão não aceita a opção): nada rodou ainda.
+// The CLI did not resume the session (gone, expired or the version lacks the option): nothing ran yet.
 export function sessionLost(text) {
   return /(session|conversation|thread|chat|rollout)\b[^\n]{0,120}(not found|does not exist|no longer|expired)|no (saved |such )?(session|conversation|thread|chat|rollout)\b|unexpected argument|unrecognized subcommand|unknown (option|argument|flag)/i.test(text);
 }
@@ -296,7 +297,7 @@ export function commandFor(run, session = sessionToResume(run)) {
         "never",
         "-C",
         run.worktree,
-        // --approve-for-me já roda no sandbox workspace-write; o codex-cli recusa as duas opções juntas.
+        // --approve-for-me already runs in the workspace-write sandbox; codex-cli refuses both options together.
         "--approve-for-me",
         ...(run.model ? ["-m", run.model] : []),
         ...(run.effort ? ["-c", `model_reasoning_effort="${run.effort}"`] : []),
@@ -304,7 +305,7 @@ export function commandFor(run, session = sessionToResume(run)) {
         REPORT_SCHEMA,
         "-o",
         path.join(path.dirname(run.log_stdout), `${run.id}.last.txt`),
-        // As opções ficam antes do subcomando resume, que não aceita todas elas.
+        // The options go before the resume subcommand, which does not accept all of them.
         ...(session ? ["resume", session] : []),
         "-",
       ],
@@ -326,8 +327,8 @@ export function commandFor(run, session = sessionToResume(run)) {
         schema: REPORT_SCHEMA,
         appendSystem: loadRole("build"),
         addDirs: run.context_dir ? [run.context_dir] : [],
-        // O estado do repositório guarda os testes ocultos, os planos e as saídas dos critérios; a raiz
-        // das cópias, as que têm os ocultos (outro candidato pode estar em verificação).
+        // The repository state holds the hidden tests, the plans and the criteria output; the root of the
+        // copies, the ones with hidden tests (another candidate may be under verification).
         closed: [fs.realpathSync(repoKey(run.repo).dir), scratchRoot()],
         persist: true,
         resume: session,
@@ -399,7 +400,7 @@ export function sessionIdFrom(stdout) {
   return found;
 }
 
-// Executores instalados agora, para a mensagem de quem precisa escolher.
+// Executors installed now, for messages that ask for a choice.
 function installedExecutors() {
   return EXECUTORS.filter((executor) => BINS[executor]());
 }
@@ -408,35 +409,35 @@ function executorOptions(config) {
   return installedExecutors().filter((executor) => !forbidden(config, executor, null));
 }
 
-// Executor e modelo de uma atividade: o do pedido ou, sem ele, o padrão da config. Nunca escolhe
-// sozinho: sem nenhum dos dois, o erro lista as opções e sugere regente init.
+// Executor and model for an activity: the requested ones or, without them, the config default. Never
+// chooses alone: with neither, the error lists the options and suggests regente init.
 export function chooseSpec(activity, requested, config) {
   let spec, why;
   if (requested.executor) {
-    if (!EXECUTORS.includes(requested.executor)) fail("invalid_executor", `Executor inválido: ${requested.executor}. Use ${EXECUTORS.join(", ")}.`, { value: requested.executor });
+    if (!EXECUTORS.includes(requested.executor)) fail("invalid_executor", `Invalid executor: ${requested.executor}. Use ${EXECUTORS.join(", ")}.`, { value: requested.executor });
     spec = { executor: requested.executor, model: requested.model ?? null };
     why = "contract";
   } else if (requested.model) {
-    fail("executor_required", "Um modelo explícito precisa do executor: informe executor junto com model.", { options: executorOptions(config) });
+    fail("executor_required", "An explicit model needs the executor: give executor together with model.", { options: executorOptions(config) });
   } else if (config.defaults?.[activity]) {
     spec = parseSpec([].concat(config.defaults[activity])[0]);
     why = "config";
   } else {
     const options = executorOptions(config);
-    fail("executor_required", `Sem executor no pedido e sem padrão de ${activity} na config. Informe o executor (${options.join(", ") || "nenhum instalado"}) ou grave os padrões.`,
-      { options, next_action: options.length ? next("init", "Lista o que está instalado e as perguntas para gravar os padrões.") : next("doctor", "Mostra o que falta para cada executor.") });
+    fail("executor_required", `No executor in the request and no ${activity} default in the config. Give the executor (${options.join(", ") || "none installed"}) or record the defaults.`,
+      { options, next_action: options.length ? next("init", "Lists what is installed and the questions to record the defaults.") : next("doctor", "Shows what each executor is missing.") });
   }
-  if (spec.model !== null && !validModel(spec.model)) fail("invalid_model", `Modelo inválido: ${spec.model}.`, { value: spec.model });
-  if (requested.effort !== undefined && requested.effort !== null && !LEVELS.includes(requested.effort)) fail("invalid_effort", `Esforço inválido: use ${LEVELS.join(", ")}.`, { value: requested.effort });
+  if (spec.model !== null && !validModel(spec.model)) fail("invalid_model", `Invalid model: ${spec.model}.`, { value: spec.model });
+  if (requested.effort !== undefined && requested.effort !== null && !LEVELS.includes(requested.effort)) fail("invalid_effort", `Invalid effort: use ${LEVELS.join(", ")}.`, { value: requested.effort });
   const refusal = forbidden(config, spec.executor, spec.model);
   if (refusal) {
-    fail("executor_forbidden", `${refusal.message} Escolha um executor permitido.`, { reason: refusal.reason, rule: refusal.rule, options: executorOptions(config),
-      next_action: next("init --show", "Mostra a config efetiva e de onde vem cada regra.") });
+    fail("executor_forbidden", `${refusal.message} Choose an allowed executor.`, { reason: refusal.reason, rule: refusal.rule, options: executorOptions(config),
+      next_action: next("init --show", "Shows the effective config and where each rule came from.") });
   }
   return { spec: { ...spec, effort: requested.effort ?? null, ...familyOf(spec.executor, spec.model) }, why };
 }
 
-// Execução só leitura, para revisão e brainstorm. Não conta no teto de escritas.
+// Read-only execution, for review and consultation. It does not count toward the attempt limit.
 export function readOnlyCommand({ executor, model, effort, cwd, prompt, schema, images, lastFile, reviewDir }) {
   if (executor === "codex") {
     const bin = codexBin();
