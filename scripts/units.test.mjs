@@ -165,6 +165,9 @@ test("on Linux, a process recorded by a version that took the stamp from ps is s
   const old = (start) => crypto.createHash("sha256").update(String(start)).digest("hex").slice(0, 16);
   assert.equal(pidAlive(process.pid, old(processStart(process.pid))), true);
   assert.equal(pidAlive(process.pid, old(processStart(process.pid) - 60000)), false);
+  const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  killSupervised({ pid: child.pid, stamp: old(processStart(child.pid)) }, null);
+  assert.equal(pidAlive(child.pid), false, "cancel did not stop it");
 });
 
 test("a live process gets a signal only when its stamp confirms who it is", async () => {

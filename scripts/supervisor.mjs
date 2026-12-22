@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fail } from "./output.mjs";
-import { dispatcherStamp, ensureDir, pidAlive, processStamp, repoKey, sleepMs, validId, withLock } from "./state.mjs";
+import { dispatcherStamp, ensureDir, oldStamp, pidAlive, processStamp, repoKey, sleepMs, validId, withLock } from "./state.mjs";
 
 // Record of each run's supervisor process (supervisors/<id>.json in the state): who it is, its phase and
 // the final result, which wait returns. It exists before the run, while the worktree is prepared.
@@ -94,7 +94,7 @@ function childGroups(pid) {
 // the same process: one reused by another process, or that cannot be confirmed, is left alone.
 export function killSupervised(job, run) {
   const groups = new Set();
-  const confirmed = (pid, stamp) => Boolean(stamp) && processStamp(pid) === stamp;
+  const confirmed = (pid, stamp) => Boolean(stamp) && (processStamp(pid) === stamp || oldStamp(pid, stamp));
   if (confirmed(job.pid, job.stamp) && pidAlive(job.pid) === true) {
     signalGroup(job.pid, "SIGSTOP");
     for (const group of childGroups(job.pid)) groups.add(group);

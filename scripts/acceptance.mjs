@@ -303,14 +303,18 @@ function fingerprint(run, box, gitDir) {
   const result = spawnSync("git", args, { cwd: box, env: gitEnv(), encoding: "utf8", maxBuffer: MAX_BUFFER });
   if (result.status !== 0) fail("git_failed", gitFailure(args, result));
   const files = new Set([...result.stdout.split("\0").filter(Boolean), ...hiddenOf(run).map((item) => item.target)]);
-  return new Map([...files].map((file) => [file, contentHash(box, file)]));
+  // A criterion that only makes a file executable also changes what is delivered.
+  return new Map([...files].map((file) => {
+    const stat = lstat(path.join(box, file));
+    return [file, `${stat?.isFile() && stat.mode & 0o111 ? "x:" : ""}${contentHash(box, file)}`];
+  }));
 }
 
 // Runs the acceptance criteria in a disposable copy of `source`, with the coordinator tests on top. With
 // hidden tests, the criteria that do not name them run first in a copy without them, and only that output
 // may go to the executor: nothing left by the hidden round reaches it. If a criterion fails only with them,
-// the hidden test is the cause. If `paths`, those of the diff, include a file in the place of a hidden test,
-// every criterion runs first without the hidden ones and must pass: that file is delivered too. `all` is the
+// the hidden test is the cause. If `paths`, those of the diff, include the place of a hidden test, every
+// criterion runs first without the hidden ones and must pass: the diff delivers that file, or its removal. `all` is the
 // baseline, without feedback. `mutated` lists what the criteria changed.
 export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = false, paths = [] }) {
   const inBox = (withHidden, work) => {
@@ -321,15 +325,17 @@ export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = fal
       dropBox(box);
     }
   };
-  const replaced = !all && maskedByHidden(run, paths).some((file) => lstat(path.join(source, file)));
+  const replaced = !all && maskedByHidden(run, paths).length > 0;
   const open = !all && hiddenOf(run).length ? run.acceptance.filter((argv) => replaced || !citesHidden(run, argv)) : [];
-  const plain = open.length ? inBox(false, (target) => runChecks({ ...target, acceptance: open }, { source })) : [];
-  const { checks, mutated } = inBox(true, (target, box) => {
+  const measured = (target, box) => {
     const before = fingerprint(run, box, gitDir);
     const done = runChecks(target, { all, source });
     const after = fingerprint(run, box, gitDir);
     return { checks: done, mutated: [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).sort() };
-  });
+  };
+  const { checks: plain, mutated: early } = open.length ? inBox(false, (target, box) => measured({ ...target, acceptance: open }, box)) : { checks: [], mutated: [] };
+  const { checks, mutated: late } = inBox(true, measured);
+  const mutated = replaced ? [...new Set([...early, ...late])].sort() : late;
   const failed = checks.find((check) => check.exit_code !== 0);
   const seen = plain.at(-1);
   const sameArgv = (a, b) => JSON.stringify(a) === JSON.stringify(b);

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { contentHash, lstat } from "./acceptance.mjs";
 import { gitEnv, gitFailure, MAX_BUFFER, repoTop } from "./git.mjs";
 import { fail } from "./output.mjs";
 import { dropBox, ensureDir, pidAlive, readRun, runPath, stateRoot, withLock, writeRun } from "./state.mjs";
@@ -92,12 +93,12 @@ function treeContent(top, ref) {
 }
 
 // Paths whose content in the map is neither on disk, nor in HEAD, nor in a commit made after `since` on
-// HEAD or, with `branches`, on a branch of the user.
-export function lost(top, content, since, { branches = true } = {}) {
+// HEAD or on a branch of the user.
+export function lost(top, content, since) {
   const left = differing(top, content);
   if (!left.length) return left;
   const head = treeContent(top, "HEAD");
-  const commits = git(top, ["rev-list", "HEAD", ...(branches ? ["--exclude=regente/*", "--branches"] : []), "--not", since]);
+  const commits = git(top, ["rev-list", "HEAD", "--exclude=regente/*", "--branches", "--not", since]);
   const committed = new Set(!commits ? [] : rawEntries(git(top, ["diff-tree", "--stdin", "-r", "-m", "--root", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-commit-id"], { input: commits }))
     .map(([file, item]) => `${item}\t${file}`));
   return left.filter((file) => (head.get(file) ?? null) !== content[file] && !committed.has(`${content[file]}\t${file}`));
@@ -106,7 +107,8 @@ export function lost(top, content, since, { branches = true } = {}) {
 // The accepted patch on top of `head`, computed by git alone, without a worktree: nothing the setup or
 // the criteria write can enter it. The local changes the user has in its paths (allow_dirty_base) are part
 // of what it goes on top of: the criteria check the files as they will be. Returns the resulting tree, the
-// patch, the content of its paths and what they have now.
+// patch and, for every accepted path, its content (`content`) and what it has now (`before`): the same in
+// both when the main checkout already has the change.
 export function patchOn(repo, head, patch, paths) {
   const committed = treeContent(repo, head);
   const local = differing(repo, Object.fromEntries(paths.map((file) => [file, committed.get(file) ?? null])));
@@ -118,13 +120,15 @@ export function patchOn(repo, head, patch, paths) {
     const start = git(repo, ["write-tree"], { env }).trim();
     const applied = spawnSync("git", [...SAFE_GIT, "apply", "--cached", "--3way", "--whitespace=nowarn", "-"], { cwd: repo, env: gitEnv(env), input: patch, encoding: "utf8", maxBuffer: MAX_BUFFER });
     if (applied.status !== 0) return { conflict: `${applied.stderr || ""}${applied.stdout || ""}`.trim().slice(-2000) || gitFailure(["apply"], applied) };
-    const content = Object.fromEntries(rawEntries(git(repo, ["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", start], { env })));
-    const now = treeContent(repo, start);
+    const tree = git(repo, ["write-tree"], { env }).trim();
+    const changed = rawEntries(git(repo, ["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", start], { env })).map(([file]) => file);
+    const [now, then] = [start, tree].map((ref) => treeContent(repo, ref));
+    const contentOf = (map) => Object.fromEntries([...new Set([...paths, ...changed])].map((file) => [file, map.get(file) ?? null]));
     return {
-      tree: git(repo, ["write-tree"], { env }).trim(),
+      tree,
       patch: git(repo, ["diff-index", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", start], { env, encoding: "buffer" }),
-      content,
-      before: Object.fromEntries(Object.keys(content).map((file) => [file, now.get(file) ?? null])),
+      content: contentOf(then),
+      before: contentOf(now),
     };
   });
 }
@@ -143,9 +147,31 @@ export function boxDrift(box, gitDir, { tree, content }) {
   return [...new Set([...modified(box, options, process.env), ...Object.keys(content).filter((file) => !content[file] && onDisk(box, file))])].sort();
 }
 
+// The exact bytes on disk of these paths, to notice later any change, also one that git does not see.
+export const rawContent = (top, files) => Object.fromEntries(files.map((file) => [file, contentHash(top, file)]));
+
+const written = (before, after) => Object.keys(after).filter((file) => after[file] !== before[file]);
+
+// Files the delivery replaces whose content on disk git would not give back: a clean filter drops part of it
+// (the output of a notebook, for example). Line endings do not count.
+export function unfaithful(top, before, after) {
+  const files = written(before, after).filter((file) => before[file]?.startsWith("100"));
+  const plain = (data) => data.toString("latin1").replaceAll("\r\n", "\n");
+  const found = [];
+  for (let i = 0; i < files.length; i += 500) {
+    const part = files.slice(i, i + 500);
+    const blobs = git(top, ["hash-object", "--no-filters", "--", ...part]).trim().split("\n");
+    found.push(...part.filter((file, n) => {
+      const blob = before[file].split(" ")[1];
+      return blobs[n] !== blob && plain(git(top, ["cat-file", "--filters", `--path=${file}`, blob], { encoding: "buffer" })) !== plain(fs.readFileSync(path.join(top, file)));
+    }));
+  }
+  return found;
+}
+
 // Paths of the main checkout where the delivered files cannot go: changed since the patch was computed,
 // below a link or a file that stays, or taken by a directory that would not be empty.
-export function obstructed(top, before, after) {
+export function obstructed(top, raw, before, after) {
   const removed = (file) => file in after && !after[file];
   const empties = (dir) => fs.readdirSync(path.join(top, dir), { withFileTypes: true })
     .every((item) => (item.isDirectory() ? empties(`${dir}/${item.name}`) : removed(`${dir}/${item.name}`)));
@@ -160,7 +186,7 @@ export function obstructed(top, before, after) {
     }
     return false;
   });
-  return [...new Set([...differing(top, before), ...blocked])].sort();
+  return [...new Set([...Object.keys(raw).filter((file) => contentHash(top, file) !== raw[file]), ...differing(top, before), ...blocked])].sort();
 }
 
 // Where the delivered files wait before they enter the main checkout: in its git dir, so on its disk.
@@ -170,53 +196,100 @@ export function stagingDir(repo) {
 
 // Copies to `staging` the files as they are in the disposable worktree, with the filters git applied there
 // (Git LFS, line endings): the same bytes the criteria read.
-export function stageFiles(box, staging, after) {
+export function stageFiles(box, staging, before, after) {
   fs.mkdirSync(staging);
-  Object.keys(after).forEach((file, i) => {
-    if (!after[file]) return;
-    const from = path.join(box, file);
-    if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), path.join(staging, String(i)));
-    else fs.copyFileSync(from, path.join(staging, String(i)), fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+  written(before, after).forEach((file, i) => {
+    if (after[file]) putNew(path.join(box, file), path.join(staging, `new-${i}`));
   });
 }
 
-// Writes the delivery to the main checkout, one rename per file, in this process: if it dies, nothing goes
-// on writing.
-export function placeFiles(top, staging, after) {
-  const files = Object.keys(after);
-  for (const file of files.filter((item) => !after[item])) {
-    if (!onDisk(top, file)) continue;
-    fs.unlinkSync(path.join(top, file));
-    for (let dir = path.dirname(file); dir !== "."; dir = path.dirname(dir)) {
-      try { fs.rmdirSync(path.join(top, dir)); } catch { break; } // Not empty.
-    }
-  }
-  files.forEach((file, i) => {
-    if (!after[file]) return;
-    const dest = path.join(top, file);
-    // Empty directories left where a file goes.
-    if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isDirectory()) removeEmpty(dest);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    moveFile(path.join(staging, String(i)), dest);
-  });
+// Copies a file or link to a path where nothing may exist.
+function putNew(from, dest) {
+  if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), dest);
+  else fs.copyFileSync(from, dest, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
 }
 
-function moveFile(from, dest) {
+// Moves whatever is at `from` to a path where nothing may exist, whole.
+function take(from, dest) {
   try {
     fs.renameSync(from, dest);
   } catch (error) {
-    if (error.code !== "EXDEV") throw error;
-    // The git dir is on another disk: the copy still enters whole, by a rename next to its place.
-    const near = `${dest}.regente-${crypto.randomBytes(3).toString("hex")}`;
-    if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), near);
-    else fs.copyFileSync(from, near, fs.constants.COPYFILE_EXCL);
-    fs.renameSync(near, dest);
+    if (error.code !== "EXDEV") throw error; // The git dir is on another disk.
+    putNew(from, dest);
+    fs.unlinkSync(from);
+  }
+}
+
+// Puts a staged file in its place, whole, without ever replacing what someone else put there meanwhile.
+function enter(from, dest) {
+  if (fs.lstatSync(from).isSymbolicLink()) return fs.symlinkSync(fs.readlinkSync(from), dest);
+  try {
+    fs.linkSync(from, dest);
+  } catch (error) {
+    if (error.code === "EEXIST") throw error;
+    fs.copyFileSync(from, dest, fs.constants.COPYFILE_EXCL); // Another disk, or one without hard links.
+    return undefined;
+  }
+  return fs.unlinkSync(from);
+}
+
+// A very large file is known by its size and times: moving it changes the last two of them.
+const steady = (print) => (print.startsWith("size:") ? print.split(":").slice(0, 3).join(":") : print);
+
+// Writes the delivery to the main checkout in this process: if it dies, nothing goes on writing. Each file
+// that was there first moves to `staging` and must have the bytes in `raw`: an edit made meanwhile stops the
+// delivery and everything goes back. An error with `partial` means that something could not go back.
+export function placeFiles(top, staging, raw, before, after) {
+  const files = written(before, after);
+  const undo = [];
+  const at = (file) => path.join(top, file);
+  const kept = (file) => `old-${files.indexOf(file)}`;
+  const unchanged = (file) => {
+    if (steady(contentHash(staging, kept(file))) !== steady(raw[file])) fail("deliver_conflict", `${file} changed in the main checkout during the delivery.`);
+  };
+  const moveAway = (file) => {
+    if (!onDisk(top, file)) return;
+    take(at(file), path.join(staging, kept(file)));
+    undo.push(() => { fs.mkdirSync(path.dirname(at(file)), { recursive: true }); enter(path.join(staging, kept(file)), at(file)); });
+    unchanged(file);
+  };
+  try {
+    for (const file of files.filter((item) => !after[item])) {
+      moveAway(file);
+      for (let dir = path.dirname(file); dir !== "."; dir = path.dirname(dir)) {
+        try { fs.rmdirSync(at(dir)); } catch { break; } // Not empty.
+      }
+    }
+    files.forEach((file, i) => {
+      if (!after[file]) return;
+      moveAway(file);
+      // Empty directories left where a file goes.
+      if (lstat(at(file))?.isDirectory()) removeEmpty(at(file));
+      fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+      enter(path.join(staging, `new-${i}`), at(file));
+      const put = contentHash(top, file);
+      undo.push(() => {
+        if (contentHash(top, file) !== put) fail("deliver_conflict", `${file} was edited after it was delivered.`);
+        fs.unlinkSync(at(file));
+      });
+    });
+    // An editor that had the file open may have written to it after it moved.
+    for (const file of files) if (lstat(path.join(staging, kept(file)))) unchanged(file);
+  } catch (error) {
+    for (const back of undo.reverse()) {
+      try { back(); } catch (failure) { error.partial = true; error.message += ` ${failure.message}`; }
+    }
+    throw error;
   }
 }
 
 function removeEmpty(dir) {
   for (const name of fs.readdirSync(dir)) removeEmpty(path.join(dir, name));
   fs.rmdirSync(dir);
+}
+
+export function dropStaging(run) {
+  if (run.delivering?.staging) fs.rmSync(run.delivering.staging, { recursive: true, force: true });
 }
 
 export function dropDeliveryBox(repo, box) {
@@ -243,9 +316,13 @@ export function closeDelivery(run) {
   const { before, after, head } = run.delivering;
   if (!differing(top, after).length) return deliveredRun(run);
   if (!differing(top, before).length) return { ...run, delivering: undefined };
-  // Committed and edited again after the process died: the commits of this checkout hold the whole delivery.
-  // Another branch with the same content proves nothing about it.
-  return lost(top, after, head, { branches: false }).length ? null : deliveredRun(run);
+  // Committed and edited again after the process died: one commit of this checkout holds the whole delivery.
+  // Pieces from different commits, or from another branch, prove nothing.
+  const whole = git(top, ["rev-list", "--max-count=1000", "HEAD", "--not", head]).split("\n").filter(Boolean).some((commit) => {
+    const tree = treeContent(top, commit);
+    return Object.keys(after).every((file) => (tree.get(file) ?? null) === after[file]);
+  });
+  return whole ? deliveredRun(run) : null;
 }
 
 // Files of a half-written delivery: `files` do not have the delivered content, which is in `content`
@@ -264,8 +341,9 @@ export function settleDelivery(repo, id) {
     const run = readRun(repo, id);
     if (deliveryState(run) !== "stopped") return;
     dropDeliveryBox(repo, run.delivering.box);
-    if (run.delivering.staging) fs.rmSync(run.delivering.staging, { recursive: true, force: true });
     const closed = closeDelivery(run);
-    if (closed) writeRun(repo, closed);
+    if (!closed) return; // The staged originals stay.
+    dropStaging(run);
+    writeRun(repo, closed);
   });
 }

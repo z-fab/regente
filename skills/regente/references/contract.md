@@ -62,7 +62,7 @@ An unknown field is an error.
 
 The criteria always run in a disposable copy of the worktree, with your tests on top: what they write never reaches the worktree. Without hidden tests, they can also read the original worktree, for an environment installed there with absolute paths, but not write to it. The delivered patch never contains the hidden tests.
 
-If the diff has a file in the place of a hidden test, every criterion must also pass without the hidden tests, because that file is delivered.
+If the diff touches the place of a hidden test, every criterion must also pass without the hidden tests, because the diff delivers that file, or its removal.
 
 ### How hidden tests are isolated
 
@@ -120,7 +120,7 @@ The setup runs before the patch because it is outside the sandbox: the executor'
 
 If Regente dies while it writes to the main checkout, the next command that takes the run compares the files on disk: with everything written the run becomes `delivered`, with nothing written it stays accepted, and in between it stops with `delivery_incomplete`.
 
-If a check fails, nothing is applied: `deliver_conflict` (the patch does not apply, or the files changed meanwhile), `deliver_setup_failed`, `deliver_setup_changed_files` or `deliver_acceptance_failed`.
+If a check fails, nothing is applied: `deliver_conflict` (the patch does not apply, the files changed meanwhile, or a git filter does not keep what they have on disk), `deliver_setup_failed`, `deliver_setup_changed_files` or `deliver_acceptance_failed`.
 
 ## Cleanup
 

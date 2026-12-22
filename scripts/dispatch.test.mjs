@@ -3024,17 +3024,24 @@ exec /usr/bin/git "$@"
   return { PATH: `${bin}:/usr/bin:/bin` };
 }
 
-// Runs `code` around the rename that puts the file `name` of a delivery in the main checkout.
-function hookedPlace(id, name, { before = "", after = "" }) {
+// Runs code around a step of a delivery on the file `name` of the main checkout: "take" moves what was there
+// away, "enter" puts the new file.
+function hookedPlace(id, name, { before = "", after = "", on = "enter" }) {
   const file = path.join(scratch, `${id}-place.mjs`);
   fs.writeFileSync(file, `import fs from "node:fs";
-const rename = fs.renameSync;
-fs.renameSync = (from, to) => {
-  const hit = /[/]regente-[0-9]+-[0-9a-f]+[/][0-9]+$/.test(from) && to.endsWith(${JSON.stringify(`/${name}`)});
-  if (hit) { ${before} }
-  rename(from, to);
-  if (hit) { ${after} }
+const staged = (item, kind) => new RegExp("/regente-[0-9]+-[0-9a-f]+/" + kind + "-[0-9]+$").test(item);
+const wrap = (method, hits) => {
+  const real = fs[method];
+  fs[method] = (from, to) => {
+    const hit = hits(String(from), String(to));
+    if (hit) { ${before} }
+    real(from, to);
+    if (hit) { ${after} }
+  };
 };
+const name = ${JSON.stringify(`/${name}`)};
+if (${JSON.stringify(on)} === "take") wrap("renameSync", (from, to) => from.endsWith(name) && staged(to, "old"));
+else wrap("linkSync", (from, to) => staged(from, "new") && to.endsWith(name));
 `);
   return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` };
 }
@@ -3090,7 +3097,7 @@ test("deliver killed between the intention and the apply leaves nothing behind, 
   const repo = makeRepo("die-before");
   const opts = ["--repo", repo, "--run", "die-a"];
   deliverable(repo, "die-a", { "README.md": "changed\n", "new.txt": "new\n" });
-  killed(["deliver", ...opts, "--yes"], hookedPlace("die-before", "README.md", { before: DIES }));
+  killed(["deliver", ...opts, "--yes"], hookedPlace("die-before", "README.md", { before: DIES, on: "take" }));
   strict.equal(porcelain(repo), "");
   const file = runFile(supervisorOf("die-a").result.body.run);
   const stored = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -3130,9 +3137,15 @@ test("a delivery applied halfway stops every command with the list of files, and
   const shown = cli(["status", ...opts]).body;
   assert(shown.warnings.some((item) => item.code === "delivery_incomplete" && item.files.join() === "new.txt"), JSON.stringify(shown.warnings));
   assert(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.skipped[0].state === "delivering" && fs.existsSync(wt));
-  assert(!fs.readdirSync(path.join(repo, ".git")).some((name) => name.startsWith("regente-")), "the staged files were left in the git dir");
+  // The whole content in pieces, in different commits, does not close it either.
+  fs.writeFileSync(path.join(repo, "new.txt"), "new\n");
+  git(repo, ["add", "new.txt"]);
+  git(repo, ["commit", "-q", "-m", "piece"]);
+  git(repo, ["revert", "--no-edit", "HEAD"]);
+  strict.equal(cli(["verify", ...opts]).body.error, "delivery_incomplete");
   fs.writeFileSync(path.join(repo, "new.txt"), "new\n");
   strict.equal(runOf(repo, "die-c").status, "delivered");
+  assert(!fs.readdirSync(path.join(repo, ".git")).some((name) => name.startsWith("regente-")), "the staged files were left in the git dir");
 });
 
 test("deliver checks and writes the patch together with the local changes the user has in the same files", () => {
@@ -3152,6 +3165,87 @@ test("deliver checks and writes the patch together with the local changes the us
   strict.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), lines("from executor", "local"));
   strict.equal(porcelain(repo), "M a.txt");
   strict.equal(cli(["cleanup", "--repo", repo, "--run", "ddy-b", "--yes"]).body.run.status, "cleaned");
+});
+
+test("an edit made in the main checkout while deliver writes stops it, survives, and everything else goes back", () => {
+  const repo = makeRepo("edit-meanwhile");
+  commitFiles(repo, { "a.txt": "a\n", "gone/b.txt": "b\n", "c.txt": "c\n" });
+  const opts = ["--repo", repo, "--run", "edm-a"];
+  const wt = deliverable(repo, "edm-a", { "a.txt": "new a\n", "c.txt": "new c\n", "z.txt": "z\n" }, { allowed_paths: ["a.txt", "c.txt", "z.txt", "gone/"] }, { accept: false });
+  fs.rmSync(path.join(wt, "gone"), { recursive: true });
+  assert(cli(["verify", ...opts]).status === 0 && decide([...opts, "--accepted", "yes"]).status === 0);
+  const edited = path.join(repo, "c.txt");
+  const edit = `fs.writeFileSync(${JSON.stringify(edited)}, "typed by the user\\n");`;
+  for (const [id, hook] of [["edm-take", { on: "take", before: edit }], ["edm-gap", { on: "take", after: edit }]]) {
+    const stopped = cli(["deliver", ...opts, "--yes"], hookedPlace(id, "c.txt", hook));
+    assert(["deliver_conflict", "delivery_incomplete"].includes(stopped.body.error), `${id}: ${JSON.stringify(stopped.body)}`);
+    strict.equal(fs.readFileSync(edited, "utf8"), "typed by the user\n", id);
+    strict.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), "a\n");
+    strict.equal(porcelain(repo), "M c.txt", id);
+    if (id === "edm-gap") assert(stopped.body.error === "delivery_incomplete" && /original files are in/.test(stopped.body.detail), JSON.stringify(stopped.body));
+    git(repo, ["checkout", "c.txt"]);
+  }
+  assert(cli(["deliver", ...opts, "--yes"]).body.applied);
+  assert(!fs.readdirSync(path.join(repo, ".git")).some((name) => name.startsWith("regente-")), "staged files left behind");
+});
+
+test("deliver does not replace content that a git filter drops, and replaces a file with a directory", () => {
+  const repo = makeRepo("filter-drops");
+  git(repo, ["config", "filter.strip.clean", "grep -v ^output || true"]);
+  commitFiles(repo, { ".gitattributes": "*.nb filter=strip\n", "a.nb": "one\ncode\n", "pkg": "file\n" });
+  const opts = ["--repo", repo, "--run", "fld-a"];
+  const wt = deliverable(repo, "fld-a", { "a.nb": "two\ncode\n" }, { allowed_paths: ["a.nb", "pkg", "pkg/"] }, { accept: false });
+  fs.rmSync(path.join(wt, "pkg"));
+  fs.mkdirSync(path.join(wt, "pkg"));
+  fs.writeFileSync(path.join(wt, "pkg", "index.js"), "x\n");
+  assert(cli(["verify", ...opts]).status === 0 && decide([...opts, "--accepted", "yes"]).status === 0);
+  const local = "one\ncode\noutput only here\n";
+  fs.writeFileSync(path.join(repo, "a.nb"), local);
+  git(repo, ["add", "a.nb"]);
+  strict.equal(porcelain(repo), "");
+  const refused = cli(["deliver", ...opts, "--yes"]);
+  assert(refused.body.error === "deliver_conflict" && refused.body.files.join() === "a.nb", JSON.stringify(refused.body));
+  strict.equal(fs.readFileSync(path.join(repo, "a.nb"), "utf8"), local);
+  fs.rmSync(path.join(repo, "a.nb"));
+  git(repo, ["checkout", "--", "a.nb"]);
+  const done = cli(["deliver", ...opts, "--yes"]);
+  assert(done.body.applied && fs.readFileSync(path.join(repo, "pkg", "index.js"), "utf8") === "x\n", JSON.stringify(done.body));
+});
+
+test("cleanup also protects a delivered change that the main checkout already had, and a nested repository git ignores", () => {
+  const repo = makeRepo("already-there");
+  commitFiles(repo, { ".gitignore": "scratch/\n", "a.txt": "a\n", "b.txt": "b\n" });
+  fs.writeFileSync(path.join(repo, "a.txt"), "same\n");
+  const wt = deliverable(repo, "alt-a", { "a.txt": "same\n", "b.txt": "new b\n" }, { allow_dirty_base: true });
+  assert(cli(["deliver", "--repo", repo, "--run", "alt-a", "--yes"]).body.applied);
+  const state = () => cli(["cleanup", "--repo", repo, "--list"]).body.worktrees[0].state;
+  strict.equal(state(), "delivered");
+  git(repo, ["checkout", "a.txt"]);
+  strict.equal(state(), "delivery_lost");
+  fs.writeFileSync(path.join(repo, "a.txt"), "same\n");
+  const lib = path.join(wt, "scratch", "lib");
+  fs.mkdirSync(lib, { recursive: true });
+  git(lib, ["init", "-q"]);
+  commitFiles(lib, { "work.txt": "work\n" });
+  strict.equal(state(), "submodule_content");
+  assert(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned.length === 0 && fs.existsSync(path.join(wt, "scratch", "lib", ".git")));
+});
+
+test("a criterion that makes a file executable fails, and so does removing a file a hidden test replaces", () => {
+  const repo = makeRepo("chmod");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "run.sh": "#!/bin/sh\n" }) };
+  const plan = approve(repo, { id: "chm", allowed_paths: ["run.sh"], acceptance: [["chmod", "+x", "run.sh"], ["./run.sh"]] }, env);
+  const done = run(["run", "--repo", repo, "--approved", plan], env);
+  assert(done.body.error === "verification_mutated" && done.body.mutated.join() === "run.sh", JSON.stringify(done.body));
+
+  const { repo: other, source } = testedRepo("mask-removed");
+  commitFiles(other, { "tests/check.sh": "true\n" });
+  const fake = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "sum.txt": "ok border\n" }) };
+  const id = approve(other, { id: "mrm", allowed_paths: ["sum.txt", "tests/"], tests: { hidden: [{ source, target: "tests/check.sh" }] }, acceptance: [["sh", "tests/check.sh"]] }, fake);
+  const first = run(["run", "--repo", other, "--approved", id], fake);
+  assert(first.status === 0, JSON.stringify(first.body));
+  fs.rmSync(path.join(first.body.run.worktree, "tests", "check.sh"));
+  strict.equal(cli(["verify", "--repo", other, "--run", "mrm"]).body.error, "checks_failed");
 });
 
 test("deliver writes files as a checkout does: filters, line endings, modes, links and a file in place of a directory", () => {

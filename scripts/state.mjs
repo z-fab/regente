@@ -207,7 +207,7 @@ export function processStamp(pid) {
 
 // Up to 0.11 the stamp on Linux came from ps, whose second may vary by one: a process started by that version
 // is still alive after an update.
-function oldStamp(pid, stamp) {
+export function oldStamp(pid, stamp) {
   if (process.platform !== "linux") return false;
   const start = processStart(pid);
   return [-1000, 0, 1000].some((gap) => stampOf(start + gap) === stamp);

@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { lost, settleDelivery } from "./delivery.mjs";
+import { dropStaging, lost, settleDelivery } from "./delivery.mjs";
 import { gitEnv, gitOk, MAX_BUFFER, repoTop, runGit } from "./git.mjs";
 import { worktreeGitProblem } from "./guard.mjs";
 import { deliveryProblem, legacyInplace, runningState, stopRun } from "./lifecycle.mjs";
@@ -67,10 +67,16 @@ function stagedOnly(run, blobs) {
 
 // Submodules and nested repositories with something inside. Local changes, commits and stashes in there do not
 // show in the diff, and running git in a repository the executor could write to is not safe: only the user knows.
+// One in an ignored directory is not in the diff at all, so the disk is searched too.
 function filledSubmodules(run, blobs) {
   const base = worktreeGit(run, ["ls-tree", "-r", "-z", run.base_sha]).split("\0").filter((line) => line.startsWith("160000 ")).map((line) => line.slice(line.indexOf("\t") + 1));
   const now = Object.keys(blobs).filter((file) => blobs[file].startsWith("160000 "));
-  return [...new Set([...base, ...now])].filter((file) => {
+  const nested = (dir) => fs.readdirSync(path.join(run.worktree, dir), { withFileTypes: true }).flatMap((item) => {
+    const file = path.posix.join(dir, item.name);
+    if (item.name === ".git") return dir === "." ? [] : [dir];
+    return item.isDirectory() ? nested(file) : [];
+  });
+  return [...new Set([...base, ...now, ...nested(".")])].filter((file) => {
     const full = path.join(run.worktree, file);
     return fs.lstatSync(full, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(full).length > 0;
   });
@@ -301,6 +307,7 @@ export function removeRunWorktree(top, run, { discard = false, deleteBranch = fa
   } else {
     pruneWorktreeMetadata(top, run.worktree);
   }
+  dropStaging(run);
   let saved = writeRun(top, { ...run, status: "cleaned", worktree_removed: true, delivering: undefined });
   if (deleteBranch) {
     const exists = Boolean(run.branch) && gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/${run.branch}`]);
