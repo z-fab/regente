@@ -35,7 +35,7 @@ You only talk to your agent, in your language:
 
 - Node.js 22 or later, and Git.
 - At least one CLI, logged in: Claude Code, Codex, Cursor or Antigravity.
-- `sandbox-exec` (part of macOS) or `bwrap` on Linux, to run the acceptance criteria.
+- macOS or Linux. The acceptance criteria run in `sandbox-exec` (part of macOS) or `bwrap` (install it on Linux). Windows has neither, so it is not supported; WSL 2 should work as Linux, but it is not tested.
 
 One harness is enough: reviews and questions can use another model of the same CLI. Models and costs depend on your accounts. Your code is sent to the providers you choose.
 

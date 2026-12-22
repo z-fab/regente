@@ -2311,8 +2311,9 @@ const alive = (pid) => {
 function supervisors() {
   const state = path.join(scratch, "state");
   if (!fs.existsSync(state)) return [];
-  return fs.readdirSync(state, { recursive: true }).map(String).filter((name) => /(^|\/)supervisors\/[^/]+\.json$/.test(name))
-    .map((name) => JSON.parse(fs.readFileSync(path.join(state, name), "utf8")));
+  // Only the folders with records: a recursive listing fails when a lock file disappears midway.
+  return fs.readdirSync(state).map((repo) => path.join(state, repo, "supervisors")).filter((dir) => fs.existsSync(dir))
+    .flatMap((dir) => fs.readdirSync(dir).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))));
 }
 
 const supervisorOf = (id) => supervisors().find((job) => job.id === id);
