@@ -8,7 +8,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { uncitedHidden } from "./acceptance.mjs";
-import { checkSandbox, isolated } from "./checks.mjs";
+import { checkSandbox, isolated, outputTail } from "./checks.mjs";
 import { pidAlive, processStamp, processStart, startTicks } from "./state.mjs";
 import { runBounded } from "./process.mjs";
 import { killSupervised } from "./supervisor.mjs";
@@ -213,5 +213,16 @@ test("an executor that exits without reading its input does not take the supervi
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the detail of a failed criterion keeps stdout and stderr, within the limit", () => {
+  assert.equal(outputTail("1 test failed\n", "warning: no cache\n"), "1 test failed\nwarning: no cache");
+  assert.equal(outputTail("", " only this "), "only this");
+  assert.equal(outputTail(null, undefined), "");
+  for (const [out, err] of [[5000, 5000], [5000, 10], [10, 5000]]) {
+    const tail = outputTail(`${"o".repeat(out)}O`, `${"e".repeat(err)}E`, 100);
+    assert.equal(tail.length, 100);
+    assert.match(tail, /O\n.*E$/);
   }
 });

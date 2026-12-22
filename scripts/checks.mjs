@@ -160,6 +160,15 @@ export function checkTimeoutSec(env = process.env) {
   return Number.isFinite(value) && value > 0 ? value : 300;
 }
 
+// The end of both outputs: many test runners report the failure on stdout, and a warning on stderr must not hide it.
+export function outputTail(stdout, stderr, max = 1500) {
+  const [out, err] = [stdout, stderr].map((text) => (text || "").trim());
+  if (!out || !err) return (out || err).slice(-max);
+  const half = Math.floor(max / 2);
+  const room = Math.max(half, max - err.length - 1);
+  return `${out.slice(-room)}\n${err.slice(-(max - Math.min(out.length, room) - 1))}`;
+}
+
 // The criterion never ran because the sandbox failed.
 export const sandboxFailed = check => !check.timed_out && (check.exit_code === null || /sandbox-exec:|sandbox_apply:|^bwrap:/m.test(check.detail || ""));
 
@@ -191,7 +200,7 @@ export function runChecks(run, { all = false, source } = {}) {
       if (result.pid) killWholeGroup(result.pid);
       // A timeout is a criterion failure, not a sandbox failure.
       const timedOut = result.error?.code === "ETIMEDOUT";
-      const detail = timedOut ? `Timed out after ${timeout / 1000} s and was stopped.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);
+      const detail = timedOut ? `Timed out after ${timeout / 1000} s and was stopped.` : result.error?.message || outputTail(result.stdout, result.stderr);
       checks.push({ argv, exit_code: result.status, duration_ms: Date.now() - start, ...(timedOut && { timed_out: true }), ...(result.status !== 0 && { detail }) });
       if (result.status !== 0 && !all) break;
     }
