@@ -3201,6 +3201,25 @@ fs.linkSync = (from, to) => { link(from, to); if (to.endsWith("/c.txt")) fs.writ
   assert(!fs.readdirSync(path.join(repo, ".git")).some((name) => name.startsWith("regente-")), "staged files left behind");
 });
 
+test("an edit kept by a delivery that died does not go back through a directory replaced by a link", () => {
+  const repo = makeRepo("return-link");
+  commitFiles(repo, { "dir/a.txt": "a\n" });
+  const opts = ["--repo", repo, "--run", "rtk-a"];
+  deliverable(repo, "rtk-a", { "dir/a.txt": "new\n" });
+  const edit = `fs.writeFileSync(${JSON.stringify(path.join(repo, "dir", "a.txt"))}, "mine\\n");`;
+  killed(["deliver", ...opts, "--yes"], hookedPlace("return-link", "a.txt", { on: "take", before: edit, after: DIES }));
+  const outside = path.join(scratch, "return-link-outside");
+  fs.mkdirSync(outside);
+  fs.rmdirSync(path.join(repo, "dir"));
+  fs.symlinkSync(outside, path.join(repo, "dir"));
+  strict.equal(cli(["verify", ...opts]).body.error, "delivery_incomplete");
+  strict.deepEqual(fs.readdirSync(outside), []);
+  // With the directory back, the edit returns.
+  fs.unlinkSync(path.join(repo, "dir"));
+  cli(["verify", ...opts]);
+  strict.equal(fs.readFileSync(path.join(repo, "dir", "a.txt"), "utf8"), "mine\n");
+});
+
 test("deliver does not replace content that a git filter drops, and replaces a file with a directory", () => {
   const repo = makeRepo("filter-drops");
   git(repo, ["config", "filter.strip.clean", "grep -v ^output || true"]);

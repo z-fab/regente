@@ -237,6 +237,17 @@ function take(from, dest) {
   }
 }
 
+// Creates the directories above a path of the main checkout, never through a link.
+function makeParents(top, file) {
+  const parts = file.split("/").slice(0, -1);
+  parts.forEach((_, i) => {
+    const dir = path.join(top, ...parts.slice(0, i + 1));
+    const stat = lstat(dir);
+    if (!stat) fs.mkdirSync(dir);
+    else if (!stat.isDirectory()) fail("deliver_conflict", `${parts.slice(0, i + 1).join("/")} is not a directory in the main checkout: ${file} was not written.`);
+  });
+}
+
 // Puts a staged file in its place, whole, without ever replacing what someone else put there meanwhile.
 function enter(from, dest) {
   if (fs.lstatSync(from).isSymbolicLink()) return fs.symlinkSync(fs.readlinkSync(from), dest);
@@ -267,7 +278,7 @@ export function placeFiles(top, staging, raw, before, after) {
   const moveAway = (file) => {
     if (!onDisk(top, file)) return;
     take(at(file), path.join(staging, kept(file)));
-    undo.push(() => { fs.mkdirSync(path.dirname(at(file)), { recursive: true }); enter(path.join(staging, kept(file)), at(file)); });
+    undo.push(() => { makeParents(top, file); enter(path.join(staging, kept(file)), at(file)); });
     unchanged(file);
   };
   try {
@@ -282,7 +293,7 @@ export function placeFiles(top, staging, raw, before, after) {
       moveAway(file);
       // Empty directories left where a file goes.
       if (lstat(at(file))?.isDirectory()) removeEmpty(at(file));
-      fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+      makeParents(top, file);
       const put = steady(contentHash(staging, `new-${i}`));
       enter(path.join(staging, `new-${i}`), at(file));
       undo.push(() => {
@@ -313,10 +324,10 @@ function returnEdits(run) {
   return written(before, after).filter((file, i) => {
     const print = contentHash(staging, `old-${i}`);
     if (print === "missing" || steady(print) === steady(raw[file])) return false;
-    const dest = path.join(repoTop(run.repo), file);
+    const top = repoTop(run.repo);
     try {
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      enter(path.join(staging, `old-${i}`), dest);
+      makeParents(top, file);
+      enter(path.join(staging, `old-${i}`), path.join(top, file));
       return false;
     } catch {
       return true;
