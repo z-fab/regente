@@ -1,13 +1,16 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { lost, settleDelivery } from "./delivery.mjs";
 import { gitEnv, gitOk, MAX_BUFFER, repoTop, runGit } from "./git.mjs";
 import { worktreeGitProblem } from "./guard.mjs";
-import { runningState, stopRun } from "./lifecycle.mjs";
+import { deliveryProblem, legacyInplace, runningState, stopRun } from "./lifecycle.mjs";
 import { errorResult, fail, next, step } from "./output.mjs";
 import { dropBoxes, readRun, repoKey, runsFor, runWorktreesDir, withLock, writeRun } from "./state.mjs";
 import { jobActive, jobsFor } from "./supervisor.mjs";
-import { computeDiffHash, runLinks, SAFE_GIT, trustedGitDir, worktreeGit, worktreeStatus } from "./workspace.mjs";
+import {
+  canonicalPath, computeDiffHash, pruneWorktreeMetadata, removeWorktreeDir, runLinks, SAFE_GIT, worktreeGit, worktreeStatus
+} from "./workspace.mjs";
 
 // Cleanup of worktrees and branches.
 
@@ -43,46 +46,39 @@ function isIntegratedInHead(top, ref) {
   return { integrated: false, via: null };
 }
 
-function canonicalPath(target) {
-  let cur = path.resolve(target);
-  const tail = [];
-  while (true) {
-    try {
-      const real = fs.realpathSync(cur);
-      return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch {
-      const parent = path.dirname(cur);
-      if (parent === cur) return path.resolve(target);
-      tail.push(path.basename(cur));
-      cur = parent;
-    }
+// Content staged in the worktree that is not on disk: the diff does not show it, and it would be lost.
+function stagedOnly(run, blobs) {
+  const parts = worktreeGit(run, ["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", run.base_sha]).split("\0");
+  const links = runLinks(run).map((link) => link.rel);
+  const found = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const [, mode, , blob, state] = parts[i].slice(1).split(" ");
+    const file = parts[i + 1];
+    if ((mode === "000000" && state !== "U") || links.some((rel) => file === rel || file.startsWith(`${rel}/`))) continue;
+    if (blobs[file] !== `${mode} ${blob}`) found.push(file);
   }
+  return found;
 }
 
-function pruneWorktreeMetadata(top, run) {
-  const common = canonicalPath(path.resolve(top, runGit(top, ["rev-parse", "--git-common-dir"]).trim()));
-  const worktreesDir = path.join(common, "worktrees");
-  const gitDir = canonicalPath(trustedGitDir(run));
-  if (!gitDir.startsWith(worktreesDir + path.sep)) return false;
-  if (!fs.existsSync(gitDir)) return false;
-  const gitdirFile = path.join(gitDir, "gitdir");
-  if (!fs.existsSync(gitdirFile)) return false;
-  const pointed = canonicalPath(fs.readFileSync(gitdirFile, "utf8").trim());
-  const expected = canonicalPath(path.join(run.worktree, ".git"));
-  if (pointed !== expected) return false;
-  fs.rmSync(gitDir, { recursive: true, force: true });
-  return true;
-}
+const named = (files) => `${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""}`;
 
-// Finished run with no work to lose: delivered by deliver or refused in finish, with the worktree still
-// at the delivered or refused diff and its .git intact.
-function settledState(run) {
-  if (run.status !== "delivered" && run.verdict?.accepted !== false) return null;
-  if (worktreeGitProblem(run)) return null;
-  const current = computeDiffHash(run).diff_hash;
-  if (run.status === "delivered" && current === run.delivered?.diff_hash) return "delivered";
-  if (run.status !== "delivered" && current === run.verdict.diff_hash) return "refused";
-  return null;
+// Finished run: delivered by deliver or refused in finish, with the worktree still at the delivered or
+// refused diff and its .git at the base. It has no work to lose if its index holds nothing else and, when
+// delivered, if the delivered content still is in the main checkout or in a commit.
+function settledState(top, run) {
+  const delivered = run.status === "delivered";
+  if ((!delivered && run.verdict?.accepted !== false) || worktreeGitProblem(run)) return null;
+  const { diff_hash, blobs } = computeDiffHash(run);
+  if (diff_hash !== (delivered ? run.delivered?.diff_hash : run.verdict.diff_hash)) return null;
+  const staged = stagedOnly(run, blobs);
+  if (staged.length) return { state: "staged_changes", safe_to_clean: false, reason: `The worktree index has content that is not on disk: ${named(staged)}.` };
+  if (!delivered) return { state: "refused", safe_to_clean: true, reason: "Refused in finish; the worktree has not changed since." };
+  // Runs delivered by an older version did not record the content: the diff of the worktree gives it.
+  const content = run.delivered.after || Object.fromEntries(Object.entries(blobs).map(([file, item]) => [file, item.startsWith("000000") ? null : item]));
+  const missing = lost(top, content, run.delivered.head || run.base_sha);
+  return missing.length
+    ? { state: "delivery_lost", safe_to_clean: false, reason: `The delivered content of ${named(missing)} is no longer in the main checkout nor in a commit: this worktree may have the only copy.` }
+    : { state: "delivered", safe_to_clean: true, reason: "Patch applied to the main checkout by deliver, and still there or committed; the worktree has not changed since." };
 }
 
 export function classifyCleanup(top, run) {
@@ -91,14 +87,20 @@ export function classifyCleanup(top, run) {
     if (runningState(run) === "active") {
       return { ...base, state: "active", safe_to_clean: false, reason: "Run in progress." };
     }
-    if (run.status === "handoff") {
+    if (run.status === "handoff" && run.verdict?.accepted !== false) {
       return { ...base, state: "handoff", safe_to_clean: false, reason: "A Claude subagent has the worktree (handoff). Run verify when it finishes." };
+    }
+    if (run.delivering) {
+      return { ...base, state: "delivering", safe_to_clean: false, reason: `The delivery has not finished: status --run ${run.id} shows where it stands.` };
     }
     const branchRef = run.branch ? `refs/heads/${run.branch}` : null;
     const branchExists = Boolean(branchRef && gitOk(top, ["show-ref", "--verify", "--quiet", branchRef]));
     const dirCheck = run.worktree ? pathExistsStrict(run.worktree) : { exists: false };
     if (dirCheck.exists === null) {
       return { ...base, state: "untrusted", safe_to_clean: false, branch_exists: branchExists, reason: `Worktree directory unreachable (${dirCheck.error?.code || "error"}).` };
+    }
+    if (replacedByLink(run)) {
+      return { ...base, state: "untrusted", safe_to_clean: false, branch_exists: branchExists, reason: "The worktree directory was replaced by a link." };
     }
     if (!dirCheck.exists) {
       if (branchExists) {
@@ -109,11 +111,8 @@ export function classifyCleanup(top, run) {
       }
       return { ...base, state: "missing_dir", safe_to_clean: true, branch_exists: false, branch_merged: null, reason: "Worktree and branch no longer exist." };
     }
-    const settled = settledState(run);
-    if (settled) {
-      return { ...base, state: settled, safe_to_clean: true, branch_exists: branchExists,
-        reason: settled === "delivered" ? "Patch applied to the main checkout by deliver; the worktree has not changed since." : "Refused in finish; the worktree has not changed since." };
-    }
+    const settled = settledState(top, run);
+    if (settled) return { ...base, branch_exists: branchExists, ...settled };
     let dirty;
     try {
       dirty = worktreeStatus(run).trim();
@@ -237,66 +236,60 @@ export function staleWorktreesSummary(top) {
   }
 }
 
-// The branch has its own commits that HEAD lacks (not even by squash). Without a branch, nothing to lose.
-function branchUnmerged(top, run) {
-  const ref = run.branch ? `refs/heads/${run.branch}` : null;
-  if (!ref || !gitOk(top, ["show-ref", "--verify", "--quiet", ref])) return false;
-  if (runGit(top, ["rev-parse", ref]).trim() === run.base_sha) return false;
-  return !isIntegratedInHead(top, ref).integrated;
-}
+const replacedByLink = (run) => Boolean(run.worktree && fs.lstatSync(run.worktree, { throwIfNoEntry: false })?.isSymbolicLink());
 
-// Old runs in the checkout itself (a removed mode): their "worktree" is the main checkout.
-function legacyInplace(run) {
-  return run.isolation === "inplace";
+// Without --discard, only what classifyCleanup considers safe goes, or a worktree that was never used.
+function refuseUnsafe(run, item, deleteBranch) {
+  if (item.safe_to_clean || ["prepared", "stale_prepared"].includes(item.state)) return;
+  const commits = item.branch_merged === false && item.branch_exists;
+  const flags = `${deleteBranch ? " --delete-branch" : ""} --discard`;
+  fail(commits ? "branch_unmerged" : "discard_required", `${commits ? `Branch ${run.branch} has commits that are not in HEAD.` : item.reason} Nothing was removed.`, { exit: 8, state: item.state,
+    ...(commits ? { branch: run.branch } : {}),
+    next_action: next(`cleanup --run ${run.id} --yes${flags}`, commits
+      ? `Show the user the branch commits (git log HEAD..${run.branch}); discard them only with their approval.`
+      : "Discards the worktree with what is in it. Show it to the user and run this only with their approval.") });
 }
 
 export function removeRunWorktree(top, run, { discard = false, deleteBranch = false } = {}) {
-  dropBoxes(top, run.id);
-  let saved = run;
-  if (!legacyInplace(run)) {
-    // Delivered or refused with the same diff: the worktree and the branch hold nothing to lose.
-    const settled = Boolean(run.worktree && fs.existsSync(run.worktree) && ["delivered", "refused"].includes(classifyCleanup(top, run).state));
-    // git branch -D deletes what was not integrated: only with an explicit --discard.
-    if (deleteBranch && !discard && !settled && branchUnmerged(top, run)) {
-      fail("branch_unmerged", `Branch ${run.branch} has commits that are not in HEAD. Nothing was removed.`, { exit: 8, branch: run.branch,
-        next_action: next(`cleanup --run ${run.id} --yes --delete-branch --discard`, `Show the user the branch commits (git log HEAD..${run.branch}); discard them only with their approval.`) });
-    }
-    const dirCheck = run.worktree ? pathExistsStrict(run.worktree) : { exists: false };
-    if (dirCheck.exists === null) {
-      fail("worktree_unreachable", `Worktree directory unreachable (${dirCheck.error?.code || "error"}).`);
-    }
-    if (dirCheck.exists) {
-      if (settled) discard = true;
-      const dirty = discard ? "" : worktreeStatus(run).trim();
-      if (dirty && !discard) {
-        fail("discard_required", undefined, { exit: 8, next_action: step.discard(run.id) });
-      }
-      for (const link of runLinks(run)) {
-        const dest = path.join(run.worktree, link.rel);
-        const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
-        // A path component replaced by a link would lead outside the worktree (as far as the main checkout).
-        const inside = stat && fs.realpathSync(path.dirname(dest)) === path.join(fs.realpathSync(run.worktree), path.dirname(link.rel));
-        if (!inside) continue;
-        if (stat.isSymbolicLink()) fs.unlinkSync(dest);
-        // The layered directory has only links and local cache: rmSync deletes the links, not their targets.
-        else if (link.layered && stat.isDirectory()) fs.rmSync(dest, { recursive: true, force: true });
-      }
-      const args = ["worktree", "remove", run.worktree];
-      if (discard) args.push("--force");
-      runGit(top, args);
-    } else {
-      pruneWorktreeMetadata(top, run);
-    }
-    saved = writeRun(top, { ...run, status: "cleaned", worktree_removed: true });
-    if (deleteBranch && run.branch && gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/${run.branch}`])) {
-      runGit(top, ["branch", "-D", run.branch]);
-      saved = writeRun(top, { ...saved, branch_deleted: true });
-    } else if (deleteBranch) {
-      saved = writeRun(top, { ...saved, branch_deleted: false });
-    }
-    return saved;
+  if (legacyInplace(run)) {
+    dropBoxes(top, run.id);
+    return writeRun(top, { ...run, status: "cleaned", worktree_removed: false });
   }
-  return writeRun(top, { ...run, status: "cleaned", worktree_removed: false });
+  const dirCheck = run.worktree ? pathExistsStrict(run.worktree) : { exists: false };
+  if (dirCheck.exists === null) {
+    fail("worktree_unreachable", `Worktree directory unreachable (${dirCheck.error?.code || "error"}).`);
+  }
+  if (replacedByLink(run)) {
+    fail("worktree_replaced", `${run.worktree} is now a link to ${fs.readlinkSync(run.worktree)}. Nothing was removed.`, { exit: 8, path: run.worktree,
+      next_action: step.cleanup(run.id, "Show it to the user. Only after they delete the link by hand: closes the run.") });
+  }
+  const item = discard ? null : classifyCleanup(top, run);
+  if (item) refuseUnsafe(run, item, deleteBranch);
+  dropBoxes(top, run.id);
+  if (dirCheck.exists) {
+    for (const link of runLinks(run)) {
+      const dest = path.join(run.worktree, link.rel);
+      const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+      // A path component replaced by a link would lead outside the worktree (as far as the main checkout).
+      const inside = stat && fs.realpathSync(path.dirname(dest)) === path.join(fs.realpathSync(run.worktree), path.dirname(link.rel));
+      if (!inside) continue;
+      if (stat.isSymbolicLink()) fs.unlinkSync(dest);
+      // The layered directory has only links and local cache: rmSync deletes the links, not their targets.
+      else if (link.layered && stat.isDirectory()) fs.rmSync(dest, { recursive: true, force: true });
+    }
+    // With --discard it goes even if the executor broke its .git; otherwise git still checks it is clean.
+    if (discard) removeWorktreeDir(top, run.worktree);
+    else runGit(top, ["worktree", "remove", run.worktree, ...(["delivered", "refused"].includes(item.state) ? ["--force"] : [])]);
+  } else {
+    pruneWorktreeMetadata(top, run.worktree);
+  }
+  let saved = writeRun(top, { ...run, status: "cleaned", worktree_removed: true, delivering: undefined });
+  if (deleteBranch) {
+    const exists = Boolean(run.branch) && gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/${run.branch}`]);
+    if (exists) runGit(top, ["branch", "-D", run.branch]);
+    saved = writeRun(top, { ...saved, branch_deleted: exists });
+  }
+  return saved;
 }
 
 export function cleanup(opts) {
@@ -310,6 +303,7 @@ export function cleanup(opts) {
       ...(safe_to_clean.length ? { next_action: next("cleanup --merged --yes", "Removes the delivered, refused, integrated or empty worktrees.") } : {}) } };
   }
   if (opts.yes !== true) fail("invalid_arguments", "cleanup requires --yes.", { flag: "--yes" });
+  if (opts.merged === true) for (const run of runsFor(repo).filter((item) => item.delivering)) settleDelivery(repo, run.id);
   return withLock(repo, () => {
     if (opts.merged === true) {
       const { worktrees, orphans } = cleanupInventory(repo);
@@ -341,6 +335,9 @@ export function cleanup(opts) {
     }
     const run = readRun(repo, opts.run);
     if (runningState(run) === "active") return stopRun("run_still_running", step.wait(run.id), run);
+    // A delivery that stopped halfway can be given up with --discard: what it wrote stays in the main checkout.
+    const delivery = deliveryProblem(run);
+    if (delivery && !(delivery.body.error === "delivery_incomplete" && opts.discard === true)) return delivery;
     return { code: 0, body: { run: removeRunWorktree(repo, run, { discard: opts.discard === true, deleteBranch: opts["delete-branch"] === true }) } };
   });
 }

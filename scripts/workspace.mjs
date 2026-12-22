@@ -214,13 +214,48 @@ export function resolveSha(repo, base) {
   return runGit(repo, ["rev-parse", "--verify", base || "HEAD"]).trim();
 }
 
-export function removeCreatedWorktree(top, worktree, branch) {
-  if (worktree && worktree !== top && fs.existsSync(worktree)) {
-    // Two --force: an interrupted git worktree add leaves the worktree locked ("initializing").
-    spawnSync("git", ["worktree", "remove", "--force", "--force", worktree], { cwd: top, env: gitEnv(), encoding: "utf8" });
-    fs.rmSync(worktree, { recursive: true, force: true });
-    spawnSync("git", ["worktree", "prune"], { cwd: top, env: gitEnv(), encoding: "utf8" });
+// Real path of the part that exists, with the rest as given.
+export function canonicalPath(target) {
+  let cur = path.resolve(target);
+  const tail = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(target);
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
   }
+}
+
+// Deletes git's record of this worktree only. `git worktree prune` would also drop the record of any
+// worktree of the user that is out of reach at the moment (an external disk, for example).
+export function pruneWorktreeMetadata(top, worktree) {
+  const dir = path.join(canonicalPath(path.resolve(top, runGit(top, ["rev-parse", "--git-common-dir"]).trim())), "worktrees");
+  const expected = canonicalPath(path.join(worktree, ".git"));
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    const file = path.join(dir, name, "gitdir");
+    if (!fs.existsSync(file) || canonicalPath(path.resolve(dir, name, fs.readFileSync(file, "utf8").trim())) !== expected) continue;
+    fs.rmSync(path.join(dir, name), { recursive: true, force: true });
+  }
+}
+
+// Removes a worktree with all its content, even if git refuses to. A link in its place is only unlinked.
+export function removeWorktreeDir(top, worktree) {
+  if (fs.lstatSync(worktree, { throwIfNoEntry: false })?.isDirectory()) {
+    if (canonicalPath(worktree) === canonicalPath(top)) fail("worktree_replaced", `${worktree} is the main checkout. Nothing was removed.`);
+    // Two --force: an interrupted git worktree add leaves the worktree locked ("initializing").
+    spawnSync("git", [...SAFE_GIT, "worktree", "remove", "--force", "--force", worktree], { cwd: top, env: gitEnv(), encoding: "utf8" });
+  }
+  fs.rmSync(worktree, { recursive: true, force: true });
+  pruneWorktreeMetadata(top, worktree);
+}
+
+export function removeCreatedWorktree(top, worktree, branch) {
+  if (worktree && worktree !== top) removeWorktreeDir(top, worktree);
   if (branch && gitOk(top, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`])) {
     spawnSync("git", ["branch", "-D", branch], { cwd: top, env: gitEnv(), encoding: "utf8" });
   }

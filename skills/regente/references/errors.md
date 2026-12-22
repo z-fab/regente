@@ -53,11 +53,11 @@ Every command prints one JSON object to stdout.
 
 | Code | What to do |
 | --- | --- |
-| `plan_not_found`, `plan_changed`, `new_plan_required`, `base_changed` | Make a new plan and ask for the user's ok. |
+| `plan_not_found`, `plan_changed`, `new_plan_required`, `base_changed` | Make a new plan and ask for the user's ok. An old `inplace` run also gives `new_plan_required`: only `status` and `cleanup` accept it. |
 | `approval_mismatch` | Generate the `amend` proposal again and ask for the user's ok. |
 | `id_in_use` | Use another `id` or resume the run. |
-| `previous_work_pending` | Another executor's run of this task still has a diff. Resume the run in `run`, or clean it up with the user's ok. |
-| `cap_reached` | Stop and ask the user about `max_attempts`. |
+| `previous_work_pending` | Another executor's run of this task still has a diff. Follow `next_action`: finish the run in `run`, or clean it up with the user's ok. |
+| `cap_reached` | No attempts left. Use the diff in the worktree with `verify`, or ask the user about a new plan with another `max_attempts`. |
 | `setup_failed` | Fix `setup.command`. The worktree was removed. |
 | `prepare_changed_main` | The setup wrote to the main checkout. Show it to the user. |
 
@@ -76,9 +76,9 @@ Every command prints one JSON object to stdout.
 | `supervisor_failed`, `cancel_failed` | Check the processes on the machine and try again. |
 | `wait_timeout` | The run goes on. Wait again. |
 | `cancelled`, `interrupted` | The partial diff was kept: verify, retry or discard it. |
-| `timeout`, `failed`, `permission_denied` | Read the log and the partial diff before you retry. |
-| `limited`, `pool_limited` | Wait until `resets_at`, or ask the user about another executor. |
-| `needs_auth` | Ask the user to log in to the CLI. |
+| `timeout`, `failed`, `permission_denied` | Read the log and the partial diff. If the work is there, `verify` checks it; otherwise retry. |
+| `limited`, `pool_limited` | Wait until `resets_at`, use the partial diff with `verify`, or discard it with the user's ok and plan with another executor. |
+| `needs_auth` | Ask the user to log in to the CLI. A partial diff can also be verified. |
 | `unavailable`, `executor_unavailable`, `model_unavailable`, `model_not_in_plan` | See what `doctor` shows and choose another. |
 | `sandbox_unverified` | Read `canary`. Do not use the executor until the test passes. |
 | `agent_config_changed` | Show `files` to the user. The executor will not open this worktree while the change is there. |
@@ -91,9 +91,10 @@ Every command prints one JSON object to stdout.
 | `main_in_scope` | Show `guard.blocking` to the user. Once the change is undone, the guard passes again. |
 | `worktree_git_changed` | Do not read the diff with git. Show it to the user and discard the run. |
 | `worktree_modified` | The worktree changed during the review. Investigate before you use it again. |
+| `worktree_replaced` | The worktree folder is now a link, or is the main checkout. Nothing was removed. Show it to the user; after they delete the link, `cleanup` closes the run. |
 | `worktree_unreachable` | Check the folder's permissions. |
 | `link_changed` | The executor replaced the link in `path`. Show it to the user. |
-| `ack_required` | Check each item in `main_changes` and repeat with `--ack`. `ack_stale` means the set changed. |
+| `ack_required` | Check each item in `main_changes` and repeat with `--ack`. `ack_stale` means the set changed. `deliver` also gives it when the main checkout changed after the acceptance: accept again with the new hash. |
 
 ## Verification
 
@@ -137,13 +138,18 @@ Every command prints one JSON object to stdout.
 | `diff_changed_since_collect`, `diff_changed_since_verification`, `diff_changed_since_acceptance` | Verify and decide on the current diff. |
 | `group_still_running` | Wait for the other candidate or stop it. |
 | `group_already_delivered` | Reject this candidate. |
+| `group_already_accepted` | Only one candidate can be accepted. To switch, reject the accepted one first. |
 | `no_eligible_candidate` | Read the `ranking`, then retry a candidate or make a new plan. |
 | `already_delivered` | Only the cleanup is left. |
 | `deliver_conflict` | The patch does not apply to the main checkout. Read `message` and follow `next_action`. |
 | `deliver_acceptance_failed` | Retry: the executor gets what failed on the current HEAD. |
 | `deliver_setup_failed` | Fix the setup and deliver again. |
+| `deliver_setup_changed_files` | The setup changed the tracked `files`, so the criteria would not check what is delivered. Deliver without `--setup-after-patch`, or fix the setup. |
+| `deliver_outside_accepted` | The patch would change `files`, which are not in the accepted diff. Show it to the user. |
+| `delivery_in_progress` | Another process is writing this run to the main checkout. Wait and try again. |
+| `delivery_incomplete` | A delivery died halfway: `applied` have the delivered content, `files` do not. Show both to the user. Complete `files` from the run worktree, or undo `applied`, and run `status`: it closes the delivery. `cleanup --discard` gives up on it and leaves the main checkout as it is. |
 | `worktree_removed` | The run was already closed. |
-| `discard_required` | Show the diff. Discard only with the user's ok. |
+| `discard_required` | Read `message` and `state`: something in the worktree would be lost. Show it. Discard only with the user's ok. |
 | `branch_unmerged` | Show the commits of `branch`. Discard only with the user's ok. |
 
 ## Environment
@@ -166,6 +172,7 @@ They come in `warnings` and do not change the result.
 - `acceptance_passes_on_base`: the criterion already passes without the change and does not prove that the task was done.
 - `scope_overlap`: another open run touches the same paths.
 - `submodules_missing`, `submodules_empty`: the worktree comes without the submodules. If the task needs them, initialize them in `setup.command`.
+- `delivery_incomplete`: `status` found a delivery that died halfway. See the error with the same code.
 - `candidates_cost`: best-of-n uses the quota of one run per candidate. Say so when you ask for the user's ok.
 - `default_ignored`: a default in the config could not be used.
 - `review_independence`: the reviewer is not from another known family.

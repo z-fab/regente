@@ -8,7 +8,7 @@ import { chooseSpec, insideClaudeCode } from "./executors.mjs";
 import { repoTop } from "./git.mjs";
 import { dirtySplit } from "./guard.mjs";
 import { loadTask } from "./input.mjs";
-import { budget, runningState, stopRun, weakProof } from "./lifecycle.mjs";
+import { blockedRun, budget, stopRun, weakProof } from "./lifecycle.mjs";
 import { fail, next, quote, step } from "./output.mjs";
 import { ensureDir, hash, readRun, repoKey, runsFor, validId, withLock, writeRun } from "./state.mjs";
 import { jobActive, jobsFor } from "./supervisor.mjs";
@@ -21,7 +21,8 @@ export function amend(opts) {
   return withLock(repo, () => {
     const run = readRun(repo, opts.run);
     if (!run.plan_id || !fs.existsSync(run.worktree)) return stopRun("new_plan_required", step.plan(), run);
-    if (runningState(run) === "active") return stopRun("run_still_running", step.wait(run.id), run);
+    const blocked = blockedRun(run);
+    if (blocked) return blocked;
     const paths = [...new Set([...run.allowed_paths, ...[opts["allow-path"] ?? []].flat()])];
     if (paths.length === run.allowed_paths.length) fail("invalid_arguments", "Give --allow-path with a new path.", { flag: "--allow-path" });
     checkTask({ brief: run.brief, allowed_paths: paths, acceptance: run.acceptance, ...(run.tests?.visible.length && { tests: { visible: run.tests.visible } }) });

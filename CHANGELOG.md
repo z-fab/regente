@@ -38,6 +38,14 @@
 - `dispatch.mjs` was split into modules.
 
 ### Fixed
+- `deliver` records its intention before it writes to the main checkout. A command that changes the run meanwhile stops the delivery before anything is applied, and one that died midway is recognized as delivered, cleared, or reported with its files (`delivery_incomplete`).
+- `deliver` checks the guard and the `--ack` again right before it applies, applies exactly what the criteria checked, and does not hold the repository during the setup and the criteria.
+- `cleanup` keeps a delivered worktree whose content is no longer in the main checkout nor in a commit (`delivery_lost`) and content that is only in the index (`staged_changes`). `cleanup --run` follows the same rule as `--merged`.
+- `cleanup` removes nothing through a worktree folder replaced by a link (`worktree_replaced`), and `cleanup --discard` works on a worktree with a broken `.git`. A failed preparation no longer runs `git worktree prune` on the whole repository.
+- Old `inplace` runs can only be shown and cleaned up.
+- Best-of-n accepts a single candidate (`group_already_accepted`), and the automatic refusal of the others does not cover work done after their verification.
+- The diff of a run that ended in `timeout`, `failed`, `limited`, `needs_auth` or `unavailable` can be verified, and `next_action` no longer suggests `run` when it would be refused.
+- `ack_required` keeps the `--notes` in the suggested command.
 - `cleanup --delete-branch` no longer deletes a branch with commits outside HEAD (`branch_unmerged`).
 - A diff that changes agent configuration no longer blocks acceptance with `risk: high`: the reviewer runs in a neutral directory.
 - Concurrent writes to a run no longer overwrite each other (`run_changed_since_snapshot`).
@@ -50,6 +58,7 @@
 - On Linux, a zombie process counts as ended.
 
 ### Security
+- In `deliver`, `setup.command` runs before the patch, so it no longer executes the executor's code outside the sandbox. `--setup-after-patch` brings the old order back, with the user's ok.
 - The criteria's sandbox cannot read Regente's state, other worktrees, other copies or the sources of hidden tests. On macOS, with hidden tests, it also closes shared memory, preferences, the clipboard and the process list.
 - The copies used by the criteria are in a private folder next to the state, and only the output of a round without hidden tests can reach the executor.
 - The process group of each criterion is killed at the end, even if Regente dies.
