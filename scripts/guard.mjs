@@ -126,7 +126,7 @@ export function guardStatus(run) {
   const linked = changes.filter((item) => item.id.startsWith("link\0"));
   const rest_hash = hashOf(changes.filter((item) => !linked.includes(item)));
   if (blocking.length) return { ok: false, worktree_trusted: true, reason: "main_in_scope", blocking, main_changes, ack_hash };
-  return { ok: true, worktree_trusted: true, blocking: [], main_changes, ack_hash, rest_hash, linked: linked.map((item) => item.label) };
+  return { ok: true, worktree_trusted: true, blocking: [], main_changes, ack_hash, rest_hash, linked };
 }
 
 // What changed outside the scope, for the coordinator to check before acceptance.

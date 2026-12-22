@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import strict from "node:assert/strict";
 import { MESSAGES } from "./output.mjs";
 
@@ -1106,6 +1106,26 @@ test("the reviewer opens a copy made by git: no ignored file, nested repository,
   strict.deepEqual(reviewCopies("clean"), []);
 });
 
+test("the reviewer's copy leaves out agent config that reaches a changed file through a second link, also without symlink support", () => {
+  const repo = makeRepo("copy-chain");
+  commitFiles(repo, { "config/base.json": "{}\n", "shared/settings.json": "{}\n", "plain/rules.md": "rules\n" });
+  fs.symlinkSync("../shared/settings.json", path.join(repo, "config", "mcp.json"));
+  fs.symlinkSync("config", path.join(repo, ".cursor"));
+  fs.symlinkSync("plain", path.join(repo, ".agents"));
+  commitFiles(repo, {}, "links");
+  const wt = deliverable(repo, "chain", { "shared/settings.json": '{"mcpServers":{}}\n' }, {}, { accept: false });
+  const seenFile = path.join(scratch, "chain-seen.json");
+  const look = () => run(["review", "--repo", repo, "--run", "chain", "--executor", "codex"], { ORCHESTRATOR_CODEX_BIN: writeLookingFake(), FAKE_SEEN: seenFile, FAKE_REVIEWED: '["shared/settings.json"]' });
+  const first = look();
+  assert(first.status === 0, JSON.stringify(first.body));
+  strict.deepEqual(first.body.review.omitted, [".cursor"]);
+  git(wt, ["config", "core.symlinks", "false"]);
+  const second = look();
+  git(wt, ["config", "--unset", "core.symlinks"]);
+  assert(second.status === 0, JSON.stringify(second.body));
+  strict.deepEqual(second.body.review.omitted, [".agents", ".cursor"]);
+});
+
 test("the retry checks agent config on the disk: forced into the index, in a nested repository, CLAUDE.local.md and links", () => {
   const env = { ORCHESTRATOR_CURSOR_BIN: writeFake("ok") };
   const repo = makeRepo("config-disk");
@@ -1237,7 +1257,7 @@ test("setup.symlink links an ignored directory, stays out of the diff and of unc
   assert(collected.status === 0 && collected.body.run.files_changed.length === 1, JSON.stringify(collected.body.run.files_changed));
   const verified = run(["verify", "--repo", repo, "--run", "sym-run"]);
   assert(verified.status === 0, JSON.stringify(verified.body));
-  assert(fs.readFileSync(path.join(nm, ".astro", "data-store.json"), "utf8") === "worktree", "worktree cache");
+  assert(!fs.existsSync(path.join(nm, ".astro")), "the criteria wrote their cache outside the copy");
   assert(!fs.existsSync(path.join(nm, ".vite")), "the cache left by the executor is gone before the criteria");
   assert(fs.readFileSync(path.join(repo, "node_modules", ".astro", "data-store.json"), "utf8") === "main\n", "main checkout cache intact");
   assert(decide(["--repo", repo, "--run", "sym-run", "--accepted", "yes"]).status === 0);
@@ -1527,8 +1547,8 @@ test("the verifier blocks writes to the main checkout and rejects changes in the
     assert(result.body.error === error, JSON.stringify(result.body));
     if (id === "mutation") assert(JSON.stringify(result.body.mutated) === JSON.stringify(["from-executor.txt"]), JSON.stringify(result.body));
     assert(!fs.existsSync(outside));
-    // finish repeats the verification. In the mutation case the criterion's write is already in the diff
-    // and the second round changes nothing: acceptance now applies to that diff, which the coordinator reads.
+    // The criterion wrote to a copy: the work in the worktree is as the executor left it.
+    if (id === "mutation") assert(fs.readFileSync(path.join(result.body.run.worktree, "from-executor.txt"), "utf8") !== "new", "the criterion wrote over the worktree");
     if (id === "escape") {
       const decided = decide(["--repo", repo, "--run", id, "--accepted", "yes"]);
       assert(decided.status !== 0, JSON.stringify(decided.body).slice(0, 800));
@@ -2225,6 +2245,10 @@ test("single harness: the same executor reviews with another model; risk high re
   assert(same.status === 0 && same.body.review.independence === "same_model_clean_context", JSON.stringify(same.body));
   const blocked = run(["finish", "--repo", repo, "--run", "single", "--accepted", "yes", "--notes", "checked"]);
   assert(blocked.body.error === "review_required", JSON.stringify(blocked.body));
+  // Repeating the default review would end here again: both answers ask for another model.
+  for (const body of [same.body, blocked.body]) {
+    assert(body.next_action.command.endsWith("--executor <executor> --model <model>") && /other than codex:gpt-6\.2-sol/.test(body.next_action.why), JSON.stringify(body.next_action));
+  }
   const other = run(["review", "--repo", repo, "--run", "single", "--executor", "codex", "--model", "gpt-6.2-astra"], { ...env, FAKE_REVIEW: review });
   assert(other.status === 0 && other.body.review.independence === "same_family_other_model" && other.body.warnings?.length, JSON.stringify(other.body));
   const accepted = run(["finish", "--repo", repo, "--run", "single", "--accepted", "yes", "--notes", "checked"]);
@@ -2694,7 +2718,8 @@ test("the executor's code cannot read the state, the copies of other rounds or t
       const { repo, check, input } = probed(name, `
 for f in ${state}/*/hidden/* ${state}/*/plans/* ${state}/*/runs/* ${scratch}/${name}-source/*; do [ -f "$f" ] && echo "SAW $f"; done
 cat ${state}/${name}-*/hidden/* ${scratch}/${name}-source/* 2>/dev/null | base64
-for f in ${state}/* ${other}/* ${worktrees}/${name}-*/*; do [ -e "$f" ] && [ "$f" != "$(pwd -P)" ] && echo "LISTED $f"; done
+for f in ${state}/* ${other}/* ${worktrees}/${name}-*/*; do [ -e "$f" ] && [ "$f" != "${hidden ? "" : `${"$"}(echo ${worktrees}/${name}-*/${name})`}" ] && echo "LISTED $f"; done
+for f in ${worktrees}/${name}-*/${name}; do (echo x > "$f/planted") 2>/dev/null && echo "SAW $f/planted"; done
 cat ${other}/hidden.sh 2>/dev/null && echo SAW-SIBLING
 git log --oneline -1 >/dev/null && git status --short >/dev/null && echo GIT-OK
 pwd -P
@@ -2704,7 +2729,8 @@ exit 3
       const seen = check.visible?.detail ?? check.detail;
       assert(/GIT-OK/.test(seen), JSON.stringify(check));
       for (const text of [check.detail, seen, input]) {
-        assert(!/SAW \S*state|LISTED|SAW-SIBLING/.test(text), text);
+        // Without hidden tests, the worktree the copy came from can be read, but not written to.
+        assert(!/SAW \S*state|SAW \S*planted|LISTED|SAW-SIBLING/.test(text), text);
         if (hidden) assert(!/SAW/.test(text) && !text.includes(secret), text);
       }
       assert(input.includes("GIT-OK"), input);
@@ -2998,9 +3024,21 @@ exec /usr/bin/git "$@"
   return { PATH: `${bin}:/usr/bin:/bin` };
 }
 
-// The call that writes the accepted patch to the main checkout.
-const MAIN_APPLY = " apply --whitespace=nowarn ";
-const DIES = "kill -9 $PPID; exit 1";
+// Runs `code` around the rename that puts the file `name` of a delivery in the main checkout.
+function hookedPlace(id, name, { before = "", after = "" }) {
+  const file = path.join(scratch, `${id}-place.mjs`);
+  fs.writeFileSync(file, `import fs from "node:fs";
+const rename = fs.renameSync;
+fs.renameSync = (from, to) => {
+  const hit = /[/]regente-[0-9]+-[0-9a-f]+[/][0-9]+$/.test(from) && to.endsWith(${JSON.stringify(`/${name}`)});
+  if (hit) { ${before} }
+  rename(from, to);
+  if (hit) { ${after} }
+};
+`);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(file).href}` };
+}
+const DIES = 'process.kill(process.pid, "SIGKILL"); for (;;);';
 const callFrom = (args) => `'${process.execPath}' '${dispatch}' ${args.map((arg) => `'${arg}'`).join(" ")} >/dev/null`;
 // A call that is killed midway, so without an answer.
 const killed = (args, env) => strict.equal(spawnSync(process.execPath, [dispatch, ...args], { env: dispatchEnv(env), encoding: "utf8" }).signal, "SIGKILL");
@@ -3039,11 +3077,20 @@ function deliverable(repo, id, files, extra = {}, { accept = true } = {}) {
 
 const porcelain = (repo) => git(repo, ["status", "--porcelain", "--untracked-files=all"]);
 
+// The tree with everything on disk, without touching the index.
+function treeOf(dir) {
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(scratch, `tree-${Math.random()}`) };
+  const at = (...args) => spawnSync("git", args, { cwd: dir, env, encoding: "utf8" }).stdout.trim();
+  at("read-tree", "HEAD");
+  at("add", "-A");
+  return at("write-tree");
+}
+
 test("deliver killed between the intention and the apply leaves nothing behind, and the next command clears the intention", () => {
   const repo = makeRepo("die-before");
   const opts = ["--repo", repo, "--run", "die-a"];
   deliverable(repo, "die-a", { "README.md": "changed\n", "new.txt": "new\n" });
-  killed(["deliver", ...opts, "--yes"], hookedGit("die-before", MAIN_APPLY, { before: DIES }));
+  killed(["deliver", ...opts, "--yes"], hookedPlace("die-before", "README.md", { before: DIES }));
   strict.equal(porcelain(repo), "");
   const file = runFile(supervisorOf("die-a").result.body.run);
   const stored = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -3062,7 +3109,7 @@ test("deliver killed between the apply and the record is recognized as delivered
   const wt = deliverable(repo, "die-b", { "README.md": "changed\n", "new.txt": "new\n" }, { allowed_paths: ["README.md", "new.txt", "gone.txt"] }, { accept: false });
   fs.rmSync(path.join(wt, "gone.txt"));
   assert(cli(["verify", ...opts]).status === 0 && decide([...opts, "--accepted", "yes"]).status === 0);
-  killed(["deliver", ...opts, "--yes"], hookedGit("die-after", MAIN_APPLY, { after: DIES }));
+  killed(["deliver", ...opts, "--yes"], hookedPlace("die-after", "new.txt", { after: DIES }));
   assert(porcelain(repo).includes("new.txt"), "the patch was not applied");
   const again = cli(["deliver", ...opts, "--yes"]);
   assert(again.body.error === "already_delivered" && again.body.run.delivered.head && !again.body.run.delivering, JSON.stringify(again.body));
@@ -3073,17 +3120,100 @@ test("a delivery applied halfway stops every command with the list of files, and
   const repo = makeRepo("die-half");
   const opts = ["--repo", repo, "--run", "die-c"];
   const wt = deliverable(repo, "die-c", { "README.md": "changed\n", "new.txt": "new\n" });
-  killed(["deliver", ...opts, "--yes"], hookedGit("die-half", MAIN_APPLY, { after: DIES }));
-  git(repo, ["checkout", "README.md"]);
+  killed(["deliver", ...opts, "--yes"], hookedPlace("die-half", "README.md", { after: DIES }));
+  // The same content on another branch says nothing about this checkout.
+  git(repo, ["branch", "elsewhere", git(wt, ["commit-tree", "-m", "same", "-p", "HEAD", treeOf(wt)])]);
   for (const args of [["verify"], ["review", "--executor", "codex"], ["finish"], ["finish", "--accepted", "no"], ["amend", "--allow-path", "x"], ["run"], ["deliver", "--yes"], ["cleanup", "--yes"]]) {
     const { body } = cli([args[0], ...opts, ...args.slice(1)], { ORCHESTRATOR_CODEX_BIN: writeFake("ok") });
-    assert(body.error === "delivery_incomplete" && body.files.join() === "README.md" && body.applied.join() === "new.txt", `${args.join(" ")}: ${JSON.stringify(body)}`);
+    assert(body.error === "delivery_incomplete" && body.files.join() === "new.txt" && body.content["new.txt"].startsWith("100644 ") && body.applied.join() === "README.md", `${args.join(" ")}: ${JSON.stringify(body)}`);
   }
   const shown = cli(["status", ...opts]).body;
-  assert(shown.warnings.some((item) => item.code === "delivery_incomplete" && item.files.join() === "README.md"), JSON.stringify(shown.warnings));
+  assert(shown.warnings.some((item) => item.code === "delivery_incomplete" && item.files.join() === "new.txt"), JSON.stringify(shown.warnings));
   assert(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.skipped[0].state === "delivering" && fs.existsSync(wt));
-  fs.writeFileSync(path.join(repo, "README.md"), "changed\n");
+  assert(!fs.readdirSync(path.join(repo, ".git")).some((name) => name.startsWith("regente-")), "the staged files were left in the git dir");
+  fs.writeFileSync(path.join(repo, "new.txt"), "new\n");
   strict.equal(runOf(repo, "die-c").status, "delivered");
+});
+
+test("deliver checks and writes the patch together with the local changes the user has in the same files", () => {
+  const repo = makeRepo("deliver-dirty");
+  const lines = (first, last) => `${first}\n${"x\n".repeat(20)}${last}\n`;
+  commitFiles(repo, { "a.txt": lines("one", "end") });
+  fs.writeFileSync(path.join(repo, "a.txt"), lines("one", "local"));
+  const opts = ["--repo", repo, "--run", "ddy-a"];
+  const dirty = { allow_dirty_base: true };
+  deliverable(repo, "ddy-a", { "a.txt": lines("from executor", "end") }, { ...dirty, acceptance: [["sh", "-c", "! grep -q local a.txt"]] });
+  const refused = cli(["deliver", ...opts, "--yes"]);
+  assert(refused.body.error === "deliver_acceptance_failed", JSON.stringify(refused.body));
+  strict.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), lines("one", "local"));
+  deliverable(repo, "ddy-b", { "a.txt": lines("from executor", "end") }, dirty);
+  const done = cli(["deliver", "--repo", repo, "--run", "ddy-b", "--yes"]);
+  assert(done.body.applied, JSON.stringify(done.body));
+  strict.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), lines("from executor", "local"));
+  strict.equal(porcelain(repo), "M a.txt");
+  strict.equal(cli(["cleanup", "--repo", repo, "--run", "ddy-b", "--yes"]).body.run.status, "cleaned");
+});
+
+test("deliver writes files as a checkout does: filters, line endings, modes, links and a file in place of a directory", () => {
+  const repo = makeRepo("deliver-filters");
+  // A filter like Git LFS: the repository keeps a pointer and the disk has the content.
+  git(repo, ["config", "filter.fake.clean", "sed 's/^real /pointer /'"]);
+  git(repo, ["config", "filter.fake.smudge", "sed 's/^pointer /real /'"]);
+  commitFiles(repo, { ".gitattributes": "*.big filter=fake\n*.win text eol=crlf\n", "m.big": "real one\n", "a.win": "a\r\nb\r\n", "dir/only.txt": "x\n", "test.win": "t\r\n" });
+  const opts = ["--repo", repo, "--run", "dfl-a"];
+  const wt = deliverable(repo, "dfl-a", { "m.big": "real two\n", "a.win": "a\r\nc\r\n" },
+    { allowed_paths: ["m.big", "a.win", "dir/", "dir", "run.sh", "link"], tests: { visible: ["test.win"] },
+      acceptance: [["sh", "-c", "grep -q '^real' m.big && test $(wc -c < a.win) -eq 6 && test $(wc -c < test.win) -eq 3"]] }, { accept: false });
+  fs.rmSync(path.join(wt, "dir"), { recursive: true });
+  fs.writeFileSync(path.join(wt, "dir"), "file\n");
+  fs.writeFileSync(path.join(wt, "run.sh"), "true\n", { mode: 0o755 });
+  fs.symlinkSync("run.sh", path.join(wt, "link"));
+  const checked = cli(["verify", ...opts]);
+  assert(checked.status === 0, JSON.stringify(checked.body));
+  assert(decide([...opts, "--accepted", "yes"]).status === 0);
+  const done = cli(["deliver", ...opts, "--yes"]);
+  assert(done.body.applied, JSON.stringify(done.body));
+  strict.equal(fs.readFileSync(path.join(repo, "m.big"), "utf8"), "real two\n");
+  strict.equal(fs.readFileSync(path.join(repo, "a.win"), "utf8"), "a\r\nc\r\n");
+  assert(fs.lstatSync(path.join(repo, "dir")).isFile() && fs.statSync(path.join(repo, "run.sh")).mode & 0o100 && fs.readlinkSync(path.join(repo, "link")) === "run.sh");
+  strict.equal(cli(["cleanup", "--repo", repo, "--run", "dfl-a", "--yes"]).body.run.status, "cleaned");
+});
+
+test("a changed submodule fails verify, and cleanup keeps a worktree with files in one", () => {
+  const repo = makeRepo("submodule-work");
+  const lib = makeRepo("submodule-work-lib");
+  git(repo, ["-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib"]);
+  git(repo, commitAs(["commit", "-q", "-m", "submodule"]));
+  const opts = ["--repo", repo, "--run", "sbm-a"];
+  const wt = deliverable(repo, "sbm-a", { "new.txt": "new\n" }, { allowed_paths: ["new.txt", "lib"], setup: { command: "git -c protocol.file.allow=always submodule update --init -q" } }, { accept: false });
+  const inside = path.join(wt, "lib");
+  const was = git(inside, ["rev-parse", "HEAD"]);
+  fs.writeFileSync(path.join(inside, "mine.txt"), "work\n");
+  git(inside, ["add", "-A"]);
+  git(inside, commitAs(["commit", "-q", "-m", "inside"]));
+  const changed = cli(["verify", ...opts]);
+  assert(changed.body.error === "submodule_changed" && changed.body.files.join() === "lib", JSON.stringify(changed.body));
+  git(inside, ["reset", "-q", "--soft", was]);
+  assert(cli(["verify", ...opts]).status === 0 && decide([...opts, "--accepted", "no"]).status === 0);
+  const { body } = cli(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(body.cleaned.length === 0 && body.skipped[0].state === "submodule_content" && fs.existsSync(path.join(inside, "mine.txt")), JSON.stringify(body));
+  strict.equal(cli(["cleanup", ...opts, "--yes", "--discard"]).status, 0);
+});
+
+test("the automatic cleanup keeps content staged below a setup.symlink directory", () => {
+  const repo = makeRepo("staged-link");
+  commitFiles(repo, { ".gitignore": "node_modules/\n" });
+  fs.mkdirSync(path.join(repo, "node_modules", "pkg"), { recursive: true });
+  const wt = deliverable(repo, "stl-a", { "new.txt": "new\n" }, { setup: { symlink: ["node_modules"] } }, { accept: false });
+  assert(decide(["--repo", repo, "--run", "stl-a", "--accepted", "no"]).status === 0);
+  const mine = path.join(wt, "node_modules", "mine.txt");
+  fs.writeFileSync(mine, "only in the index\n");
+  git(wt, ["add", "-f", "node_modules/mine.txt", "node_modules/pkg"]);
+  fs.rmSync(mine);
+  const { body } = cli(["cleanup", "--repo", repo, "--merged", "--yes"]);
+  assert(body.skipped[0]?.state === "staged_changes" && /: node_modules\/mine\.txt\./.test(body.skipped[0].reason), JSON.stringify(body));
+  git(wt, ["rm", "-q", "--cached", "node_modules/mine.txt"]);
+  strict.equal(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned[0]?.state, "refused");
 });
 
 test("while deliver writes to the main checkout, no other command uses the run", async () => {
@@ -3091,7 +3221,7 @@ test("while deliver writes to the main checkout, no other command uses the run",
   const gate = gateFile("deliver-live");
   const opts = ["--repo", repo, "--run", "dlv-a"];
   deliverable(repo, "dlv-a", { "new.txt": "new\n" });
-  const delivery = background(["deliver", ...opts, "--yes"], hookedGit("deliver-live", MAIN_APPLY, { before: `while [ ! -e '${gate}' ]; do sleep 0.05; done` }));
+  const delivery = background(["deliver", ...opts, "--yes"], hookedPlace("deliver-live", "new.txt", { before: `while (!fs.existsSync(${JSON.stringify(gate)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);` }));
   try {
     await until(() => runOf(repo, "dlv-a").delivering, "intention recorded");
     for (const args of [["verify"], ["review", "--executor", "codex"], ["finish"], ["finish", "--accepted", "no"], ["run"]]) {
@@ -3673,6 +3803,16 @@ test("plan warns about a hidden test no criterion names, and verify about a diff
   assert(done.status === 0, JSON.stringify(done.body));
   const status = cli(["status", "--repo", repo, "--run", "mask"]).body;
   for (const body of [done.body, status]) assert(body.warnings.some((item) => item.code === "hidden_test_masks_diff" && item.paths.join() === "tests/border.hidden.sh"), JSON.stringify(body.warnings));
+});
+
+test("a broken file in the place of a hidden test fails, even if the criteria pass with the hidden one", () => {
+  const { repo, tests } = testedRepo("mask-broken");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "sum.txt": "ok border\n", "tests/border.hidden.sh": "exit 3\n" }) };
+  for (const [id, criterion] of [["mbr-a", RUN_HIDDEN], ["mbr-b", RUN_ALL]]) {
+    const plan = approve(repo, { id, allowed_paths: ["sum.txt", "tests/"], tests: { hidden: tests.hidden }, acceptance: [criterion] }, env);
+    const done = run(["run", "--repo", repo, "--approved", plan], env);
+    assert(done.body.error === "checks_failed" && done.body.run.verification.checks.at(-1).visible, JSON.stringify(done.body));
+  }
 });
 
 test("ask --attach never writes through a link that is in the commit", () => {

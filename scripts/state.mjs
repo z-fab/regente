@@ -202,8 +202,18 @@ function processIdentity(pid) {
 
 export function processStamp(pid) {
   const start = processIdentity(pid);
-  return typeof start === "string" || Number.isFinite(start) ? crypto.createHash("sha256").update(String(start)).digest("hex").slice(0, 16) : null;
+  return typeof start === "string" || Number.isFinite(start) ? stampOf(start) : null;
 }
+
+// Up to 0.11 the stamp on Linux came from ps, whose second may vary by one: a process started by that version
+// is still alive after an update.
+function oldStamp(pid, stamp) {
+  if (process.platform !== "linux") return false;
+  const start = processStart(pid);
+  return [-1000, 0, 1000].some((gap) => stampOf(start + gap) === stamp);
+}
+
+const stampOf = (start) => crypto.createHash("sha256").update(String(start)).digest("hex").slice(0, 16);
 
 export const dispatcherStamp = processStamp(process.pid);
 
@@ -222,7 +232,7 @@ export function pidAlive(pid, stamp) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (stamp) {
     const live = processStamp(pid);
-    if (live && live !== stamp) return false;
+    if (live && live !== stamp && !oldStamp(pid, stamp)) return false;
   }
   try {
     process.kill(pid, 0);

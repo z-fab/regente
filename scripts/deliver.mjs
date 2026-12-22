@@ -1,11 +1,10 @@
-import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { feedbackChecks, runCriteria } from "./acceptance.mjs";
 import { sandboxFailed } from "./checks.mjs";
-import { boxDrift, checkoutTree, closeDelivery, deliveredRun, diskContent, dropDeliveryBox, patchOn } from "./delivery.mjs";
-import { gitEnv, repoTop, runGit } from "./git.mjs";
+import { boxDrift, checkoutTree, closeDelivery, deliveredRun, differing, dropDeliveryBox, obstructed, patchOn, placeFiles, stageFiles, stagingDir } from "./delivery.mjs";
+import { repoTop, runGit } from "./git.mjs";
 import { ackRequired, guardFailed, guardStatus, snapshot, snapshotDiff } from "./guard.mjs";
 import { assertFlag } from "./input.mjs";
 import { AFTER_DELIVERY, blockedRun, deliveryProblem, pending, retrySteps, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
@@ -15,7 +14,7 @@ import { onExit } from "./process.mjs";
 import { dispatcherStamp, ensureDir, openBoxes, readRun, updateRun, withLock, writeRun } from "./state.mjs";
 import {
   assertLinkFile, assertSetupCommand, boundTo, computeDiffHash, linkDestination, makeLayeredLink, resolveSha, runLinks,
-  runSetup, SAFE_GIT
+  runSetup
 } from "./workspace.mjs";
 
 // Delivery of the accepted patch to the main checkout.
@@ -34,7 +33,7 @@ function linkBox(run, box) {
 
 // deliver: only for an accepted run. In a disposable worktree at the current HEAD of the main checkout, runs
 // the plan setup.command, puts the accepted patch on top and runs, in the sandbox, the acceptance criteria;
-// if they pass, applies the patch to the main checkout, without commit or stage. The coordinator commits.
+// if they pass, copies the files they ran on to the main checkout, without commit or stage. The coordinator commits.
 // Without --yes, it only shows. The setup and the criteria may take long: they hold only the delivery lock,
 // and the rest of the repository goes on.
 export function deliver(opts) {
@@ -75,9 +74,9 @@ function deliverRun(repo, opts) {
     if (!saved) return changedMeanwhile(run);
     return { code: 8, body: { error, head, ...body, next_action: [...retrySteps(run, "The executor receives what failed on the current HEAD of the repository."), ...more], run: saved } };
   };
-  const made = patchOn(repo, head, diff.patch);
+  const made = patchOn(repo, head, diff.patch, diff.paths);
   if (made.conflict) {
-    return failed("deliver_conflict", { detail: made.conflict, message: "The accepted patch does not apply cleanly to the current HEAD of the main checkout. Nothing was applied." });
+    return failed("deliver_conflict", { detail: made.conflict, message: "The accepted patch does not apply cleanly to the current HEAD of the main checkout, with the local changes it has in the same files. Nothing was applied." });
   }
   const files = Object.keys(made.content);
   const outside = files.filter((file) => !diff.paths.includes(file));
@@ -110,14 +109,15 @@ function deliverRun(repo, opts) {
       const end = guardStatus(run);
       if (end.ok && end.rest_hash === start.rest_hash && end.ack_hash !== start.ack_hash) {
         acknowledged = end.ack_hash;
-        setupWrote = end.linked;
+        // Only the directories that changed during the setup, not those already acknowledged.
+        setupWrote = end.linked.filter((item) => !start.linked.some((other) => other.id === item.id)).map((item) => item.label);
       }
     }
     // What the setup did to tracked files does not count: the criteria check the tree that is delivered.
     if (!afterPatch) checkoutTree(box, gitDir, made.tree);
     const drift = boxDrift(box, gitDir, made);
     if (drift.length) return stop("deliver_setup_changed_files", { files: drift, next_action: step.deliver(run.id, "Runs setup.command before the patch, or repeats after the setup stops changing files.") });
-    const { checks, mutated } = runCriteria(run, box, { gitDir, ref: head });
+    const { checks, mutated } = runCriteria(run, box, { gitDir, ref: head, paths: files });
     if (checks.some(sandboxFailed)) {
       return stop("verification_unavailable", { message: `${MESSAGES.verification_unavailable} Nothing was applied.`, checks, next_action: step.deliver(run.id, "Repeats the delivery, with the missing permission.") });
     }
@@ -129,7 +129,7 @@ function deliverRun(repo, opts) {
     const delivered = { diff_hash: diff.diff_hash, head, patch_hash: crypto.createHash("sha256").update(made.patch).digest("hex"), files: diff.files_changed,
       checks: checks.map(({ argv, exit_code, duration_ms }) => ({ argv, exit_code, duration_ms })), at: new Date().toISOString(), after: made.content,
       ...(setupWrote ? { setup_wrote: setupWrote } : {}) };
-    return withLock(repo, () => integrate(repo, run, { box, head, acknowledged, patch: made.patch, delivered }));
+    return withLock(repo, () => integrate(repo, run, { box, head, acknowledged, before: made.before, delivered }));
   } finally {
     unregister();
     drop();
@@ -141,34 +141,45 @@ const changedMeanwhile = (run) => stopRun("run_changed_since_snapshot", step.sta
 // Final step, under the repository lock: checks again what may have changed during the criteria, records the
 // intention, applies and records the result. The run must still be the one read at the start: a refusal, a
 // review or a verification made meanwhile stops the delivery before it touches the main checkout.
-function integrate(repo, run, { box, head, acknowledged, patch, delivered }) {
+function integrate(repo, run, { box, head, acknowledged, before, delivered }) {
   if (computeDiffHash(run).diff_hash !== delivered.diff_hash) return stopRun("diff_changed_since_acceptance", step.verify(run.id), run);
   if (resolveSha(repo, "HEAD") !== head) return stopRun("deliver_conflict", step.deliver(run.id, "Repeats the delivery on the new HEAD."), run, "The HEAD of the main checkout changed during the delivery. Nothing was applied.");
   const guard = guardStatus(run);
   if (!guard.ok) return guardFailed(run, guard);
   const unknown = ackRequired(run, guard, acknowledged, run.verdict.notes);
   if (unknown) return unknown;
-  const apply = (...args) => {
-    const result = spawnSync("git", [...SAFE_GIT, "apply", ...args, "--whitespace=nowarn", "-"], { cwd: repo, env: gitEnv(), input: patch, encoding: "utf8" });
-    return result.status === 0 ? null : { head, detail: `${result.stderr || ""}${result.stdout || ""}`.trim().slice(-2000) || String(result.error || "") };
-  };
-  // Empty when HEAD already has the whole change.
-  const refused = patch.length ? apply("--check") : null;
-  if (refused) {
-    return { code: 8, body: { error: "deliver_conflict", ...refused, message: "The main checkout has local changes in the patch paths. Nothing was applied: show them to the user.",
+  // Nothing to write when HEAD already has the whole change.
+  const { after } = delivered;
+  const taken = obstructed(repo, before, after);
+  if (taken.length) {
+    return { code: 8, body: { error: "deliver_conflict", head, files: taken, message: "The files in the list changed in the main checkout during the delivery, or something else is in their place. Nothing was applied: show them to the user.",
       next_action: step.deliver(run.id, "Repeats the delivery after the local changes are resolved."), run } };
   }
-  const intent = saveRunSnapshot(repo, run, { ...run, delivering: { pid: process.pid, stamp: dispatcherStamp, box, before: diskContent(repo, Object.keys(delivered.after)), ...delivered } });
-  if (!intent) return changedMeanwhile(run);
-  const broken = patch.length ? apply() : null;
-  if (broken) {
-    const closed = closeDelivery(intent);
-    if (!closed) return { code: 8, body: { ...deliveryProblem({ ...intent, delivering: { ...intent.delivering, pid: 0 } }).body, ...broken, run: intent } };
-    if (closed.status !== "delivered") {
-      return { code: 8, body: { error: "deliver_conflict", ...broken, message: "git apply failed in the main checkout and wrote nothing.", next_action: step.deliver(run.id, "Repeats the delivery after the cause in detail is resolved."), run: writeRun(repo, closed) } };
+  const staging = stagingDir(repo);
+  const drop = () => fs.rmSync(staging, { recursive: true, force: true });
+  const unregister = onExit(drop);
+  try {
+    const intent = saveRunSnapshot(repo, run, { ...run, delivering: { pid: process.pid, stamp: dispatcherStamp, box, staging, before, ...delivered } });
+    if (!intent) return changedMeanwhile(run);
+    let broken = null;
+    try {
+      stageFiles(box, staging, after);
+      placeFiles(repo, staging, after);
+    } catch (error) {
+      broken = error.message;
     }
+    if (broken || differing(repo, after).length) {
+      const closed = closeDelivery(intent);
+      if (!closed) return { code: 8, body: { ...deliveryProblem({ ...intent, delivering: { ...intent.delivering, pid: 0 } }).body, head, ...(broken ? { detail: broken } : {}), run: intent } };
+      if (closed.status !== "delivered") {
+        return { code: 8, body: { error: "deliver_conflict", head, detail: broken, message: "The files could not be written to the main checkout, and none was.", next_action: step.deliver(run.id, "Repeats the delivery after the cause in detail is resolved."), run: writeRun(repo, closed) } };
+      }
+    }
+  } finally {
+    unregister();
+    drop();
   }
   const saved = updateRun(repo, run.id, deliveredRun);
-  const { after, ...shown } = delivered;
+  const { after: written, ...shown } = delivered;
   return { code: 0, body: { applied: true, delivered: shown, run: { id: saved.id, status: saved.status }, next_action: step.cleanup(saved.id, AFTER_DELIVERY) } };
 }

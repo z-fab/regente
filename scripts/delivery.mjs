@@ -83,33 +83,48 @@ export function differing(top, content) {
   return files.filter((file) => (content[file] ? changed.has(file) : onDisk(top, file)));
 }
 
-// Paths whose content in the map is neither on disk, nor in HEAD, nor in a commit made after `since` on
-// HEAD or on a branch of the user.
-export function lost(top, content, since) {
-  const left = differing(top, content);
-  if (!left.length) return left;
-  const head = new Map(git(top, ["ls-tree", "-r", "-z", "HEAD"]).split("\0").filter(Boolean).map((line) => {
+function treeContent(top, ref) {
+  return new Map(git(top, ["ls-tree", "-r", "-z", ref]).split("\0").filter(Boolean).map((line) => {
     const [meta, file] = line.split("\t");
     const [mode, , blob] = meta.split(" ");
     return [file, `${mode} ${blob}`];
   }));
-  const commits = git(top, ["rev-list", "HEAD", "--exclude=regente/*", "--branches", "--not", since]);
+}
+
+// Paths whose content in the map is neither on disk, nor in HEAD, nor in a commit made after `since` on
+// HEAD or, with `branches`, on a branch of the user.
+export function lost(top, content, since, { branches = true } = {}) {
+  const left = differing(top, content);
+  if (!left.length) return left;
+  const head = treeContent(top, "HEAD");
+  const commits = git(top, ["rev-list", "HEAD", ...(branches ? ["--exclude=regente/*", "--branches"] : []), "--not", since]);
   const committed = new Set(!commits ? [] : rawEntries(git(top, ["diff-tree", "--stdin", "-r", "-m", "--root", "--raw", "-z", "--no-renames", "--no-abbrev", "--no-commit-id"], { input: commits }))
     .map(([file, item]) => `${item}\t${file}`));
   return left.filter((file) => (head.get(file) ?? null) !== content[file] && !committed.has(`${content[file]}\t${file}`));
 }
 
 // The accepted patch on top of `head`, computed by git alone, without a worktree: nothing the setup or
-// the criteria write can enter it. Returns the resulting tree, the patch and the content of its paths.
-export function patchOn(repo, head, patch) {
+// the criteria write can enter it. The local changes the user has in its paths (allow_dirty_base) are part
+// of what it goes on top of: the criteria check the files as they will be. Returns the resulting tree, the
+// patch, the content of its paths and what they have now.
+export function patchOn(repo, head, patch, paths) {
+  const committed = treeContent(repo, head);
+  const local = differing(repo, Object.fromEntries(paths.map((file) => [file, committed.get(file) ?? null])));
+  const kept = Object.entries(diskContent(repo, local));
   return withIndex((env) => {
     git(repo, ["read-tree", head], { env });
+    for (const [file] of kept) git(repo, ["update-index", "--force-remove", "--", file], { env });
+    git(repo, ["update-index", "-z", "--index-info"], { env, input: kept.filter(([, item]) => item).map(([file, item]) => `${item}\t${file}\0`).join("") });
+    const start = git(repo, ["write-tree"], { env }).trim();
     const applied = spawnSync("git", [...SAFE_GIT, "apply", "--cached", "--3way", "--whitespace=nowarn", "-"], { cwd: repo, env: gitEnv(env), input: patch, encoding: "utf8", maxBuffer: MAX_BUFFER });
     if (applied.status !== 0) return { conflict: `${applied.stderr || ""}${applied.stdout || ""}`.trim().slice(-2000) || gitFailure(["apply"], applied) };
+    const content = Object.fromEntries(rawEntries(git(repo, ["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", start], { env })));
+    const now = treeContent(repo, start);
     return {
       tree: git(repo, ["write-tree"], { env }).trim(),
-      patch: git(repo, ["diff-index", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", head], { env, encoding: "buffer" }),
-      content: Object.fromEntries(rawEntries(git(repo, ["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", head], { env }))),
+      patch: git(repo, ["diff-index", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", start], { env, encoding: "buffer" }),
+      content,
+      before: Object.fromEntries(Object.keys(content).map((file) => [file, now.get(file) ?? null])),
     };
   });
 }
@@ -128,6 +143,82 @@ export function boxDrift(box, gitDir, { tree, content }) {
   return [...new Set([...modified(box, options, process.env), ...Object.keys(content).filter((file) => !content[file] && onDisk(box, file))])].sort();
 }
 
+// Paths of the main checkout where the delivered files cannot go: changed since the patch was computed,
+// below a link or a file that stays, or taken by a directory that would not be empty.
+export function obstructed(top, before, after) {
+  const removed = (file) => file in after && !after[file];
+  const empties = (dir) => fs.readdirSync(path.join(top, dir), { withFileTypes: true })
+    .every((item) => (item.isDirectory() ? empties(`${dir}/${item.name}`) : removed(`${dir}/${item.name}`)));
+  const blocked = Object.keys(after).filter((file) => after[file]).filter((file) => {
+    const parts = file.split("/");
+    for (let i = 1; i <= parts.length; i += 1) {
+      const at = parts.slice(0, i).join("/");
+      const stat = fs.lstatSync(path.join(top, at), { throwIfNoEntry: false });
+      if (!stat) return false;
+      if (i === parts.length) return stat.isDirectory() && !empties(at);
+      if (!stat.isDirectory()) return !removed(at);
+    }
+    return false;
+  });
+  return [...new Set([...differing(top, before), ...blocked])].sort();
+}
+
+// Where the delivered files wait before they enter the main checkout: in its git dir, so on its disk.
+export function stagingDir(repo) {
+  return path.join(git(repo, ["rev-parse", "--absolute-git-dir"]).trim(), `regente-${process.pid}-${crypto.randomBytes(3).toString("hex")}`);
+}
+
+// Copies to `staging` the files as they are in the disposable worktree, with the filters git applied there
+// (Git LFS, line endings): the same bytes the criteria read.
+export function stageFiles(box, staging, after) {
+  fs.mkdirSync(staging);
+  Object.keys(after).forEach((file, i) => {
+    if (!after[file]) return;
+    const from = path.join(box, file);
+    if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), path.join(staging, String(i)));
+    else fs.copyFileSync(from, path.join(staging, String(i)), fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+  });
+}
+
+// Writes the delivery to the main checkout, one rename per file, in this process: if it dies, nothing goes
+// on writing.
+export function placeFiles(top, staging, after) {
+  const files = Object.keys(after);
+  for (const file of files.filter((item) => !after[item])) {
+    if (!onDisk(top, file)) continue;
+    fs.unlinkSync(path.join(top, file));
+    for (let dir = path.dirname(file); dir !== "."; dir = path.dirname(dir)) {
+      try { fs.rmdirSync(path.join(top, dir)); } catch { break; } // Not empty.
+    }
+  }
+  files.forEach((file, i) => {
+    if (!after[file]) return;
+    const dest = path.join(top, file);
+    // Empty directories left where a file goes.
+    if (fs.lstatSync(dest, { throwIfNoEntry: false })?.isDirectory()) removeEmpty(dest);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    moveFile(path.join(staging, String(i)), dest);
+  });
+}
+
+function moveFile(from, dest) {
+  try {
+    fs.renameSync(from, dest);
+  } catch (error) {
+    if (error.code !== "EXDEV") throw error;
+    // The git dir is on another disk: the copy still enters whole, by a rename next to its place.
+    const near = `${dest}.regente-${crypto.randomBytes(3).toString("hex")}`;
+    if (fs.lstatSync(from).isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from), near);
+    else fs.copyFileSync(from, near, fs.constants.COPYFILE_EXCL);
+    fs.renameSync(near, dest);
+  }
+}
+
+function removeEmpty(dir) {
+  for (const name of fs.readdirSync(dir)) removeEmpty(path.join(dir, name));
+  fs.rmdirSync(dir);
+}
+
 export function dropDeliveryBox(repo, box) {
   removeWorktreeDir(repo, box);
   dropBox(box);
@@ -141,7 +232,7 @@ export function deliveryState(run) {
 }
 
 export function deliveredRun(run) {
-  const { pid, stamp, box, before, ...delivered } = run.delivering;
+  const { pid, stamp, box, staging, before, ...delivered } = run.delivering;
   return { ...run, status: "delivered", termination: "delivered", delivered, delivering: undefined, deliver_failure: undefined };
 }
 
@@ -152,14 +243,17 @@ export function closeDelivery(run) {
   const { before, after, head } = run.delivering;
   if (!differing(top, after).length) return deliveredRun(run);
   if (!differing(top, before).length) return { ...run, delivering: undefined };
-  // Committed and edited again after the process died: the commits hold the whole delivery.
-  return lost(top, after, head).length ? null : deliveredRun(run);
+  // Committed and edited again after the process died: the commits of this checkout hold the whole delivery.
+  // Another branch with the same content proves nothing about it.
+  return lost(top, after, head, { branches: false }).length ? null : deliveredRun(run);
 }
 
-// Files of a half-written delivery: `files` do not have the delivered content; `applied` do.
+// Files of a half-written delivery: `files` do not have the delivered content, which is in `content`
+// ("<mode> <blob>", or null when the delivery removes the file); `applied` do.
 export function partialDelivery(run) {
-  const files = differing(repoTop(run.repo), run.delivering.after);
-  return { files, applied: Object.keys(run.delivering.after).filter((file) => !files.includes(file)) };
+  const { after } = run.delivering;
+  const files = differing(repoTop(run.repo), after);
+  return { files, content: Object.fromEntries(files.map((file) => [file, after[file]])), applied: Object.keys(after).filter((file) => !files.includes(file)) };
 }
 
 // Closes the delivery of a process that died, when the disk leaves no doubt. Runs, with settle, at the
@@ -170,6 +264,7 @@ export function settleDelivery(repo, id) {
     const run = readRun(repo, id);
     if (deliveryState(run) !== "stopped") return;
     dropDeliveryBox(repo, run.delivering.box);
+    if (run.delivering.staging) fs.rmSync(run.delivering.staging, { recursive: true, force: true });
     const closed = closeDelivery(run);
     if (closed) writeRun(repo, closed);
   });

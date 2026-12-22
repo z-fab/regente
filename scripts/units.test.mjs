@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -8,7 +9,7 @@ import { after, test } from "node:test";
 import { spawnSync } from "node:child_process";
 import { uncitedHidden } from "./acceptance.mjs";
 import { checkSandbox, isolated } from "./checks.mjs";
-import { processStamp, startTicks } from "./state.mjs";
+import { pidAlive, processStamp, processStart, startTicks } from "./state.mjs";
 import { killSupervised } from "./supervisor.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrors, schemaErrorsFromFile } from "./report.mjs";
@@ -158,6 +159,12 @@ test("on Linux, the stamp of a process comes from /proc and is confirmed without
     child.kill("SIGKILL");
   }
   assert.equal(processStamp(2 ** 22 + 1), null);
+});
+
+test("on Linux, a process recorded by a version that took the stamp from ps is still alive", { skip: process.platform !== "linux" && "Linux only" }, () => {
+  const old = (start) => crypto.createHash("sha256").update(String(start)).digest("hex").slice(0, 16);
+  assert.equal(pidAlive(process.pid, old(processStart(process.pid))), true);
+  assert.equal(pidAlive(process.pid, old(processStart(process.pid) - 60000)), false);
 });
 
 test("a live process gets a signal only when its stamp confirms who it is", async () => {

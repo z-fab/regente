@@ -323,9 +323,11 @@ export function computeDiffHash(run, { withPatch = false, withSize = false } = {
     // Mode and blob of each path at the end of the diff: shows what changed between two computations.
     const paths = [];
     const blobs = {};
+    const submodules = [];
     for (let i = 0; i + 1 < raw.length; i += 2) {
       if (!raw[i].startsWith(":")) continue;
-      const [, mode, , blob] = raw[i].slice(1).split(" ");
+      const [was, mode, , blob] = raw[i].slice(1).split(" ");
+      if (was === "160000" || mode === "160000") submodules.push(raw[i + 1]);
       paths.push(raw[i + 1]);
       blobs[raw[i + 1]] = `${mode} ${blob}`;
     }
@@ -334,6 +336,7 @@ export function computeDiffHash(run, { withPatch = false, withSize = false } = {
       files_changed: names.split("\n").map((line) => line.trim()).filter(Boolean),
       paths,
       blobs,
+      submodules,
       ...(withPatch ? { patch: diff } : {}),
       // Added and removed lines; a binary counts as one.
       ...(withSize ? { lines: worktreeGit(run, ["diff", "--cached", "--numstat", base], { env }).split("\n").filter(Boolean)

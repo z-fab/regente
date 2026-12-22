@@ -49,15 +49,31 @@ function isIntegratedInHead(top, ref) {
 // Content staged in the worktree that is not on disk: the diff does not show it, and it would be lost.
 function stagedOnly(run, blobs) {
   const parts = worktreeGit(run, ["diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev", run.base_sha]).split("\0");
-  const links = runLinks(run).map((link) => link.rel);
+  // The links of setup.symlink, if someone staged them: only a link to where prepare pointed it.
+  const ours = (file, mode, blob) => mode === "120000" && runLinks(run).some((link) => {
+    const below = path.posix.relative(link.rel, file);
+    if (below.startsWith("..") || (below && !link.layered)) return false;
+    return worktreeGit(run, ["cat-file", "blob", blob]) === path.join(link.target, below);
+  });
   const found = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
     const [, mode, , blob, state] = parts[i].slice(1).split(" ");
     const file = parts[i + 1];
-    if ((mode === "000000" && state !== "U") || links.some((rel) => file === rel || file.startsWith(`${rel}/`))) continue;
+    if ((mode === "000000" && state !== "U") || ours(file, mode, blob)) continue;
     if (blobs[file] !== `${mode} ${blob}`) found.push(file);
   }
   return found;
+}
+
+// Submodules and nested repositories with something inside. Local changes, commits and stashes in there do not
+// show in the diff, and running git in a repository the executor could write to is not safe: only the user knows.
+function filledSubmodules(run, blobs) {
+  const base = worktreeGit(run, ["ls-tree", "-r", "-z", run.base_sha]).split("\0").filter((line) => line.startsWith("160000 ")).map((line) => line.slice(line.indexOf("\t") + 1));
+  const now = Object.keys(blobs).filter((file) => blobs[file].startsWith("160000 "));
+  return [...new Set([...base, ...now])].filter((file) => {
+    const full = path.join(run.worktree, file);
+    return fs.lstatSync(full, { throwIfNoEntry: false })?.isDirectory() && fs.readdirSync(full).length > 0;
+  });
 }
 
 const named = (files) => `${files.slice(0, 5).join(", ")}${files.length > 5 ? ` and ${files.length - 5} more` : ""}`;
@@ -72,6 +88,8 @@ function settledState(top, run) {
   if (diff_hash !== (delivered ? run.delivered?.diff_hash : run.verdict.diff_hash)) return null;
   const staged = stagedOnly(run, blobs);
   if (staged.length) return { state: "staged_changes", safe_to_clean: false, reason: `The worktree index has content that is not on disk: ${named(staged)}.` };
+  const filled = filledSubmodules(run, blobs);
+  if (filled.length) return { state: "submodule_content", safe_to_clean: false, reason: `The worktree has submodules or nested repositories with files, and Regente does not check for work in them: ${named(filled)}.` };
   if (!delivered) return { state: "refused", safe_to_clean: true, reason: "Refused in finish; the worktree has not changed since." };
   // Runs delivered by an older version did not record the content: the diff of the worktree gives it.
   const content = run.delivered.after || Object.fromEntries(Object.entries(blobs).map(([file, item]) => [file, item.startsWith("000000") ? null : item]));

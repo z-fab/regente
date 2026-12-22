@@ -96,21 +96,22 @@ const WATCHED = 'caller=$1; shift; (while kill -0 "$caller"; do sleep 1; done; k
 
 // The commands come from the approved plan and run without an implicit shell. If the system isolation is
 // not available, no validation gets a free pass. The executor's code runs here: `closed` lists the
-// directories and files it cannot read (only `cwd` and `tmp` are reopened inside them). With `hidden`, also
+// directories and files it cannot read (only `cwd` and `tmp` are reopened inside them, and `source`, the
+// directory `cwd` is a copy of, only to read: what was installed there may point to itself by absolute path). With `hidden`, also
 // closes what could carry a hidden test from its round to the next attempt: shared memory, preferences and
 // the pasteboard outlive the process; the process list and signals would reveal one that escaped the group
 // (setsid). On Linux the namespaces already separate all this and nothing outlives the round.
-export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform = process.platform }) {
+export function isolated(argv, { cwd, tmp, source, closed = [], hidden = false, platform = process.platform }) {
   if (platform === "darwin") {
     const rule = (kind, dirs) => dirs.map((dir) => ` (${kind} ${JSON.stringify(dir)})`).join("");
     // Resolving the real path of cwd needs a stat of the directories above it, but not their listing.
     const above = [];
-    for (const open of [cwd, tmp]) {
+    for (const open of [cwd, tmp, ...(source ? [source] : [])]) {
       for (let dir = path.dirname(open); closed.some((item) => within(dir, item)); dir = path.dirname(dir)) above.push(dir);
     }
     const policy = "(version 1)(allow default)(deny network*)(deny job-creation)(deny lsopen)(deny appleevent-send)" +
       `(deny file-write*)(allow file-write*${rule("subpath", [cwd, tmp])} (literal "/dev/null"))(deny file-write*${rule("subpath", [path.join(cwd, ".git")])})` +
-      (closed.length ? `(deny file-read*${rule("subpath", closed)})(allow file-read*${rule("subpath", [cwd, tmp])})` : "") +
+      (closed.length ? `(deny file-read*${rule("subpath", closed)})(allow file-read*${rule("subpath", [cwd, tmp, ...(source ? [source] : [])])})` : "") +
       (above.length ? `(allow file-read-metadata${rule("literal", above)})` : "") +
       (hidden ? "(deny ipc-posix-shm-write*)(deny ipc-sysv*)(deny user-preference-write)(deny mach-lookup (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.sysmond\"))" +
         "(deny process-info*)(allow process-info* (target self))(deny signal)(allow signal (target same-sandbox))(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))" : "");
@@ -118,7 +119,7 @@ export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform
   }
   if (platform === "linux") {
     const hide = closed.flatMap((item) => (fs.statSync(item).isDirectory() ? ["--tmpfs", item] : ["--ro-bind", "/dev/null", item]));
-    return ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", ...hide,
+    return ["bwrap", "--die-with-parent", "--unshare-all", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", ...hide, ...(source ? ["--ro-bind", source, source] : []),
       "--bind", cwd, cwd, "--ro-bind", path.join(cwd, ".git"), path.join(cwd, ".git"), "--bind", tmp, tmp, "--chdir", cwd, "--", ...argv];
   }
   fail("verification_unavailable", "Isolated verification is not available on this system.", { exit: 8 });
@@ -173,14 +174,14 @@ export function killWholeGroup(pid) {
 }
 
 // Stops at the first criterion that fails; with `all`, runs every one.
-export function runChecks(run, { all = false } = {}) {
+export function runChecks(run, { all = false, source } = {}) {
   const cwd = fs.realpathSync(run.worktree);
   // In the run directory: if it dies midway, the temporary directory goes away with the copies.
   const tmp = fs.mkdtempSync(path.join(openBoxes(run.repo, run.id), "check-"));
   const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, CI: "true", LANG: process.env.LANG };
   const timeout = checkTimeoutSec() * 1000;
   const checks = [];
-  const box = { cwd, tmp, closed: closedPaths(run), hidden: Boolean(run.tests?.hidden?.length) };
+  const box = { cwd, tmp, ...(source && !run.tests?.hidden?.length ? { source: fs.realpathSync(source) } : {}), closed: closedPaths(run), hidden: Boolean(run.tests?.hidden?.length) };
   try {
     for (const argv of run.acceptance) {
       const [bin, ...args] = isolated(argv, box);

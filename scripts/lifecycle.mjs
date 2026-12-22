@@ -35,7 +35,7 @@ export function diffWarnings(run) {
   return [...(authored ? [{ code: "acceptance_authored_by_executor", paths: authored,
     message: `The executor created ${authored.join(", ")}, cited in the acceptance criteria: ${weakProof(run.risk)}` }] : []),
   ...(masked ? [{ code: "hidden_test_masks_diff", paths: masked,
-    message: `The diff touches ${masked.join(", ")}, where a hidden test goes: the criteria ran with the hidden test in its place, so the version the diff delivers was not checked. Read it before you accept.` }] : [])];
+    message: `The diff touches ${masked.join(", ")}, where a hidden test goes: the criteria ran with the hidden test in its place, and what the diff delivers there only by the round without it. Read it before you accept.` }] : [])];
 }
 
 // All the warnings of a run: those from prepare and those about the diff.
@@ -98,7 +98,7 @@ export function deliveryProblem(run) {
   if (state === "active") return stopRun("delivery_in_progress", step.status(run.id, "Shows whether the delivery finished."), run);
   if (state !== "stopped") return null;
   return { code: 8, body: { error: "delivery_incomplete", ...partialDelivery(run), run, next_action: [
-    step.status(run.id, "First show files and applied to the user. Once files have the delivered content (as in the run worktree), or applied are back to what they were, this command closes the delivery."),
+    step.status(run.id, "First show files and applied to the user. Once files have the delivered content (content gives the mode and blob of each one: git cat-file --filters --path=<file> <blob>), or applied are back to what they were, this command closes the delivery."),
     step.discard(run.id)] } };
 }
 
@@ -148,6 +148,10 @@ export function pending(run, diff, stage) {
       acceptance_tampered: [...undo, next(`amend --run ${run.id} ${tampered.files.map((file) => `--allow-path ${quote(file)}`).join(" ")}`, "If the change is legitimate, proposes adding the exact path to the scope.")] }[tampered.error];
     return { code: 8, body: { ...tampered, next_action, run } };
   }
+  if (diff.submodules?.length) {
+    return { code: 8, body: { error: "submodule_changed", message: MESSAGES.submodule_changed, files: diff.submodules, run,
+      next_action: asNext(retrySteps(run, "The executor receives the list in files to undo the change.")) } };
+  }
   const scope = scopeError(run, diff.paths);
   if (scope === "empty_diff") return stopRun(scope, retryNext(run), run);
   if (scope) {
@@ -163,7 +167,7 @@ export function pending(run, diff, stage) {
     const minimum = run.risk === "high" ? "same_family_other_model" : "same_model_clean_context";
     if (!latest?.valid || latest.coverage?.status !== "complete" || !boundTo(latest, run, diff) ||
         INDEPENDENCE.indexOf(reviewLevel(run, latest)) < INDEPENDENCE.indexOf(minimum)) {
-      return stopRun("review_required", step.review(run.id), run);
+      return independenceProblem(run, latest, diff) || stopRun("review_required", step.review(run.id), run);
     }
     if (latest.findings && stage === "verdict" && !run.review_notes?.trim()) {
       return stopRun("review_findings", next(`finish --run ${run.id} --accepted yes --notes '<decision on each finding>'`, "Accepts with the explanation of the last review findings."), run);
@@ -174,6 +178,14 @@ export function pending(run, diff, stage) {
 
 function reviewLevel(run, review) {
   return review.independence ?? independence(run, review);
+}
+
+// A complete review that risk high does not accept, because the model that made the change did it. The default
+// reviewer would be the same again: the next step asks for another one.
+export function independenceProblem(run, review, diff) {
+  if (run.risk !== "high" || !review?.valid || !boundTo(review, run, diff) || reviewLevel(run, review) !== "same_model_clean_context") return null;
+  return stopRun("review_required", next(`review --run ${run.id} --executor <executor> --model <model>`, `Repeats the review with a model other than ${review.executor}:${review.model || "default"}, preferably of another family. doctor lists the available ones.`), run,
+    `The complete review came from the model that made the change (${review.executor}:${review.model || "default"}), and risk high needs another one.`);
 }
 
 // Warning when the review required by risk high is not from another family.

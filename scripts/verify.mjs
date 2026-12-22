@@ -1,7 +1,6 @@
-import fs from "node:fs";
 import path from "node:path";
-import { authoredCriteria, maskedByHidden, runCriteria, storeTests, uncitedHidden } from "./acceptance.mjs";
-import { checkTask, checkTimeoutSec, overlapsScope, runChecks, sandboxFailed } from "./checks.mjs";
+import { authoredCriteria, lstat, maskedByHidden, runCriteria, storeTests, uncitedHidden } from "./acceptance.mjs";
+import { checkTask, checkTimeoutSec, overlapsScope, sandboxFailed } from "./checks.mjs";
 import { guardFailed, guardStatus, mainChangesNote, statusBeforeGuard } from "./guard.mjs";
 import { blockedRun, diffWarnings, independenceWarning, interruptedRun, pending, retryNext, runningState, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
 import { fail, step } from "./output.mjs";
@@ -63,7 +62,7 @@ function attachTests(repo, run, fromId) {
   if (blocked) return blocked;
   const diff = computeDiffHash(from);
   if (!from.verification?.passed || !boundTo(from.verification, from, diff)) return stopRun("tests_run_not_verified", step.verify(from.id), from);
-  const files = diff.paths.filter((file) => fs.lstatSync(path.join(from.worktree, file), { throwIfNoEntry: false })?.isFile());
+  const files = diff.paths.filter((file) => lstat(path.join(from.worktree, file))?.isFile());
   if (!files.length) fail("no_test_files", `Run ${from.id} has no test files in its diff.`);
   const visible = run.tests?.visible || [];
   const contract = { brief: run.brief, allowed_paths: run.allowed_paths, acceptance: run.acceptance,
@@ -104,14 +103,14 @@ function verifyRun(opts) {
   const problem = pending(run, diff, "verify");
   if (problem) {
     const { error, files, message } = problem.body;
-    if (!["empty_diff", "outside_scope", "hidden_test_leaked", "tests_tampered", "acceptance_tampered"].includes(error)) return problem;
+    if (!["empty_diff", "outside_scope", "hidden_test_leaked", "tests_tampered", "acceptance_tampered", "submodule_changed"].includes(error)) return problem;
     const failed = saveRunSnapshot(repo, run, { ...run, status: "failed", rejected: files && error !== "outside_scope" ? { error, files, message } : undefined });
     return failed ? { ...problem, body: { ...problem.body, run: failed } } : stopRun("run_changed_since_snapshot", step.verify(run.id));
   }
   resetLinkCaches(run);
-  // With coordinator tests, the acceptance criteria run in a copy: in the worktree, the tests and the traces
-  // they leave (cache, report) would be visible to the next attempt.
-  const { checks, mutated: boxed } = run.tests ? runCriteria(run, run.worktree, { gitDir: trustedGitDir(run) }) : { checks: runChecks(run), mutated: [] };
+  // The acceptance criteria run in a copy: in the worktree, they could write over work that only exists there,
+  // and the coordinator tests and their traces (cache, report) would be visible to the next attempt.
+  const { checks, mutated: boxed } = runCriteria(run, run.worktree, { gitDir: trustedGitDir(run), paths: diff.paths });
   const after = computeDiffHash(run);
   const guardAfter = guardStatus(run);
   const changed = boxed.length > 0 || after.diff_hash !== diff.diff_hash || !guardAfter.ok;

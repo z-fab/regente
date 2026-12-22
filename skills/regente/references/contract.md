@@ -60,7 +60,9 @@ An unknown field is an error.
 - A diff with an exact copy of a hidden test fails with `hidden_test_leaked`.
 - The note of `finish --accepted no --notes` goes to the executor. Regente removes the names of the hidden tests and their lines of 8 characters or more. This is best effort: shorter lines and your own description of what they check go through.
 
-With `tests`, the criteria run in a disposable copy with your tests on top. The delivered patch never contains the hidden ones.
+The criteria always run in a disposable copy of the worktree, with your tests on top: what they write never reaches the worktree. Without hidden tests, they can also read the original worktree, for an environment installed there with absolute paths, but not write to it. The delivered patch never contains the hidden tests.
+
+If the diff has a file in the place of a hidden test, every criterion must also pass without the hidden tests, because that file is delivered.
 
 ### How hidden tests are isolated
 
@@ -112,14 +114,14 @@ If a run stops with partial work, keep the diff and ask the user before changing
 
 ## Delivery
 
-`deliver` only works on an accepted run whose diff did not change. Without `--yes` it only lists the files. With `--yes`, in a disposable worktree at the current HEAD, it runs `setup.command` again, puts the patch on top and runs the criteria. Only then does it check the guard again and apply the same patch to the main checkout, with no commit and no staging. New commits in the main checkout are fine as long as you acknowledged them and the patch still applies. Other runs can go on during the setup and the criteria.
+`deliver` only works on an accepted run whose diff did not change. Without `--yes` it only lists the files. With `--yes`, in a disposable worktree at the current HEAD, it runs `setup.command` again, puts the patch on top and runs the criteria. Only then does it check the guard again and copy the files the criteria ran on to the main checkout, with no commit and no staging. If the user has local changes in the same files (`allow_dirty_base`), the criteria run with them included, and they stay. New commits in the main checkout are fine as long as you acknowledged them and the patch still applies. Other runs can go on during the setup and the criteria.
 
 The setup runs before the patch because it is outside the sandbox: the executor's code does not run there. If the criteria need the setup to see the patch, such as new dependencies, `deliver_acceptance_failed` suggests `deliver --yes --setup-after-patch`. That runs code from the executor outside the sandbox: show the user the files in the diff that control the installation and wait for their ok.
 
 If Regente dies while it writes to the main checkout, the next command that takes the run compares the files on disk: with everything written the run becomes `delivered`, with nothing written it stays accepted, and in between it stops with `delivery_incomplete`.
 
-If a check fails, nothing is applied: `deliver_conflict` (the patch does not apply), `deliver_setup_failed`, `deliver_setup_changed_files` or `deliver_acceptance_failed`.
+If a check fails, nothing is applied: `deliver_conflict` (the patch does not apply, or the files changed meanwhile), `deliver_setup_failed`, `deliver_setup_changed_files` or `deliver_acceptance_failed`.
 
 ## Cleanup
 
-`cleanup --merged --yes`, and `cleanup --run <id> --yes` without `--discard`, only remove a worktree with nothing to lose. A delivered one counts only while the delivered content is in the main checkout or in a commit; otherwise its state is `delivery_lost`. Content that is only in the worktree's index gives `staged_changes`, and a commit on a detached HEAD gives `unmerged`. These need `--discard`, with the user's ok.
+`cleanup --merged --yes`, and `cleanup --run <id> --yes` without `--discard`, only remove a worktree with nothing to lose. A delivered one counts only while the delivered content is in the main checkout or in a commit; otherwise its state is `delivery_lost`. Content that is only in the worktree's index gives `staged_changes`, a submodule or nested repository with files gives `submodule_content` (Regente does not look for work inside it), and a commit on a detached HEAD gives `unmerged`. These need `--discard`, with the user's ok.

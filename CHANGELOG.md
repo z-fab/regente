@@ -38,6 +38,12 @@
 - `dispatch.mjs` was split into modules.
 
 ### Fixed
+- `deliver` copies to the main checkout the files the criteria ran on, instead of running `git apply` there. Git LFS and converted line endings work, local changes in the same files are checked together with the patch, and nothing goes on writing if Regente dies.
+- The criteria always run in a disposable copy, so they no longer write over work that exists only in the worktree.
+- A diff that changes a submodule fails with `submodule_changed` instead of being reported as delivered. `cleanup` keeps a worktree with files in a submodule (`submodule_content`).
+- A file in the place of a hidden test must pass the criteria without it too.
+- Replacing a folder with a file no longer breaks `verify`.
+- A review by the model that made the change, with `risk: high`, suggests another model instead of the same review again.
 - `deliver` records its intention before it writes to the main checkout. A command that changes the run meanwhile stops the delivery before anything is applied, and one that died midway is recognized as delivered, cleared, or reported with its files (`delivery_incomplete`).
 - `deliver` checks the guard and the `--ack` again right before it applies, applies exactly what the criteria checked, and does not hold the repository during the setup and the criteria.
 - `cleanup` keeps a delivered worktree whose content is no longer in the main checkout nor in a commit (`delivery_lost`) and content that is only in the index (`staged_changes`). `cleanup --run` follows the same rule as `--merged`.

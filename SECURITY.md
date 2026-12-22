@@ -12,7 +12,7 @@ Report it privately from the **Security** tab of [z-fab/regente](https://github.
 ## What it does about it
 
 - Each executor works in its own worktree, with the sandbox of its own CLI where there is one.
-- Acceptance criteria run in `sandbox-exec` (macOS) or `bubblewrap` (Linux): no network, writes only to a disposable copy, and no access to Regente's state or to other worktrees. If the sandbox is not available, verification fails.
+- Acceptance criteria run in `sandbox-exec` (macOS) or `bubblewrap` (Linux): no network, writes only to a disposable copy, and no access to Regente's state or to other worktrees. Without hidden tests, they can read the worktree the copy came from. If the sandbox is not available, verification fails.
 - Verification, review and acceptance are bound to the exact plan, base commit and diff.
 - A guard blocks the flow when the main checkout changes inside the scope of the task or when the worktree's git data changes.
 - Delivery applies only the accepted patch, after you say yes. Regente never commits, merges or pushes to your branches.

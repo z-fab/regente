@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { inScope, overlapsScope, relative, runChecks, sandboxFailed } from "./checks.mjs";
-import { MAX_BUFFER, gitEnv, gitFailure, runGit } from "./git.mjs";
+import { MAX_BUFFER, gitEnv, gitFailure, repoTop, runGit } from "./git.mjs";
 import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
 import { dropBox, openBoxes, repoKey } from "./state.mjs";
@@ -15,7 +15,15 @@ import { dropBox, openBoxes, repoKey } from "./state.mjs";
 const LIMIT = 5 * 1024 * 1024;
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const lstat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+// Nothing there: also when a file took the place of a directory on the way.
+export function lstat(file) {
+  try {
+    return fs.lstatSync(file, { throwIfNoEntry: false });
+  } catch (error) {
+    if (error.code === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
 
 // Content of a path: a file by its hash, a link by its target.
 export function contentHash(top, file) {
@@ -273,8 +281,10 @@ function makeBox(run, source, ref, withHidden) {
     if (run.tests?.visible.length) {
       for (const [file, { mode, blob }] of baseTree(run.repo, ref)) {
         if (!mode.startsWith("100") || !run.tests.visible.some((item) => (item.endsWith("/") ? file.startsWith(item) : file === item))) continue;
-        const show = spawnSync("git", ["cat-file", "blob", blob], { cwd: run.repo, env: gitEnv(), maxBuffer: MAX_BUFFER });
-        if (show.status !== 0) fail("git_failed", gitFailure(["cat-file", "blob", blob], show));
+        // As a checkout would write it (line endings, Git LFS), with the attributes of the main checkout.
+        const args = ["cat-file", "--filters", `--path=${file}`, blob];
+        const show = spawnSync("git", args, { cwd: repoTop(run.repo), env: gitEnv(), maxBuffer: MAX_BUFFER });
+        if (show.status !== 0) fail("git_failed", gitFailure(args, show));
         place(box, file, show.stdout, mode === "100755");
       }
     }
@@ -299,8 +309,10 @@ function fingerprint(run, box, gitDir) {
 // Runs the acceptance criteria in a disposable copy of `source`, with the coordinator tests on top. With
 // hidden tests, the criteria that do not name them run first in a copy without them, and only that output
 // may go to the executor: nothing left by the hidden round reaches it. If a criterion fails only with them,
-// the hidden test is the cause. `all` is the baseline, without feedback. `mutated` lists what the criteria changed.
-export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = false }) {
+// the hidden test is the cause. If `paths`, those of the diff, include a file in the place of a hidden test,
+// every criterion runs first without the hidden ones and must pass: that file is delivered too. `all` is the
+// baseline, without feedback. `mutated` lists what the criteria changed.
+export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = false, paths = [] }) {
   const inBox = (withHidden, work) => {
     const box = makeBox(run, source, ref, withHidden);
     try {
@@ -309,18 +321,24 @@ export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = fal
       dropBox(box);
     }
   };
-  const open = !all && hiddenOf(run).length ? run.acceptance.filter((argv) => !citesHidden(run, argv)) : [];
-  const plain = open.length ? inBox(false, (target) => runChecks({ ...target, acceptance: open })) : [];
+  const replaced = !all && maskedByHidden(run, paths).some((file) => lstat(path.join(source, file)));
+  const open = !all && hiddenOf(run).length ? run.acceptance.filter((argv) => replaced || !citesHidden(run, argv)) : [];
+  const plain = open.length ? inBox(false, (target) => runChecks({ ...target, acceptance: open }, { source })) : [];
   const { checks, mutated } = inBox(true, (target, box) => {
     const before = fingerprint(run, box, gitDir);
-    const done = runChecks(target, { all });
+    const done = runChecks(target, { all, source });
     const after = fingerprint(run, box, gitDir);
     return { checks: done, mutated: [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).sort() };
   });
   const failed = checks.find((check) => check.exit_code !== 0);
-  if (all || !failed || !hiddenOf(run).length || sandboxFailed(failed)) return { checks, mutated };
   const seen = plain.at(-1);
-  const position = (argv) => run.acceptance.findIndex((item) => JSON.stringify(item) === JSON.stringify(argv));
+  const sameArgv = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (replaced && !failed && seen.exit_code !== 0) {
+    const shown = { argv: seen.argv, exit_code: seen.exit_code, detail: seen.detail };
+    return { checks: checks.map((check) => (sameArgv(check.argv, seen.argv) ? { ...seen, visible: shown } : check)), mutated };
+  }
+  if (all || !failed || !hiddenOf(run).length || sandboxFailed(failed)) return { checks, mutated };
+  const position = (argv) => run.acceptance.findIndex((item) => sameArgv(item, argv));
   if (!citesHidden(run, failed.argv) && seen.exit_code !== 0 && !sandboxFailed(seen) && position(seen.argv) <= position(failed.argv)) {
     failed.visible = { argv: seen.argv, exit_code: seen.exit_code, detail: seen.detail };
   } else {

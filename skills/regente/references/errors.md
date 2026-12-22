@@ -112,6 +112,7 @@ Every command prints one JSON object to stdout.
 | `tests_run_not_verified`, `no_test_files` | Fix the run passed in `--with-tests-from`. |
 | `checks_failed` | Read `run.verification.checks` and retry. |
 | `acceptance_timeout` | Fix what blocks the criterion, or split it. |
+| `submodule_changed` | The diff changes a submodule or adds a nested repository (`files`). `deliver` does not write those: retry so the executor undoes it, and update the submodule by hand. |
 | `verification_mutated` | The criteria wrote to `mutated` or `main_changed`. Change the test. |
 | `verification_unavailable` | Ask for the permission the sandbox lacked and repeat. |
 
@@ -148,7 +149,7 @@ Every command prints one JSON object to stdout.
 | `deliver_setup_changed_files` | The setup changed the tracked `files`, so the criteria would not check what is delivered. Deliver without `--setup-after-patch`, or fix the setup. |
 | `deliver_outside_accepted` | The patch would change `files`, which are not in the accepted diff. Show it to the user. |
 | `delivery_in_progress` | Another process is writing this run to the main checkout. Wait and try again. |
-| `delivery_incomplete` | A delivery died halfway: `applied` have the delivered content, `files` do not. Show both to the user. Complete `files` from the run worktree, or undo `applied`, and run `status`: it closes the delivery. `cleanup --discard` gives up on it and leaves the main checkout as it is. |
+| `delivery_incomplete` | A delivery died halfway: `applied` have the delivered content, `files` do not. Show both to the user. Complete `files` with what `content` gives (`git cat-file --filters --path=<file> <blob>`), or undo `applied`, and run `status`: it closes the delivery. `cleanup --discard` gives up on it and leaves the main checkout as it is. |
 | `worktree_removed` | The run was already closed. |
 | `discard_required` | Read `message` and `state`: something in the worktree would be lost. Show it. Discard only with the user's ok. |
 | `branch_unmerged` | Show the commits of `branch`. Discard only with the user's ok. |

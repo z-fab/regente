@@ -77,6 +77,7 @@ export const MESSAGES = {
   hidden_test_leaked: "The diff has a copy of a hidden test: the executor read it. Show it to the user and discard the run.",
   tests_tampered: "The diff touches coordinator tests (tests.visible), which are read-only.",
   acceptance_tampered: "The diff changes or removes base files cited in the acceptance criteria that allowed_paths does not list by exact path.",
+  submodule_changed: "The diff changes a submodule or adds a nested repository, which deliver does not write to the main checkout.",
   hidden_test_changed: "The hidden test kept in the state changed. Create a new plan.",
   hidden_test_conflict: "The run in --with-tests-from writes in the path of a hidden test from the plan or from another run, which is never replaced.",
   tests_run_not_verified: "The run that wrote the tests has not been verified yet.",
