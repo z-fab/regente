@@ -104,7 +104,7 @@ Cada comando responde um JSON no stdout.
 | `empty_diff` | O executor não mudou nada. Repita. |
 | `outside_scope` | Tire `files` do diff ou proponha `amend`. |
 | `tests_tampered` | Repita: o executor recebe a lista para desfazer. |
-| `acceptance_tampered` | O diff alterou ou removeu um arquivo da base citado num critério. Repita ou, se a mudança é legítima, `amend` com o caminho exato. Arquivo criado numa pasta permitida não causa este erro. |
+| `acceptance_tampered` | O diff alterou ou removeu um arquivo da base citado num critério, ou trocou um link, submódulo ou arquivo que está no caminho dele. Repita ou, se a mudança é legítima, `amend` com o caminho exato. Arquivo criado numa pasta permitida não causa este erro, só o aviso `acceptance_authored_by_executor`. |
 | `hidden_test_leaked` | Mostre ao usuário e descarte. |
 | `hidden_test_changed` | Faça um plano novo. |
 | `tests_run_not_verified`, `no_test_files` | Corrija a execução passada em `--with-tests-from`. |
@@ -161,6 +161,8 @@ Vêm em `warnings` e não mudam o resultado.
 - `hidden_tests_readable`: a CLI em `executor` não impede a leitura do estado, onde ficam os testes ocultos. Apague os `source` depois do `plan`; se o sigilo for essencial, use o Claude pela CLI.
 - `hidden_test_in_checkout`: o `source` está no checkout principal. Tire-o de lá antes do `run`.
 - `acceptance_file_not_listed`: um critério cita um arquivo da base coberto só pela pasta. Se o executor deve alterá-lo, liste o caminho exato em `allowed_paths`.
+- `acceptance_file_missing`: um critério cita um arquivo que a base não tem, numa pasta que o executor pode escrever. Se ele o criar, a prova é mais fraca; em `risk: high`, prefira `tests.hidden` ou `tests.visible`.
+- `acceptance_authored_by_executor`: o executor criou os arquivos de `paths`, citados nos critérios. Leia-os antes de aceitar; em `risk: high`, prefira um plano novo com `tests.hidden` ou `tests.visible`.
 - `acceptance_passes_on_base`: o critério já passa sem a mudança e não prova que a tarefa foi feita.
 - `scope_overlap`: outra execução aberta mexe nos mesmos caminhos.
 - `submodules_missing`, `submodules_empty`: a worktree vem sem os submódulos. Se a tarefa precisar deles, inicialize-os no `setup.command`.

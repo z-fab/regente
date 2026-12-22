@@ -4,8 +4,9 @@
 
 ### Sigilo dos testes ocultos
 - A sandbox dos critérios nega a leitura de todo o estado do Regente, das outras worktrees do repositório, das cópias de outras rodadas e dos `source` dos ocultos. Antes, o código do executor podia ler o teste oculto ali e imprimi-lo na saída que volta para ele.
-- As cópias descartáveis dos critérios e do `deliver` saem do estado e ficam em `regente-<uid>`, na pasta temporária do sistema.
-- Com ocultos, a sandbox do macOS fecha também memória compartilhada, preferências, área de transferência e a lista de processos entre a rodada com eles e a sem eles. Os critérios não abrem mais apps nem criam jobs do launchd.
+- As cópias descartáveis dos critérios e do `deliver`, com o `TMPDIR` deles, saem do estado e ficam numa pasta irmã (`<estado>-boxes`), que os executores não escrevem por padrão. Um link no lugar da pasta é recusado, e o Claude pela CLI não a lê nem escreve.
+- Com ocultos, a rodada sem eles, cuja saída vai ao executor, roda antes da rodada com eles. Ao fim de cada critério, o grupo de processos dele é encerrado, e também se o Regente morrer no meio.
+- Com ocultos, a sandbox do macOS fecha também memória compartilhada, preferências, área de transferência e a lista de processos entre uma tentativa e a próxima. Os critérios não abrem mais apps nem criam jobs do launchd.
 - O `plan` avisa `hidden_tests_readable` quando a CLI do executor não impede a leitura do estado. `references/errors.md` ganhou a lista de avisos.
 
 ### Contrato de saída
@@ -19,7 +20,8 @@
 
 ### Testes do coordenador e best-of-n
 - Contrato ganha `tests.visible` (na base, só leitura: diff que os toca reprova com `tests_tampered`) e `tests.hidden` (copiados para o estado no `plan`, com hash). O executor não recebe os ocultos na worktree, no prompt nem no feedback. Com `tests`, `verify` e `deliver` rodam os critérios numa cópia descartável, com os testes por cima; o patch nunca os leva. Diff com cópia de um oculto reprova com `hidden_test_leaked`.
-- Diff que altera ou remove um arquivo da base citado num critério reprova com `acceptance_tampered`, a menos que `allowed_paths` o liste pelo caminho exato; o `plan` avisa com `acceptance_file_not_listed`.
+- Diff que altera ou remove um arquivo da base citado num critério reprova com `acceptance_tampered`, a menos que `allowed_paths` o liste pelo caminho exato; o `plan` avisa com `acceptance_file_not_listed`. Vale também para o link, submódulo ou arquivo da base que está no caminho citado.
+- Arquivo citado num critério e criado pelo executor gera aviso: `acceptance_file_missing` no `plan`, `acceptance_authored_by_executor` no `verify`, `wait` e `status`.
 - Linha de base: antes do executor, os critérios rodam sobre a base (`baseline`), e os que já passam saem em `acceptance_passes_on_base`.
 - `verify --with-tests-from <run>` usa como ocultos os testes escritos por outra execução verificada.
 - Best-of-n: `candidates` (2 ou 3) no lugar de `executor` e `model` sobe uma execução por candidato, no mesmo `task_key`. `status --group` e `wait --group` acompanham e devolvem o `ranking`; aceitar um candidato recusa os demais.

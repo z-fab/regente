@@ -11,14 +11,14 @@ import { fileURLToPath } from "node:url";
 import { origin, familyOf, independence, INDEPENDENCE, cursorModelId, agyModelId, modelsOf, validModel, EXECUTORS, LEVELS } from "./models.mjs";
 import { loadConfig, forbidden, parseSpec, globalFile, writeConfig, readConfigFile, REPO_FILE } from "./config.mjs";
 import { checkTask, runChecks, checkTimeoutSec, scopeError, reviewRequired, inScope, overlapsScope, sandboxFailed } from "./checks.mjs";
-import { contentHash, storeTests, runCriteria, tamperError, protectedCriteria, criterionName, criteriaLines, feedbackChecks, redact } from "./acceptance.mjs";
+import { contentHash, storeTests, runCriteria, tamperError, protectedCriteria, authoredCriteria, missingCriteria, criterionName, criteriaLines, feedbackChecks, redact } from "./acceptance.mjs";
 import { rankCandidates } from "./group.mjs";
 import { isSecret } from "./secrets.mjs";
 import { parseReport, schemaErrorsFromFile } from "./report.mjs";
 import { MAX_BUFFER, gitFailure, gitEnv, runGit, gitOk, repoTop } from "./git.mjs";
 import { MESSAGES, commandsFor, complete, errorResult, fail, next, quote, step } from "./output.mjs";
 import { stateRoot, repoKey, ensureDir, validId, readText, sleepMs, runPath, readRun, writeRun, updateRun, runsFor,
-  processStamp, dispatcherStamp, pidAlive, acquireLock, withLock, runWorktreesDir, scratchRoot, boxesDir, dropBox, dropBoxes } from "./state.mjs";
+  processStamp, dispatcherStamp, pidAlive, acquireLock, withLock, runWorktreesDir, scratchRoot, openBoxes, dropBox, dropBoxes } from "./state.mjs";
 import { readJob, writeJob, dropJob, jobsFor, withJobLock, jobActive, jobDead, spawnSupervisor, killSupervised } from "./supervisor.mjs";
 
 const activeChildren = new Set();
@@ -852,10 +852,10 @@ function insideClaudeCode() {
 const CLAUDE_MODELS = new Set(["haiku", "sonnet", "opus", "fable"]);
 // Sandbox ligada, comando fora dela proibido, e nenhum hook: o executor não roda nada fora
 // da sandbox, nem por configuração do repositório.
-// denyRead fecha pastas às ferramentas de arquivo e aos comandos da sandbox.
-const claudeSettings = (denyRead) => JSON.stringify({
-  sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, ...(denyRead.length && { filesystem: { denyRead } }) },
-  ...(denyRead.length && { permissions: { deny: denyRead.map((dir) => `Read(/${dir}/**)`) } }),
+// `closed` fecha pastas, para ler e escrever, às ferramentas de arquivo e aos comandos da sandbox.
+const claudeSettings = (closed) => JSON.stringify({
+  sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, ...(closed.length && { filesystem: { denyRead: closed, denyWrite: closed } }) },
+  ...(closed.length && { permissions: { deny: closed.flatMap((dir) => [`Read(/${dir}/**)`, `Edit(/${dir}/**)`]) } }),
   disableAllHooks: true,
 });
 
@@ -866,14 +866,14 @@ function claudeSchema(file) {
   return JSON.stringify(schema);
 }
 
-function claudeArgs({ prompt, model, effort, mode, schema, appendSystem, addDirs = [], denyRead = [], persist = false, resume = null }) {
+function claudeArgs({ prompt, model, effort, mode, schema, appendSystem, addDirs = [], closed = [], persist = false, resume = null }) {
   return [
     "-p", prompt,
     ...(model ? ["--model", model] : []),
     ...(effort ? ["--effort", effort] : []),
     "--permission-mode", mode,
     "--permission-prompts", "none",
-    "--settings", claudeSettings(denyRead),
+    "--settings", claudeSettings(closed),
     "--setting-sources", "project",
     "--strict-mcp-config",
     // Só a execução guarda a sessão, para a próxima tentativa poder retomá-la.
@@ -1075,8 +1075,8 @@ function commandFor(run, session = sessionToResume(run)) {
         appendSystem: loadRole("build"),
         addDirs: run.context_dir ? [run.context_dir] : [],
         // O estado do repositório guarda os testes ocultos, os planos e as saídas dos critérios; a raiz
-        // temporária, as cópias com os ocultos (outro candidato pode estar em verificação).
-        denyRead: [fs.realpathSync(repoKey(run.repo).dir), scratchRoot()],
+        // das cópias, as que têm os ocultos (outro candidato pode estar em verificação).
+        closed: [fs.realpathSync(repoKey(run.repo).dir), scratchRoot()],
         persist: true,
         resume: session,
       }),
@@ -1390,7 +1390,7 @@ function plan(opts) {
   const warnings = [...configWarnings, ...(tests?.warnings || []),
     ...(submodules.length ? [{ code: "submodules_missing", paths: submodules, message: `O repositório tem submódulos (${submodules.join(", ")}): a worktree vem sem eles. Se a tarefa precisar desse código, use setup.command com git submodule update --init.` }] : []),
     ...(tests?.tests.hidden.length ? hiddenReadable(choices.map(({ spec }) => spec.executor)) : []),
-    ...scopeOverlaps(repo, task.allowed_paths), ...unlistedCriteria(repo, base, task),
+    ...scopeOverlaps(repo, task.allowed_paths), ...unlistedCriteria(repo, base, task), ...missingFiles(repo, base, task),
     ...(candidates ? [{ code: "candidates_cost", message: `Best-of-n: ${candidates.length} executores fazem a mesma tarefa, com ${candidates.length} vezes a cota de uma execução. Diga isso ao pedir o ok.` }] : [])];
   const describe = ({ spec, why }) => ({ executor: spec.executor, model: spec.model ?? "padrão da CLI", effort: spec.effort ?? "padrão da CLI", why, family: spec.family });
   const review_required = reviewRequired(task, task.allowed_paths);
@@ -1415,6 +1415,28 @@ function unlistedCriteria(repo, base, task) {
   const paths = protectedCriteria(repo, base, task);
   return paths.length ? [{ code: "acceptance_file_not_listed", paths,
     message: `Os critérios citam ${paths.join(", ")}, que allowed_paths cobre só pela pasta: se o executor alterar ou remover um deles, o verify reprova. Se ele deve mudar o arquivo, liste o caminho exato.` }] : [];
+}
+
+const weakProof = (risk) => `essa prova é mais fraca, porque quem fez a mudança escreveu também o que a confere.${risk === "high" ? " Com risk high, prefira testes seus em tests.hidden ou tests.visible, num plano novo." : ""}`;
+
+// Critério que cita um arquivo que ainda não existe e que o executor pode criar.
+function missingFiles(repo, base, task) {
+  const paths = missingCriteria(repo, base, task);
+  return paths.length ? [{ code: "acceptance_file_missing", paths,
+    message: `Os critérios citam ${paths.join(", ")}, que não existe na base. Se o executor criar, ${weakProof(task.risk)}` }] : [];
+}
+
+// Avisos de uma execução: os da preparação e o dos arquivos dos critérios que o executor criou, que
+// vale para o diff da última verificação.
+function authoredWarnings(run) {
+  const paths = run?.verification?.authored;
+  return paths ? [{ code: "acceptance_authored_by_executor", paths,
+    message: `O executor criou ${paths.join(", ")}, citado nos critérios: ${weakProof(run.risk)}` }] : [];
+}
+
+function runWarnings(run) {
+  const warnings = [...(run?.warnings || []), ...authoredWarnings(run)];
+  return warnings.length ? { warnings } : {};
 }
 
 // Caminhos dos submódulos declarados no .gitmodules da pasta (vazio sem submódulos).
@@ -1968,6 +1990,12 @@ function attachTests(repo, run, fromId) {
 }
 
 function verify(opts) {
+  const result = verifyRun(opts);
+  const warnings = [...(result.body.warnings || []), ...authoredWarnings(result.body.run)];
+  return warnings.length ? { ...result, body: { ...result.body, warnings } } : result;
+}
+
+function verifyRun(opts) {
   const repo = path.resolve(opts.repo || process.cwd());
   const initial = readRun(repo, opts.run);
   if (runningState(initial) === "active") return stopRun("run_still_running", step.wait(initial.id), initial);
@@ -1994,7 +2022,9 @@ function verify(opts) {
   const guardAfter = guardStatus(run);
   const changed = boxed.length > 0 || after.diff_hash !== diff.diff_hash || !guardAfter.ok;
   const passed = !changed && checks.every(check => check.exit_code === 0);
-  const verification = { plan_id: run.plan_id, base_sha: run.base_sha, diff_hash: diff.diff_hash, passed, checks, at: new Date().toISOString() };
+  const authored = authoredCriteria(run, diff.paths);
+  const verification = { plan_id: run.plan_id, base_sha: run.base_sha, diff_hash: diff.diff_hash, passed, checks,
+    ...(authored.length ? { authored } : {}), at: new Date().toISOString() };
   // Sem sandbox não houve verificação: o status continua o da execução.
   const unavailable = !changed && checks.some(sandboxFailed);
   const saved = saveRunSnapshot(repo, run, { ...run, status: passed ? "verified" : unavailable ? run.status : "failed", feedback: undefined, rejected: undefined, verification, verdict: null });
@@ -2254,7 +2284,7 @@ function groupStatus(repo, group) {
   const runs = members.map(({ id, job, run, state }) => ({ run: id, executor: run?.executor, model: run?.model,
     status: state === "running" ? "running" : run?.status ?? job?.result?.body.run?.status ?? "failed",
     ...(state === "running" && job ? { phase: job.phase } : {}), ...(run?.termination ? { termination: run.termination } : {}),
-    ...(run?.warnings ? { warnings: run.warnings } : {}), ...(run?.verdict ? { accepted: run.verdict.accepted } : {}) }));
+    ...runWarnings(run), ...(run?.verdict ? { accepted: run.verdict.accepted } : {}) }));
   const body = { group, runs, done: members.every((item) => item.state === "ended") };
   if (members.some((item) => item.state === "running")) return { code: 0, body: { ...body, next_action: [step.waitGroup(group), next(`cancel --group ${group}`, "Encerra os candidatos que ainda rodam e preserva os diffs.")] } };
   const waiting = members.find((item) => item.state === "handoff");
@@ -3486,7 +3516,7 @@ function status(opts) {
         activity.diff_error = error.message;
       }
     }
-    return { code: 0, body: { run, activity, limits: activeLimits(), next_action: nextAction(run) } };
+    return { code: 0, body: { run, activity, limits: activeLimits(), ...runWarnings(run), next_action: nextAction(run) } };
   }
   const active = jobsFor(repo).filter(jobActive);
   const runs = runsFor(repo).map((run) => {
@@ -3643,8 +3673,7 @@ function deliver(opts) {
     const dir = path.join(repoKey(repo).dir, "deliver");
     ensureDir(dir);
     const label = `${run.id}-${crypto.randomBytes(4).toString("hex")}`;
-    const box = path.join(boxesDir(repo, run.id), label);
-    ensureDir(path.dirname(box));
+    const box = path.join(openBoxes(repo, run.id), label);
     const accepted = path.join(dir, `${label}.accepted.patch`);
     const tested = path.join(dir, `${label}.tested.patch`);
     const drop = () => {

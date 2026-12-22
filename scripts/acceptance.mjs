@@ -2,14 +2,14 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { inScope, overlapsScope, runChecks, sandboxFailed } from "./checks.mjs";
+import { inScope, overlapsScope, relative, runChecks, sandboxFailed } from "./checks.mjs";
 import { MAX_BUFFER, gitEnv, gitFailure, runGit } from "./git.mjs";
 import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";
-import { boxesDir, dropBox, ensureDir, repoKey } from "./state.mjs";
+import { dropBox, openBoxes, repoKey } from "./state.mjs";
 
 // Testes do coordenador (tests.visible e tests.hidden) e a execução dos critérios com eles. Os ocultos
-// ficam só no estado e em cópias descartáveis, numa raiz temporária fora dele: nunca na worktree do
+// ficam só no estado e em cópias descartáveis, numa raiz irmã dele: nunca na worktree do
 // executor, no prompt, no feedback, no banco de objetos do git nem no patch entregue.
 
 const LIMIT = 5 * 1024 * 1024;
@@ -172,24 +172,54 @@ export function feedbackChecks(run, checks) {
   });
 }
 
-const cites = (arg, file) => new RegExp(`(^|[^\\w./-])(\\./)?${escapeRe(file)}(?![\\w/-]|\\.\\w)`, "i").test(arg);
+// Também casa quando o argumento cita algo abaixo de `file` ("lib/a.sh" cita o link ou submódulo "lib").
+const cites = (arg, file) => new RegExp(`(^|[^\\w./-])(\\./)?${escapeRe(file)}(?![\\w-]|\\.\\w)`, "i").test(arg);
+const citedIn = (acceptance = [], files) => files.filter((file) => acceptance.some((argv) => argv.some((arg) => cites(arg, file))));
 
 const same = (a, b) => inScope(a, [b]) && inScope(b, [a]);
+const key = (file) => file.normalize("NFC").toLowerCase();
 
-// Arquivos que já estão na base, são citados num critério e não aparecem em allowed_paths pelo caminho
-// exato: o executor não pode alterá-los nem removê-los. O que ele cria numa pasta permitida não entra.
-// Sem `paths`, confere todos os da base que o escopo cobre.
-export function protectedCriteria(repo, base, { allowed_paths, acceptance = [] }, paths) {
-  const key = (file) => file.normalize("NFC").toLowerCase();
-  const inBase = () => [...baseTree(repo, base).keys()];
-  const cited = (paths ?? inBase().filter((file) => inScope(file, allowed_paths))).filter((file) =>
-    !allowed_paths.some((item) => !item.endsWith("/") && same(file, item)) && acceptance.some((argv) => argv.some((arg) => cites(arg, file))));
-  if (!paths || !cited.length) return cited;
-  const known = new Set(inBase().map(key));
-  return cited.filter((file) => known.has(key(file)));
+// O que um caminho é na base. `has`: arquivo, link ou submódulo; `under`: está abaixo de um deles, então
+// só existe se o executor o trocar por uma pasta; `dirs`: as pastas.
+function baseIndex(repo, base) {
+  const files = [...baseTree(repo, base).keys()];
+  const known = new Set(files.map(key));
+  const parents = (file) => file.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"));
+  return { files, dirs: new Set([...known].flatMap(parents)), has: (file) => known.has(key(file)), under: (file) => parents(key(file)).some((dir) => known.has(dir)) };
 }
 
-// Diff que mexe no que o julga: teste visível, arquivo da base citado num critério ou uma cópia de
+// Caminhos citados num critério que já estão na base, ou abaixo de um link, submódulo ou arquivo dela, e
+// não aparecem em allowed_paths pelo caminho exato: o executor não pode alterá-los nem removê-los. O que
+// ele cria numa pasta permitida não entra. Sem `paths`, confere todos os da base que o escopo cobre.
+export function protectedCriteria(repo, base, { allowed_paths, acceptance }, paths) {
+  const listed = (file) => allowed_paths.some((item) => !item.endsWith("/") && same(file, item));
+  if (!paths) return citedIn(acceptance, baseIndex(repo, base).files.filter((file) => inScope(file, allowed_paths) && !listed(file)));
+  const cited = citedIn(acceptance, paths).filter((file) => !listed(file));
+  if (!cited.length) return cited;
+  const index = baseIndex(repo, base);
+  return cited.filter((file) => index.has(file) || index.under(file));
+}
+
+// Caminhos do diff citados num critério e criados pelo executor. O alvo de um teste oculto não entra: os
+// critérios rodam com o arquivo do coordenador no lugar.
+export function authoredCriteria(run, paths) {
+  const cited = citedIn(run.acceptance, paths).filter((file) => !hiddenOf(run).some((item) => same(file, item.target)));
+  if (!cited.length) return cited;
+  const index = baseIndex(run.repo, run.base_sha);
+  return cited.filter((file) => !index.has(file));
+}
+
+// Caminhos citados num critério que a base não tem e que cabem numa pasta permitida.
+export function missingCriteria(repo, base, { allowed_paths, acceptance, tests }) {
+  const index = baseIndex(repo, base);
+  const cited = acceptance.flat().flatMap((arg) => arg.split(/[\s"'`;|&<>()=:,]+/)).map((word) => word.replace(/^(\.\/)+/, ""));
+  return [...new Set(cited)].filter((file) => relative(file) && !file.endsWith("/") && !/[${}]/.test(file)
+    && allowed_paths.some((item) => inScope(file, [item]) && !same(file, item))
+    && !index.has(file) && !index.under(file) && !index.dirs.has(key(file))
+    && !tests?.hidden?.some((item) => same(file, item.target)));
+}
+
+// Diff que mexe no que o julga: teste visível, caminho protegido citado num critério ou uma cópia de
 // teste oculto.
 export function tamperError(run, diff) {
   const hidden = hiddenOf(run);
@@ -217,9 +247,7 @@ function place(box, rel, data, executable) {
 
 // Cópia descartável de uma worktree, com os testes visíveis como estão em `ref` e, se pedido, os ocultos.
 function makeBox(run, source, ref, withHidden) {
-  const dir = boxesDir(run.repo, run.id);
-  ensureDir(dir);
-  const box = path.join(dir, crypto.randomBytes(4).toString("hex"));
+  const box = fs.mkdtempSync(path.join(openBoxes(run.repo, run.id), "box-"));
   try {
     fs.cpSync(source, box, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true, mode: fs.constants.COPYFILE_FICLONE,
       filter: (file) => { const stat = lstat(file); return Boolean(stat) && (stat.isFile() || stat.isDirectory() || stat.isSymbolicLink()); } });
@@ -249,35 +277,35 @@ function fingerprint(run, box, gitDir) {
   return new Map([...files].map((file) => [file, contentHash(box, file)]));
 }
 
-// Roda os critérios numa cópia descartável de `source`, com os testes do coordenador por cima. Um
-// critério que falha com os ocultos e não os cita roda de novo numa cópia sem eles: se passa, a culpa é
-// do teste oculto; se falha, essa saída pode ir ao executor. `mutated` lista o que os critérios mudaram.
+// Roda os critérios numa cópia descartável de `source`, com os testes do coordenador por cima. Com
+// ocultos, os que não os citam rodam antes numa cópia sem eles, e só essa saída pode ir ao executor: nada
+// do que a rodada com ocultos deixa a alcança. Se um critério falha só com eles, a culpa é do teste
+// oculto. `all` é a linha de base, sem feedback. `mutated` lista o que os critérios mudaram.
 export function runCriteria(run, source, { gitDir, ref = run.base_sha, all = false }) {
-  const box = makeBox(run, source, ref, true);
-  let checks, mutated;
-  try {
-    const before = fingerprint(run, box, gitDir);
-    checks = runChecks({ ...run, worktree: box }, { all });
-    const after = fingerprint(run, box, gitDir);
-    mutated = [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).sort();
-  } finally {
-    dropBox(box);
-  }
-  const index = checks.findIndex((check) => check.exit_code !== 0);
-  const failed = checks[index];
-  if (all || !failed || !hiddenOf(run).length || sandboxFailed(failed)) return { checks, mutated };
-  if (citesHidden(run, failed.argv)) failed.hidden = true;
-  else if (failed.timed_out) failed.visible = { argv: failed.argv, exit_code: failed.exit_code, detail: failed.detail };
-  else {
-    const plain = makeBox(run, source, ref, false);
+  const inBox = (withHidden, work) => {
+    const box = makeBox(run, source, ref, withHidden);
     try {
-      const again = runChecks({ ...run, worktree: plain, acceptance: run.acceptance.slice(0, index + 1).filter((argv) => !citesHidden(run, argv)) });
-      const visible = again.find((check) => check.exit_code !== 0 && !sandboxFailed(check));
-      if (visible) failed.visible = { argv: visible.argv, exit_code: visible.exit_code, detail: visible.detail };
-      else failed.hidden = true;
+      return work({ ...run, worktree: box }, box);
     } finally {
-      dropBox(plain);
+      dropBox(box);
     }
+  };
+  const open = !all && hiddenOf(run).length ? run.acceptance.filter((argv) => !citesHidden(run, argv)) : [];
+  const plain = open.length ? inBox(false, (target) => runChecks({ ...target, acceptance: open })) : [];
+  const { checks, mutated } = inBox(true, (target, box) => {
+    const before = fingerprint(run, box, gitDir);
+    const done = runChecks(target, { all });
+    const after = fingerprint(run, box, gitDir);
+    return { checks: done, mutated: [...new Set([...before.keys(), ...after.keys()])].filter((file) => before.get(file) !== after.get(file)).sort() };
+  });
+  const failed = checks.find((check) => check.exit_code !== 0);
+  if (all || !failed || !hiddenOf(run).length || sandboxFailed(failed)) return { checks, mutated };
+  const seen = plain.at(-1);
+  const position = (argv) => run.acceptance.findIndex((item) => JSON.stringify(item) === JSON.stringify(argv));
+  if (!citesHidden(run, failed.argv) && seen.exit_code !== 0 && !sandboxFailed(seen) && position(seen.argv) <= position(failed.argv)) {
+    failed.visible = { argv: seen.argv, exit_code: seen.exit_code, detail: seen.detail };
+  } else {
+    failed.hidden = true;
   }
   return { checks, mutated };
 }

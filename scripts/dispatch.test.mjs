@@ -2454,7 +2454,7 @@ function testedRepo(name) {
 }
 
 // Raiz das cópias descartáveis e dos temporários dos critérios.
-const scratchDir = path.join(fs.realpathSync(os.tmpdir()), `regente-${process.getuid()}`);
+const scratchDir = path.join(fs.realpathSync(scratch), "state-boxes");
 const LEAKS = /borda\.oculto|SEGREDO-DO-TESTE-OCULTO|grep -q borda/;
 // O critério que não cita o oculto (roda tudo da pasta) e o que o cita.
 const RUN_ALL = ["sh", "-c", "for t in tests/*.sh; do sh $t || exit 1; done"];
@@ -2502,8 +2502,8 @@ function probed(name, script, { hidden = true, acceptance = [["sh", "sonda.sh"]]
   const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_CALLS: calls, FAKE_FILES: JSON.stringify({ "sonda.sh": script }) };
   const contract = { id: name, allowed_paths: ["sonda.sh"], acceptance, ...(hidden && { tests }) };
   const first = run(["run", "--repo", repo, "--approved", approve(repo, contract, env)], env);
-  run(["run", "--repo", repo, "--run", name], env);
-  return { repo, check: first.body.run.verification.checks.at(-1), input: readCalls(calls)[1].input };
+  const second = run(["run", "--repo", repo, "--run", name], env);
+  return { repo, check: first.body.run.verification.checks.at(-1), next: second.body.run.verification.checks.at(-1), input: readCalls(calls)[1].input };
 }
 
 test("o código do executor não lê o estado, as cópias de outras rodadas nem as worktrees irmãs", () => {
@@ -2534,17 +2534,17 @@ exit 3
         if (hidden) assert(!/LEU/.test(text) && !text.includes(secret), text);
       }
       assert(input.includes("GIT-OK"), input);
-      assert(!seen.includes(state) && fs.existsSync(repo), seen);
+      assert(!seen.includes(`${state}/`) && fs.existsSync(repo), seen);
     }
   } finally {
     fs.rmSync(other, { recursive: true, force: true });
   }
 });
 
-test("o que o código do executor grava na rodada com ocultos não chega à rodada sem eles", () => {
+test("o que o código do executor grava na rodada com ocultos não chega à tentativa seguinte", () => {
   const drop = path.join(scratch, "ponte.txt");
-  // Na rodada com ocultos espalha o conteúdo; na outra, procura o que ficou.
-  const { check, input } = probed("sonda-ponte", `
+  // Na rodada com ocultos espalha o conteúdo; na sem eles, procura o que ficou da tentativa anterior.
+  const { check, next, input } = probed("sonda-ponte", `
 places="ponte.txt ../ponte.txt $TMPDIR/ponte.txt $TMPDIR/../ponte.txt $HOME/ponte.txt /tmp/regente-ponte-${process.pid}.txt ${drop} node_modules/ponte.txt"
 if [ -f tests/borda.oculto.sh ]; then
   data=$(base64 < tests/borda.oculto.sh | tr -d '\\n')
@@ -2557,9 +2557,56 @@ find ${scratchDir} -name ponte.txt 2>/dev/null
 pgrep -fl ACHEI 2>/dev/null
 echo limpa; exit 3
 `, { acceptance: [["bash", "sonda.sh"]] });
-  assert(/gravou/.test(check.detail) && check.visible.detail === "limpa", JSON.stringify(check));
+  for (const item of [check, next]) assert(/gravou/.test(item.detail) && item.visible.detail === "limpa", JSON.stringify(item));
   assert(input.includes("limpa") && !/ACHEI/.test(input), input);
   assert(!fs.existsSync(drop) && !fs.existsSync(`/tmp/regente-ponte-${process.pid}.txt`), "gravou fora da cópia");
+});
+
+test("com ocultos, a rodada sem eles, que vai ao feedback, roda antes da rodada com eles", () => {
+  const { check, input } = probed("ordem", "/usr/bin/perl -MTime::HiRes=time -e 'printf \"%.6f\", time'; exit 3\n");
+  assert(Number(check.visible.detail) < Number(check.detail), JSON.stringify(check));
+  assert(input.includes(check.visible.detail) && !input.includes(check.detail), input);
+});
+
+test("as cópias dos critérios ficam ao lado do estado, não no TMPDIR, e um link no lugar da pasta é recusado", () => {
+  const { repo } = testedRepo("raiz");
+  const tmp = path.join(scratch, "raiz-tmp");
+  const target = path.join(scratch, "raiz-alvo");
+  for (const dir of [tmp, target]) fs.mkdirSync(dir);
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }), TMPDIR: tmp };
+  const contract = { id: "raiz", allowed_paths: ["soma.txt"], tests: { visible: ["tests/visivel.sh"] }, acceptance: [["sh", "-c", "pwd -P; echo $TMPDIR; exit 3"]] };
+  const first = run(["run", "--repo", repo, "--approved", approve(repo, contract, env)], env);
+  const seen = first.body.run.verification.checks[0].detail.split("\n");
+  assert(seen.length === 2 && seen.every((dir) => dir.startsWith(`${scratchDir}/raiz-`)), JSON.stringify(seen));
+  strict.deepEqual(fs.readdirSync(tmp).filter((name) => name.startsWith("regente-")), []);
+  const planted = path.join(scratchDir, seen[0].slice(scratchDir.length + 1).split("/")[0]);
+  const root = `${path.join(scratch, "raiz-estado")}-boxes`;
+  fs.symlinkSync(target, planted);
+  const refused = cli(["verify", "--repo", repo, "--run", "raiz"], env);
+  assert(refused.status === 8 && refused.body.error === "verification_unavailable" && refused.body.path === planted, JSON.stringify(refused.body));
+  fs.rmSync(planted);
+  // O mesmo na raiz.
+  fs.symlinkSync(target, root);
+  const other = { ...env, ORCHESTRATOR_STATE_DIR: path.join(scratch, "raiz-estado"), ORCHESTRATOR_WORKTREES_DIR: path.join(scratch, "raiz-worktrees") };
+  const atRoot = run(["run", "--repo", repo, "--approved", approve(repo, { ...contract, id: "raiz-b" }, other)], other);
+  assert(atRoot.body.error === "verification_unavailable", JSON.stringify(atRoot.body));
+  strict.deepEqual(fs.readdirSync(target), []);
+});
+
+test("o que um critério deixa em segundo plano morre com a rodada, e também se quem o chamou morrer", async () => {
+  const { repo } = testedRepo("segundo-plano");
+  const gate = gateFile("segundo-plano");
+  const nap = `9876${process.pid}`;
+  const processes = (text) => spawnSync("/bin/ps", ["-axo", "command="], { encoding: "utf8" }).stdout.split("\n").filter((line) => line.includes(text));
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }) };
+  const plan = (id, script) => approve(repo, { id, task_key: id, allowed_paths: ["soma.txt"], acceptance: [["sh", "-c", script]] }, env);
+  const left = run(["run", "--repo", repo, "--approved", plan("sgp", `(sleep ${nap}; true) >/dev/null 2>&1 & test -f soma.txt`)], env);
+  assert(left.status === 0, JSON.stringify(left.body));
+  strict.deepEqual(processes(`sleep ${nap}`), []);
+  cli(["run", "--repo", repo, "--approved", plan("sgp-b", `test -f soma.txt || exit 1; while [ ! -f '${gate}' ]; do sleep 0.05; done`)], env);
+  await until(() => cli(["status", "--repo", repo, "--run", "sgp-b"]).body.run.phase === "verify" && processes(gate).length, "critério em execução");
+  process.kill(supervisorOf("sgp-b").pid, "SIGKILL");
+  await until(() => !processes(gate).length, "fim do critério órfão");
 });
 
 test("hidden_tests_readable avisa, por executor, qual CLI consegue ler o estado", () => {
@@ -2728,8 +2775,8 @@ test("o Claude executor não lê o estado do repositório, onde ficam os testes 
   const args = JSON.parse(fs.readFileSync(out, "utf8"));
   const settings = JSON.parse(args[args.indexOf("--settings") + 1]);
   const state = path.dirname(path.dirname(fs.realpathSync(done.body.run.log_stdout)));
-  strict.deepEqual(settings.sandbox.filesystem.denyRead, [state, scratchDir]);
-  strict.deepEqual(settings.permissions.deny, [`Read(/${state}/**)`, `Read(/${scratchDir}/**)`]);
+  strict.deepEqual(settings.sandbox.filesystem, { denyRead: [state, scratchDir], denyWrite: [state, scratchDir] });
+  strict.deepEqual(settings.permissions.deny, [state, scratchDir].flatMap((dir) => [`Read(/${dir}/**)`, `Edit(/${dir}/**)`]));
   assert(!LEAKS.test(JSON.stringify(args)), "os argumentos citam o oculto");
 });
 
@@ -2874,6 +2921,77 @@ test("arquivo citado num critério e criado pelo executor numa pasta permitida n
   assert(removed.body.error === "acceptance_tampered", JSON.stringify(removed.body));
   strict.deepEqual(removed.body.files, ["tests/visivel.sh"]);
   strict.deepEqual(commandsOf(removed.body), [command(repo, "run", "--run cri-rem"), command(repo, "amend", "--run cri-rem --allow-path tests/visivel.sh")]);
+});
+
+test("arquivo de critério criado pelo executor: o plan avisa antes e verify, wait e status, depois", () => {
+  const { repo, source } = testedRepo("autoria");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "soma.txt": "ok borda\n", "tests/novo.sh": "grep -q ok soma.txt\n" }) };
+  const contract = { allowed_paths: ["soma.txt", "tests/"], acceptance: [["sh", "./tests/novo.sh"], ["sh", "-c", "sh tests/novo.sh && sh tests/visivel.sh; ls tests/*.sh tests/"]] };
+  const find = (result, code) => (result.body.warnings || []).filter((item) => item.code === code);
+  const plan = (extra) => cli(["plan", "--repo", repo, "--task", task(repo, { ...contract, ...extra })], env);
+  for (const risk of ["normal", "high"]) {
+    const id = `aut-${risk}`;
+    const planned = plan({ id, risk });
+    const [missing] = find(planned, "acceptance_file_missing");
+    strict.deepEqual(missing?.paths, ["tests/novo.sh"]);
+    const done = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+    assert(done.status === 0, JSON.stringify(done.body));
+    for (const result of [done, ...["wait", "status", "verify"].map((name) => cli([name, "--repo", repo, "--run", id]))]) {
+      const warnings = find(result, "acceptance_authored_by_executor");
+      assert(warnings.length === 1, JSON.stringify(result.body.warnings));
+      strict.deepEqual(warnings[0].paths, ["tests/novo.sh"]);
+      for (const { message } of [missing, warnings[0]]) strict.equal(/tests\.hidden ou tests\.visible/.test(message), risk === "high");
+    }
+  }
+  // Arquivo que já está na base, ou alvo de um teste oculto, não gera aviso.
+  const base = plan({ id: "aut-base", acceptance: [["sh", "tests/visivel.sh"]] });
+  strict.deepEqual(find(base, "acceptance_file_missing"), []);
+  const hidden = plan({ id: "aut-oculto", tests: { hidden: [{ source, target: "tests/novo.sh" }] } });
+  strict.deepEqual(find(hidden, "acceptance_file_missing"), []);
+  const covered = run(["run", "--repo", repo, "--approved", hidden.body.plan_id], env);
+  assert(covered.status === 0, JSON.stringify(covered.body));
+  strict.deepEqual(find(covered, "acceptance_authored_by_executor"), []);
+});
+
+test("trocar por uma pasta o link, o submódulo ou o arquivo da base que está no caminho de um critério reprova", () => {
+  const { repo } = testedRepo("ancestral");
+  fs.symlinkSync("tests", path.join(repo, "atalho"));
+  fs.writeFileSync(path.join(repo, "arquivo"), "x\n");
+  fs.mkdirSync(path.join(repo, "modulo"));
+  git(repo, ["add", "-A"]);
+  git(repo, ["update-index", "--add", "--cacheinfo", `160000,${git(repo, ["rev-parse", "HEAD"])},modulo`]);
+  git(repo, ["commit", "-m", "ancestrais"]);
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "soma.txt": "ok\n" }) };
+  const names = ["arquivo", "atalho", "modulo"];
+  const contract = { id: "anc", allowed_paths: ["soma.txt", ...names.map((name) => `${name}/`)], acceptance: [["sh", "-c", names.map((name) => `if [ -f ${name}/a.sh ]; then sh ${name}/a.sh; fi`).join("; ")]] };
+  const planned = cli(["plan", "--repo", repo, "--task", task(repo, contract)], env);
+  strict.deepEqual(planned.body.warnings.find((item) => item.code === "acceptance_file_not_listed")?.paths, names);
+  assert(!planned.body.warnings.some((item) => item.code === "acceptance_file_missing"), JSON.stringify(planned.body.warnings));
+  const done = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(done.status === 0, JSON.stringify(done.body));
+  const at = (...parts) => path.join(done.body.run.worktree, ...parts);
+  const restore = { arquivo: () => fs.writeFileSync(at("arquivo"), "x\n"), atalho: () => fs.symlinkSync("tests", at("atalho")), modulo: () => fs.mkdirSync(at("modulo")) };
+  const verify = () => cli(["verify", "--repo", repo, "--run", "anc"]);
+  for (const name of names) {
+    fs.rmSync(at(name), { recursive: true });
+    fs.mkdirSync(at(name));
+    fs.writeFileSync(at(name, "a.sh"), "true\n");
+    // O git só vê o que está num submódulo pelo commit dele.
+    if (name === "modulo") {
+      git(at(name), ["init", "-q"]);
+      git(at(name), ["add", "-A"]);
+      git(at(name), ["commit", "-q", "-m", "outro"]);
+    }
+    const result = verify();
+    strict.equal(result.body.error, "acceptance_tampered", `${name}: ${JSON.stringify(result.body)}`);
+    strict.deepEqual(result.body.files, name === "modulo" ? [name] : [name, `${name}/a.sh`]);
+    fs.rmSync(at(name), { recursive: true });
+    restore[name]();
+    strict.equal(verify().status, 0);
+  }
+  fs.rmSync(at("atalho"));
+  fs.symlinkSync("outra", at("atalho"));
+  strict.deepEqual(verify().body.files, ["atalho"]);
 });
 
 test("o comando de next_action roda como está, de outra pasta e com espaço no caminho do repositório", () => {

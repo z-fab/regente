@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fail } from "./output.mjs";
-import { boxesDir, dropBox, ensureDir, runWorktreesDir, scratchRoot, stateRoot } from "./state.mjs";
+import { dropBox, openBoxes, runWorktreesDir, scratchRoot, stateRoot } from "./state.mjs";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
 const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
@@ -26,7 +26,7 @@ export function overlapsScope(a, b) {
   return inScope(a, [b]) || inScope(b, [a]);
 }
 
-const relative = p => text(p) && !p.startsWith("/") && !/[\\*?]/.test(p) &&
+export const relative = p => text(p) && !p.startsWith("/") && !/[\\*?]/.test(p) &&
   !p.replace(/\/$/, "").split("/").some(part => ["", ".", "..", ".git"].includes(part));
 
 function checkTests(tests, allowed) {
@@ -90,12 +90,16 @@ export function reviewRequired(run, paths) {
 
 const within = (file, dir) => file === dir || file.startsWith(dir + path.sep);
 
+// Roda o comando com um vigia no mesmo grupo de processos: se quem chamou morrer, o grupo morre junto,
+// como faz o --die-with-parent do bwrap.
+const WATCHED = 'caller=$1; shift; (while kill -0 "$caller"; do sleep 1; done; kill -9 -$$) </dev/null >/dev/null 2>&1 & exec "$@"';
+
 // Os comandos vêm do plano aprovado e rodam sem shell implícito. Se o isolamento do sistema não estiver
 // disponível, nenhuma validação ganha um passe livre. O código do executor roda aqui: `closed` são as
 // pastas e os arquivos que ele não lê (só `cwd` e `tmp` reabrem dentro deles). Com `hidden`, fecha também
-// o que passaria um teste oculto de uma rodada para a outra: memória compartilhada, preferências, área de
-// transferência e a lista de processos, onde um processo que sobrou poderia expor o conteúdo. No Linux os
-// namespaces já separam isso.
+// o que passaria um teste oculto da rodada com ele para a próxima tentativa: memória compartilhada,
+// preferências e área de transferência sobrevivem ao processo; a lista de processos e os sinais mostrariam
+// um que escapou do grupo (setsid). No Linux os namespaces já separam isso e nada sobrevive à rodada.
 export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform = process.platform }) {
   if (platform === "darwin") {
     const rule = (kind, dirs) => dirs.map((dir) => ` (${kind} ${JSON.stringify(dir)})`).join("");
@@ -110,7 +114,7 @@ export function isolated(argv, { cwd, tmp, closed = [], hidden = false, platform
       (above.length ? `(allow file-read-metadata${rule("literal", above)})` : "") +
       (hidden ? "(deny ipc-posix-shm-write*)(deny ipc-sysv*)(deny user-preference-write)(deny mach-lookup (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.sysmond\"))" +
         "(deny process-info*)(allow process-info* (target self))(deny signal)(allow signal (target same-sandbox))(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))" : "");
-    return ["/usr/bin/sandbox-exec", "-p", policy, ...argv];
+    return ["/bin/sh", "-c", WATCHED, "sh", String(process.pid), "/usr/bin/sandbox-exec", "-p", policy, ...argv];
   }
   if (platform === "linux") {
     const hide = closed.flatMap((item) => (fs.statSync(item).isDirectory() ? ["--tmpfs", item] : ["--ro-bind", "/dev/null", item]));
@@ -140,9 +144,7 @@ export const sandboxFailed = check => !check.timed_out && (check.exit_code === n
 export function runChecks(run, { all = false } = {}) {
   const cwd = fs.realpathSync(run.worktree);
   // Na pasta da execução: se ela morrer no meio, o temporário sai junto com as cópias.
-  const dir = boxesDir(run.repo, run.id);
-  ensureDir(dir);
-  const tmp = fs.mkdtempSync(path.join(dir, "check-"));
+  const tmp = fs.mkdtempSync(path.join(openBoxes(run.repo, run.id), "check-"));
   const env = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, CI: "true", LANG: process.env.LANG };
   const timeout = checkTimeoutSec() * 1000;
   const checks = [];
@@ -151,7 +153,9 @@ export function runChecks(run, { all = false } = {}) {
     for (const argv of run.acceptance) {
       const [bin, ...args] = isolated(argv, box);
       const start = Date.now();
-      const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024 });
+      const result = spawnSync(bin, args, { cwd, env, encoding: "utf8", timeout, killSignal: "SIGKILL", maxBuffer: 4 * 1024 * 1024, detached: true });
+      // Grupo próprio: o que o critério deixou em segundo plano não chega à próxima rodada.
+      if (result.pid) try { process.kill(-result.pid, "SIGKILL"); } catch { /* O grupo já saiu. */ }
       // Estourar o prazo é falha do critério, não da sandbox.
       const timedOut = result.error?.code === "ETIMEDOUT";
       const detail = timedOut ? `Passou do prazo de ${timeout / 1000} s e foi encerrado.` : result.error?.message || (result.stderr || result.stdout || "").trim().slice(-1500);

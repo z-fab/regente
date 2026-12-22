@@ -32,15 +32,25 @@ export function runWorktreesDir(top) {
   return path.join(worktreesRoot(), path.basename(repoKey(top).dir));
 }
 
-// Raiz das cópias descartáveis e dos temporários dos critérios, fora do estado e só deste usuário.
-export function scratchRoot() {
-  const uid = process.getuid();
-  const dir = path.join(fs.realpathSync(os.tmpdir()), `regente-${uid}`);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+// Pasta só deste usuário. Uma que já existia passa pelo lstat: um link plantado ali é recusado.
+function privateDir(dir) {
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
   const stat = fs.lstatSync(dir);
-  if (!stat.isDirectory() || stat.uid !== uid) fail("verification_unavailable", `${dir} não é uma pasta deste usuário. Remova-a ou mude o TMPDIR.`, { exit: 8 });
+  if (!stat.isDirectory() || stat.uid !== process.getuid()) fail("verification_unavailable", `${dir} não é uma pasta deste usuário. Confira o que é e remova.`, { path: dir, exit: 8 });
   if (stat.mode & 0o077) fs.chmodSync(dir, 0o700);
   return dir;
+}
+
+// Raiz das cópias descartáveis e dos temporários dos critérios: irmã do estado, e não a pasta temporária
+// do sistema, onde os executores podem escrever e um deles adulteraria a cópia de outro.
+export function scratchRoot() {
+  const state = stateRoot();
+  ensureDir(path.dirname(state));
+  return privateDir(path.join(fs.realpathSync(path.dirname(state)), `${path.basename(state)}-boxes`));
 }
 
 function removeTree(dir) {
@@ -53,9 +63,11 @@ function removeTree(dir) {
   }
 }
 
-// Pasta das cópias e dos temporários dos critérios de uma execução.
-export function boxesDir(repo, id) {
-  return path.join(scratchRoot(), `${path.basename(repoKey(repo).dir)}-${id}`);
+const boxesDir = (repo, id) => path.join(scratchRoot(), `${path.basename(repoKey(repo).dir)}-${id}`);
+
+// Pasta das cópias e dos temporários dos critérios de uma execução, criada ou conferida.
+export function openBoxes(repo, id) {
+  return privateDir(boxesDir(repo, id));
 }
 
 export function dropBoxes(repo, id) {
