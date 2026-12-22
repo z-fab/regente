@@ -94,3 +94,13 @@ console.log(JSON.stringify({ run: readRun(repo, "corrida"), stale }));
   assert.equal(out.run.rev, 51);
   assert.equal(out.stale, "run_changed_since_snapshot");
 });
+
+test("no Linux, um processo zumbi conta como encerrado", { skip: process.platform !== "linux" && "só Linux" }, () => {
+  // O sh vira sleep por exec e nunca recolhe o filho, que termina e fica zumbi.
+  const code = `import { pidAlive } from ${JSON.stringify(path.join(here, "state.mjs"))};
+    import { spawn } from "node:child_process";
+    const parent = spawn("sh", ["-c", "true & echo $!; exec sleep 5"], { stdio: ["ignore", "pipe", "ignore"] });
+    parent.stdout.once("data", (data) => setTimeout(() => { console.log(pidAlive(Number(data)), pidAlive(parent.pid)); parent.kill(); }, 300));`;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], { encoding: "utf8", env: { ...process.env, ORCHESTRATOR_STATE_DIR: path.join(scratch, "zumbi") } });
+  assert.equal(result.stdout.trim(), "false true", result.stderr);
+});

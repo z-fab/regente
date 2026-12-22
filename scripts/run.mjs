@@ -13,7 +13,7 @@ import { dirtySplit, guardFailed, guardStatus, mainChangesNote, snapshot, snapsh
 import { assertFlag } from "./input.mjs";
 import { finishJob, settle } from "./jobs.mjs";
 import { suggestKondo } from "./kondo.mjs";
-import { agentConfigChanges, budget, handoffNext, interruptedRun, runningState, stopRun } from "./lifecycle.mjs";
+import { agentConfigChanges, budget, handoffNext, interruptedRun, runningState, stopRun, untrackedAgentConfig } from "./lifecycle.mjs";
 import { blockingPool, detectAuth, detectLimit, markLimited, modelFailure } from "./limits.mjs";
 import { complete, errorResult, fail, MESSAGES, next, step } from "./output.mjs";
 import { readPlan } from "./plan.mjs";
@@ -88,6 +88,7 @@ function prepare(opts) {
     let gitDir = null;
     let warnings = [];
     let baseline;
+    let agentConfig;
     try {
       ensureDir(path.dirname(worktree));
       phase("prepare", { worktree });
@@ -113,6 +114,7 @@ function prepare(opts) {
       }
       const measured = baselineOf({ ...task, repo: top }, worktree, gitDir);
       baseline = measured.baseline;
+      agentConfig = untrackedAgentConfig({ worktree, git_dir: gitDir, repo: top });
       warnings = [...submoduleWarnings(worktree), ...measured.warnings];
     } catch (error) {
       if (created) removeCreatedWorktree(top, worktree, `regente/${task.id}`);
@@ -142,6 +144,7 @@ function prepare(opts) {
       acceptance: task.acceptance || [],
       ...(task.tests ? { tests: task.tests } : {}),
       baseline,
+      ...(Object.keys(agentConfig).length ? { agent_config: agentConfig } : {}),
       timeout_sec: task.timeout_sec || 3600,
       writes_used: 0,
       exit_code: null,
@@ -227,7 +230,7 @@ function reserve(repo, id, snapshot, command) {
     // Cursor (--trust) e agy carregam config de agente da pasta. Numa worktree que outro
     // executor já alterou, essa config pode ter vindo dele.
     if (["cursor", "antigravity", "claude"].includes(current.executor) && current.status !== "prepared") {
-      const touched = agentConfigChanges(computeDiffHash(current).paths);
+      const touched = agentConfigChanges(current, computeDiffHash(current).paths);
       if (touched.length) {
         return { code: 7, body: { error: "agent_config_changed", files: touched, run: current } };
       }

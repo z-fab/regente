@@ -1,12 +1,14 @@
+import fs from "node:fs";
+import path from "node:path";
 import { tamperError } from "./acceptance.mjs";
 import { reviewRequired, scopeError } from "./checks.mjs";
 import { guardFailed, guardNext, guardStatus } from "./guard.mjs";
 import { INDEPENDENCE, independence } from "./models.mjs";
 import { MESSAGES, next, quote, step } from "./output.mjs";
 import { failedChecks } from "./prompt.mjs";
-import { pidAlive, runsFor, writeRun } from "./state.mjs";
+import { hash, pidAlive, runsFor, writeRun } from "./state.mjs";
 import { jobActive, readJob } from "./supervisor.mjs";
-import { boundTo, computeDiffHash } from "./workspace.mjs";
+import { boundTo, computeDiffHash, worktreeGit } from "./workspace.mjs";
 
 // Situação de uma execução: o que falta, os avisos e o próximo passo.
 
@@ -159,6 +161,24 @@ export function nextAction(run) {
 // cru do git (-z), sem as aspas que ele põe em nome com acento.
 const AGENT_CONFIG = /(^|\/)(\.cursor|\.codex|\.gemini|\.agents|\.agent|\.claude|\.vscode|\.antigravity|\.windsurf)(\/|$)|(^|\/)(\.mcp\.json|\.cursorrules|\.windsurfrules|AGENTS\.md|GEMINI\.md|CLAUDE\.md)$/i;
 
-export function agentConfigChanges(paths) {
-  return (paths || []).map((file) => String(file).normalize("NFC")).filter((file) => AGENT_CONFIG.test(file));
+const isAgentConfig = (file) => AGENT_CONFIG.test(String(file).normalize("NFC"));
+
+// Config de agente fora do git na worktree, inclusive a ignorada (.claude/settings.local.json), que
+// não aparece no diff. O preparo registra a que já existia, para só a nova ou alterada contar.
+export function untrackedAgentConfig(run) {
+  const files = worktreeGit(run, ["ls-files", "--others", "-z"]).split("\0").filter((file) => file && isAgentConfig(file));
+  return Object.fromEntries(files.map((file) => {
+    const full = path.join(run.worktree, file);
+    const stat = fs.lstatSync(full, { throwIfNoEntry: false });
+    // Pasta aqui é repositório git aninhado: o git não a abre, então nunca conta como inalterada.
+    const print = stat?.isSymbolicLink() ? `link:${fs.readlinkSync(full)}` : stat?.isFile() ? hash(fs.readFileSync(full)) : null;
+    return [file, print];
+  }));
+}
+
+// Config de agente que o executor criou ou alterou na worktree, pelo diff ou fora dele.
+export function agentConfigChanges(run, paths) {
+  const known = run.agent_config || {};
+  const outside = Object.entries(untrackedAgentConfig(run)).filter(([file, print]) => print === null || known[file] !== print).map(([file]) => file);
+  return [...new Set([...(paths || []).filter(isAgentConfig), ...outside].map((file) => file.normalize("NFC")))];
 }

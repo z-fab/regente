@@ -47,6 +47,8 @@
 - Saíram `merge-check` (e `--authorized`), `deliver --copy` e o fluxo de commit do coordenador na worktree. O `finish` não depende de commit: o aceite aponta `deliver --run <id> --yes`, e depois da entrega `finish --cleanup` remove a worktree.
 - `cleanup`: execução entregue ou recusada (com a worktree no diff entregue ou recusado) sai sem `--discard`, e a branch dela conta como integrada; aceita e não entregue, ou com diff, recusa com `discard_required`.
 - `ask` não reprova mais a resposta quando o checkout principal muda durante a consulta: lista em `main_changes`.
+- `doctor` e `init` funcionam fora de um repositório git. No Linux, processo zumbi (container sem init) conta como encerrado.
+- Config de agente ignorada pelo git (`.claude/settings.local.json`, por exemplo) criada ou alterada pelo executor também leva a revisão à pasta neutra e barra a repetição. A que o preparo criou não conta.
 - Kondo opcional: o Regente não importa mais o plugin vizinho; com `.kondo/` presente, só sugere o comando do cartão (`references/kondo.md`).
 
 ### Correções de aceite e isolamento

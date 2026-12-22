@@ -23,8 +23,18 @@ const CANARY_EXECUTORS = ["antigravity", "claude"];
 
 // Por executor: instalado, versão, login (quando detectável), teste da sandbox, limite confirmado
 // e os modelos disponíveis agora, com a família pelo fabricante no id.
+// O diagnóstico e a config global valem em qualquer pasta. Só um --repo pedido precisa ser do git.
+function currentRepo(opts) {
+  try {
+    return repoTop(path.resolve(opts.repo || process.cwd()));
+  } catch (error) {
+    if (opts.repo || opts["repo-local"] === true || error.code !== "not_a_repository") throw error;
+    return null;
+  }
+}
+
 export function doctor(opts) {
-  const top = repoTop(path.resolve(opts.repo || process.cwd()));
+  const top = currentRepo(opts);
   const limits = activeLimits();
   const executors = {};
   for (const executor of EXECUTORS) {
@@ -67,7 +77,7 @@ const list = (value) => [].concat(value).flatMap((item) => String(item).split(",
 // init sem flags devolve o que o doctor achou e as perguntas; com flags grava o arquivo (global ou,
 // com --repo-local, o .regente.json do repositório). --show mostra a config efetiva e a origem.
 export function init(opts) {
-  const top = repoTop(path.resolve(opts.repo || process.cwd()));
+  const top = currentRepo(opts);
   if (opts.show === true) {
     const effective = loadConfig(top);
     return { code: 0, body: { config: effective.config, sources: effective.sources, files: effective.files,
@@ -75,7 +85,7 @@ export function init(opts) {
   }
   const given = ["harnesses", "never", "implement", "review", "ask"].filter((key) => opts[key] !== undefined);
   if (!given.length) {
-    const found = doctor({ repo: top }).body;
+    const found = doctor({ repo: top || undefined }).body;
     const available = Object.fromEntries(Object.entries(found.executors).filter(([, entry]) => entry.installed)
       .map(([executor, entry]) => [executor, (entry.models || []).map((m) => `${m.id} (${m.family}${m.presumed ? ", presumida" : ""})`)]));
     return { code: 0, body: { available, families: found.families, current: found.config, questions: INIT_QUESTIONS,

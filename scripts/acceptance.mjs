@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { inScope, overlapsScope, relative, runChecks, sandboxFailed } from "./checks.mjs";
+import { inScope, relative, runChecks, sandboxFailed } from "./checks.mjs";
 import { MAX_BUFFER, gitEnv, gitFailure, runGit } from "./git.mjs";
 import { MESSAGES, fail } from "./output.mjs";
 import { isSecret } from "./secrets.mjs";

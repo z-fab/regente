@@ -107,7 +107,7 @@ export async function review(opts) {
   const current = computeDiffHash(run);
   // Diff que mexe em configuração ou instrução de agente (MCP, regras, hooks): o revisor roda numa
   // pasta neutra, só com o diff e o contrato, e não abre a worktree que carregaria essa configuração.
-  const neutral = agentConfigChanges(current.paths);
+  const neutral = agentConfigChanges(run, current.paths);
   const agentTool = spec.executor === "claude" && insideClaudeCode();
   if (agentTool && opts["follow-up"]) return stopRun("full_review_required", fullReview(run, spec), run);
   const before = current.diff_hash;

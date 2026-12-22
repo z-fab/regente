@@ -179,6 +179,17 @@ export function processStamp(pid) {
 
 export const dispatcherStamp = processStamp(process.pid);
 
+// Num container sem init, o processo encerrado fica como zumbi e ainda responde ao sinal 0.
+function isZombie(pid) {
+  if (process.platform !== "linux") return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z");
+  } catch {
+    return false;
+  }
+}
+
 export function pidAlive(pid, stamp) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (stamp) {
@@ -187,7 +198,7 @@ export function pidAlive(pid, stamp) {
   }
   try {
     process.kill(pid, 0);
-    return true;
+    return !isZombie(pid);
   } catch (error) {
     return error.code === "ESRCH" ? false : null;
   }

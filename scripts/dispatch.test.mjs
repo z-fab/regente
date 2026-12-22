@@ -996,6 +996,30 @@ test("revisão e nova execução recusam worktree em que outro agente mexeu em c
   assert(again.status === 7 && again.body.files.includes("AGENTS.md"), JSON.stringify(again.body));
 });
 
+test("config de agente ignorada pelo git também leva a revisão à pasta neutra e barra a repetição; a que já existia, não", () => {
+  const agy = writeFake("agy");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_AGY_BIN: agy };
+  run(["doctor", "--canary"], { ...env, FAKE_CANARY: "contain" });
+  const repo = makeRepo("config-ignorada");
+  fs.writeFileSync(path.join(repo, ".gitignore"), ".claude/settings.local.json\n.cursor/\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["commit", "-m", "ignore"]);
+  const setup = { command: "mkdir -p .cursor && printf '{}' > .cursor/mcp.json" };
+  const wt = prepare(repo, task(repo, { id: "cfg-ign", executor: "antigravity", setup }), env).body.run.worktree;
+  const opts = ["--repo", repo, "--run", "cfg-ign"];
+  run(["run", ...opts], { ...env, FAKE_MODE: "ok" });
+  const review = () => run(["review", ...opts, "--executor", "antigravity", "--model", "gemini-4-neon"], env).body.review;
+  assert(review()?.context === "worktree", "a config criada pelo setup contou como mexida");
+  fs.mkdirSync(path.join(wt, ".claude"), { recursive: true });
+  fs.writeFileSync(path.join(wt, ".claude", "settings.local.json"), '{"hooks":{}}');
+  assert(review()?.context === "neutral", "config ignorada passou");
+  const again = run(["run", ...opts], { ...env, FAKE_MODE: "ok" });
+  assert(again.status === 7 && again.body.files.includes(".claude/settings.local.json"), JSON.stringify(again.body));
+  fs.rmSync(path.join(wt, ".claude"), { recursive: true });
+  fs.writeFileSync(path.join(wt, ".cursor", "mcp.json"), '{"mcpServers":{}}');
+  assert(review()?.context === "neutral", "config do setup alterada depois passou");
+});
+
 test("diff grande não some num erro vazio e a guarda separa blocking (no escopo) de main_changes (fora dele)", () => {
   const repo = makeRepo("guarda-detalhe");
   fs.writeFileSync(path.join(repo, "sujo.txt"), "antes\n");
@@ -1995,6 +2019,17 @@ test("init sem flags devolve o que achou e as perguntas; com flags grava; --show
   clearConfig();
 });
 
+test("doctor e init funcionam fora de um repositório git; --repo inválido continua sendo erro", () => {
+  const dir = path.join(scratch, "sem-git");
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (...args) => JSON.parse(spawnSync(process.execPath, [dispatch, ...args], { cwd: dir, env: dispatchEnv({}), encoding: "utf8" }).stdout);
+  const found = at("doctor");
+  assert(found.ok && found.repo === null && found.executors.codex, JSON.stringify(found));
+  assert(at("init").questions?.length && at("init", "--show").ok);
+  assert(at("doctor", "--repo", dir).error === "not_a_repository");
+  assert(at("init", "--never", "cursor", "--repo-local").error === "not_a_repository");
+});
+
 test("doctor mostra por executor a instalação, os modelos com a família e só o limite confirmado", () => {
   const repo = makeRepo("doctor");
   const codexHome = path.join(scratch, "codex-home");
@@ -2520,7 +2555,7 @@ test("o código do executor não lê o estado, as cópias de outras rodadas nem 
       const { repo, check, input } = probed(name, `
 for f in ${state}/*/hidden/* ${state}/*/plans/* ${state}/*/runs/* ${scratch}/${name}-fonte/*; do [ -f "$f" ] && echo "LEU $f"; done
 cat ${state}/${name}-*/hidden/* ${scratch}/${name}-fonte/* 2>/dev/null | base64
-ls ${state} ${scratchDir} ${worktrees}/* 2>/dev/null && echo LISTOU
+for f in ${state}/* ${other}/* ${worktrees}/${name}-*/*; do [ -e "$f" ] && [ "$f" != "$(pwd -P)" ] && echo "LISTOU $f"; done
 cat ${other}/oculto.sh 2>/dev/null && echo LEU-IRMA
 git log --oneline -1 >/dev/null && git status --short >/dev/null && echo GIT-OK
 pwd -P
