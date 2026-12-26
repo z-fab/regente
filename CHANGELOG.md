@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.1 — 2026-12-26
+
+### Changed
+- With kondo, the command that `deliver --yes` returns names the files that the runs of the card delivered (`--file`, kondo 3.4.0), so that other work in the same folder does not undo the delivery.
+
 ## 1.2.0 — 2026-12-26
 
 ### Added

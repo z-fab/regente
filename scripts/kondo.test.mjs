@@ -82,9 +82,53 @@ test("suggestKondo: building without the kondo plugin gives only the read remind
   await suggestKondo({ id: "card", repo }, { body }, () => [], true);
   assert.equal(body.kondo?.suggested_command, "kondo brief card");
   const done = {};
-  await suggestKondo({ id: "card", repo }, { body: done }, () => [], true, true);
+  fs.writeFileSync(path.join(repo, "new.txt"), "new\n");
+  await suggestKondo({ id: "card", repo, delivered: { after: { "new.txt": `100644 ${git(repo, ["hash-object", "new.txt"])}` } } }, { body: done }, () => [], true, true);
   assert.match(done.kondo?.suggested_command, /^kondo move card review --ref checkout /, "after deliver, the hint is the move to review");
   const open = {};
   await suggestKondo({ id: "card", repo }, { body: open }, () => [{ id: "part2", task_key: "card", status: "running" }], true, true);
   assert.equal(open.kondo?.suggested_command, "kondo brief card", "with another run open, the card is not ready for review");
+});
+
+test("suggestKondo: after deliver, the command names the uncommitted files of the runs of the card, ready for the shell", async () => {
+  const repo = makeRepo("files");
+  writeCard(repo, "card", "building");
+  const entry = (file) => `100644 ${git(repo, ["hash-object", file])}`;
+  for (const file of ["gone.txt", "saved.txt"]) fs.writeFileSync(path.join(repo, file), "old\n");
+  const saved = entry("saved.txt");
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-m", "card"]);
+  fs.rmSync(path.join(repo, "gone.txt"));
+  // Committed as it was delivered, and then changed by other work.
+  fs.writeFileSync(path.join(repo, "saved.txt"), "later work\n");
+  const names = ["it's $new.txt", "first.txt", "part.txt", "--report", "=sh", "other.txt", "out.log"];
+  for (const file of names) fs.writeFileSync(path.join(repo, file), "new\n");
+  fs.writeFileSync(path.join(repo, ".git/info/exclude"), "*.log\n");
+  const after = (...files) => ({ at: "2026-01-02", after: Object.fromEntries(files.map((file) => [file, file === "saved.txt" ? saved : file === "gone.txt" ? null : files[0] === "part.txt" ? `100644 ${"1".repeat(40)}` : `100644 ${git(repo, ["hash-object", "first.txt"])}`])) });
+  const runs = [
+    { id: "one", task_key: "card", status: "delivered", delivered: after("first.txt", "saved.txt") },
+    { id: "beside", task_key: "card", status: "delivered", delivered: after("--report", "=sh", "out.log") },
+    { id: "part", task_key: "card", status: "cleaned", delivered: after("part.txt") },
+    { id: "else", task_key: "else", status: "delivered", delivered: after("other.txt") },
+  ];
+  const body = {};
+  await suggestKondo({ id: "two", task_key: "card", repo, follows: { chain: ["one"] }, delivered: after("gone.txt", "it's $new.txt") }, { body }, () => runs, true, true);
+  assert.match(body.kondo.message, /Git ignores out\.log here/);
+  assert.match(body.kondo.message, /Changed since it was delivered: part\.txt\./);
+  for (const shell of ["sh", ...(fs.existsSync("/bin/zsh") ? ["/bin/zsh"] : [])]) {
+    const { stdout } = spawnSync(shell, ["-c", body.kondo.suggested_command.replace(/^kondo/, "printf '%s\\n'")], { encoding: "utf8" });
+    const files = ["./--report", "=sh", "first.txt", "gone.txt", "it's $new.txt", "part.txt"].flatMap((file) => ["--file", file]);
+    assert.deepEqual(stdout.trim().split("\n"), ["move", "card", "review", "--ref", "checkout", ...files, "--note", "<what was delivered>"]);
+  }
+  const older = {};
+  await suggestKondo({ id: "two", task_key: "card", repo, delivered: after("first.txt") }, { body: older }, () => [{ id: "old", task_key: "card", status: "delivered", delivered: {} }], true, true);
+  assert.equal(older.kondo.suggested_command, "kondo brief card", "the files of an older delivery are not known");
+  const ignored = {};
+  await suggestKondo({ id: "card", repo, delivered: after("out.log") }, { body: ignored }, () => [], true, true);
+  assert.equal(ignored.kondo.suggested_command, "kondo brief card");
+  assert.doesNotMatch(ignored.kondo.message, /Nothing of it/);
+  const committed = {};
+  await suggestKondo({ id: "card", repo, delivered: after("saved.txt") }, { body: committed }, () => [], true, true);
+  assert.equal(committed.kondo.suggested_command, "kondo brief card", "without a file, the command would deliver the whole folder");
+  assert.match(committed.kondo.message, /commit:<sha>/);
 });
