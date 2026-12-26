@@ -5,6 +5,7 @@ import { checkTask, overlapsScope, reviewRequired } from "./checks.mjs";
 import { staleWorktreesSummary } from "./cleanup.mjs";
 import { loadConfig, parseSpec, repoDefaultWarning } from "./config.mjs";
 import { chooseSpec, insideClaudeCode } from "./executors.mjs";
+import { followBase, inherit } from "./follow.mjs";
 import { repoTop } from "./git.mjs";
 import { dirtySplit } from "./guard.mjs";
 import { loadTask } from "./input.mjs";
@@ -67,9 +68,15 @@ function hiddenReadable(executors) {
 }
 
 export function plan(opts) {
-  const { candidates, ...task } = loadTask(opts.task);
   const repo = repoTop(opts.repo || process.cwd());
-  const quota = budget(repo, task);
+  let previous;
+  const { candidates, ...task } = loadTask(opts.task, (given) => {
+    if (given.follows === undefined) return given;
+    const found = inherit(repo, given, (run) => readPlan({ repo, approved: run.plan_id }).task);
+    previous = found.previous;
+    return found.task;
+  });
+  const quota = budget(repo, { ...task, follows: previous });
   if (quota.remaining < (candidates?.length || 1)) {
     return { code: 3, body: { error: "cap_reached", ...quota, ...(candidates && { message: `Each candidate uses one attempt of the task_key: there are ${candidates.length}, and ${quota.remaining} left.` }) } };
   }
@@ -78,15 +85,22 @@ export function plan(opts) {
   const { config } = effective;
   const requested = candidates ? candidates.map((item) => ({ ...parseSpec(item, "candidates"), effort: task.effort })) : [task];
   const choices = requested.map((item) => chooseSpec("implement", item, config));
-  const dirtyPaths = dirtySplit(repo, task.allowed_paths);
+  const followed = previous && followBase(repo, task, previous);
+  if (followed) {
+    task.allowed_paths = followed.allowed_paths;
+    task.follows = followed.follows;
+    if (followed.tests) task.tests = followed.tests;
+    else delete task.tests;
+  }
+  const dirtyPaths = followed ? { in_scope: [], outside: followed.outside } : dirtySplit(repo, task.allowed_paths);
   const dirty = dirtyPaths.in_scope.length > 0;
   if (dirty && task.allow_dirty_base !== true) {
     fail("dirty_checkout", `Dirty checkout inside the task scope (${dirtyPaths.in_scope.slice(0, 5).join(", ")}). The worktree starts from HEAD and would not see these changes. Confirm in the chat whether the task can use only the committed base before setting allow_dirty_base.`, { paths: dirtyPaths.in_scope });
   }
   if (task.setup?.command) assertSetupCommand(task.setup.command);
   const context = contextFiles(repo, task.context_files);
-  const base = resolveSha(repo, "HEAD");
-  const tests = task.tests && storeTests(repo, base, task, { exposed: exposedPaths(repo, task, context) });
+  const base = followed ? followed.base : resolveSha(repo, "HEAD");
+  const tests = task.tests && storeTests(repo, base, task, { exposed: exposedPaths(repo, task, context), inherited: previous?.run.tests?.hidden });
   const shared = { ...task, repo, base_sha: base, task_key: task.task_key ?? task.id, dirty, ...(tests && { tests: tests.tests }) };
   // Best-of-n: one contract per candidate, with its own id, and the group contract, which is the approved one.
   const contract = candidates
@@ -98,12 +112,12 @@ export function plan(opts) {
   const id = savePlan(repo, contract);
   const stale = staleWorktreesSummary(repo);
   const outside = dirtyPaths.outside.length
-    ? { dirty_outside_scope: { paths: dirtyPaths.outside.slice(0, 20), count: dirtyPaths.outside.length, note: "Outside allowed_paths: the worktree starts from HEAD and does not see these files. If the executor needs any of them, commit first or mention it in the brief." } }
+    ? { dirty_outside_scope: { paths: dirtyPaths.outside.slice(0, 20), count: dirtyPaths.outside.length, note: "Outside allowed_paths: the worktree does not see these changes. If the executor needs any of them, commit first or mention it in the brief." } }
     : {};
   const contextSummary = context.length ? { context: { files: context.length, bytes: context.reduce((n, f) => n + f.bytes, 0), note: "Read-only copy of the current checkout, made in prepare." } } : {};
   const submodules = submodulePaths(repo);
   const warnings = [...effective.warnings, ...(choices[0].why === "config" ? repoDefaultWarning(effective, "implement") : []), ...choices.flatMap(({ spec }) => effortWarnings(spec)),
-    ...(tests?.warnings || []), ...uncitedHidden(task.acceptance, tests?.tests.hidden),
+    ...(followed?.warnings || []), ...(tests?.warnings || []), ...uncitedHidden(task.acceptance, tests?.tests.hidden),
     ...(submodules.length ? [{ code: "submodules_missing", paths: submodules, message: `The repository has submodules (${submodules.join(", ")}): the worktree comes without them. If the task needs that code, use setup.command with git submodule update --init.` }] : []),
     ...(tests?.tests.hidden.length ? hiddenReadable(choices.map(({ spec }) => spec.executor)) : []),
     ...scopeOverlaps(repo, task.allowed_paths), ...unlistedCriteria(repo, base, task), ...missingFiles(repo, base, task),
@@ -111,7 +125,9 @@ export function plan(opts) {
   const describe = ({ spec, why }) => ({ executor: spec.executor, model: spec.model ?? "CLI default", effective_model: cliModel(spec) ?? "CLI default", effort: spec.effort ?? "CLI default", why, family: spec.family });
   const review_required = reviewRequired(task, task.allowed_paths);
   const choice = candidates ? { candidates: choices.map((item, i) => ({ run: contract.candidates[i].id, ...describe(item) })), review_required } : { ...describe(choices[0]), review_required };
-  return { code: 0, body: { plan: contract, plan_id: id, choice, ...quota, ...outside, ...contextSummary, ...(warnings.length ? { warnings } : {}), ...(stale ? { stale_worktrees: stale } : {}), next_action: next(`run --approved ${id}`, "Only after the user approves this plan in the chat.") } };
+  const why = !followed || followed.shown.approval_needed.length ? "Only after the user approves this plan in the chat."
+    : "Run it now: the request of the user covers it, because the scope, the criteria and the model are those they approved. Tell them what is in follows.user_changes.";
+  return { code: 0, body: { plan: contract, plan_id: id, ...(followed ? { follows: followed.shown } : {}), choice, ...quota, ...outside, ...contextSummary, ...(warnings.length ? { warnings } : {}), ...(stale ? { stale_worktrees: stale } : {}), next_action: next(`run --approved ${id}`, why) } };
 }
 
 // Open runs of the repository (not cleaned, delivered or refused), including those the supervisor is

@@ -16,9 +16,11 @@ import { assertWorktreeGit, boundTo, computeDiffHash } from "./workspace.mjs";
 
 export const MAX_ATTEMPTS = 4;
 
+// An adjustment (follows) has its own count: only the runs that adjust the same delivery.
 export function budget(repo, task) {
   const key = task.task_key || task.id;
-  const runs = runsFor(repo).filter(r => (r.task_key || r.id) === key);
+  const followed = task.follows && (task.follows.run.id ?? task.follows.run);
+  const runs = runsFor(repo).filter(r => (r.task_key || r.id) === key && (!followed || r.follows?.run === followed));
   const attempts_used = runs.reduce((n, r) => n + (r.writes_used || 0), 0);
   const max_attempts = task.max_attempts ?? MAX_ATTEMPTS;
   return { attempts_used, max_attempts, remaining: Math.max(0, max_attempts - attempts_used) };

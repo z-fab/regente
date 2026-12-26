@@ -8,4 +8,6 @@ Regente works without the kondo plugin and never imports it. When the repository
 
 Regente never moves a card: you do, in the same turn as `deliver`, without asking. When every task of the card is finished, write the proofs in its Plan and run `kondo move <card> review --ref checkout --note "<what was delivered>"`. Waiting for the user to try it, or to allow the commit, push or deploy, is what review is for. What you could not prove stays unchecked, and you say so. If the card still has tasks or other open runs, mark what is done and go on. Only the user approves `done`.
 
+When the user asks for changes in a delivered card, run `kondo move <card> building --adjust "<change>" --user-said "<their words>"`, plan with `follows` (it keeps the `task_key`), and after `deliver` move the card to review again, in the same turn.
+
 Without `.kondo/`, nothing changes.

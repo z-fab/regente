@@ -15,7 +15,8 @@ export function readInput(flag, file) {
   return fs.readFileSync(path.resolve(file), "utf8");
 }
 
-export function loadTask(file) {
+// `complete` may fill in the contract (follows) before it is checked.
+export function loadTask(file, complete = (task) => task) {
   if (!file) fail("invalid_arguments", "Send the task JSON with --task - or --task <file>.", { flag: "--task" });
   const text = readInput("--task", file);
   let task;
@@ -26,8 +27,9 @@ export function loadTask(file) {
   }
   if (!task || typeof task !== "object" || Array.isArray(task)) fail("invalid_contract", "The contract must be a JSON object.");
   if (!validId(task.id) || !validId(task.task_key ?? task.id)) fail("invalid_contract", "id and task_key take only lowercase letters, digits and hyphens.", { field: "id" });
-  checkTask(task);
-  return task;
+  const whole = complete(task);
+  checkTask(whole);
+  return whole;
 }
 
 export function assertFlag(opts, name) {

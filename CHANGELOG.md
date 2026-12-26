@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0 — 2026-12-26
+
+### Added
+- Adjust a delivery without committing it first: a contract with `follows` starts from the main checkout as it is now, with the user's own edits, and inherits the contract of the delivered run. Only the adjustment is reviewed and delivered; the criteria run on everything together.
+- `plan` lists what the user changed since the delivery (`follows.user_changes`) and what needs a new approval (`follows.approval_needed`). When nothing does, the user's request is the approval.
+
+### Fixed
+- `deliver` and `cleanup` read a file name with a tab whole.
+
 ## 1.1.1 — 2026-12-26
 
 ### Fixed

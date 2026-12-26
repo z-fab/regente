@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Marketplace for the regente plugin.",
-    "version": "1.1.1"
+    "version": "1.2.0"
   },
   "plugins": [
     {
       "name": "regente",
       "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it uncommitted for your review.",
-      "version": "1.1.1",
+      "version": "1.2.0",
       "author": {
         "name": "Fabricio Zillig"
       },

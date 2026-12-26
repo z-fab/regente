@@ -99,7 +99,10 @@ function settledState(top, run) {
   if (!delivered) return { state: "refused", safe_to_clean: true, reason: "Refused in finish; the worktree has not changed since." };
   // Runs delivered by an older version did not record the content: the diff of the worktree gives it.
   const content = run.delivered.after || Object.fromEntries(Object.entries(blobs).map(([file, item]) => [file, item.startsWith("000000") ? null : item]));
-  const missing = lost(top, content, run.delivered.head || run.base_sha);
+  const left = lost(top, content, run.delivered.head || run.base_sha);
+  // An adjustment that started from this very content and was delivered replaced it on purpose.
+  const later = left.length ? runsFor(top).filter((item) => item.delivered && item.follows?.chain.includes(run.id)) : [];
+  const missing = left.filter((file) => !later.some((item) => item.follows.base[file] === content[file] && item.delivered.after && file in item.delivered.after));
   return missing.length
     ? { state: "delivery_lost", safe_to_clean: false, reason: `The delivered content of ${named(missing)} is no longer in the main checkout nor in a commit: this worktree may have the only copy.` }
     : { state: "delivered", safe_to_clean: true, reason: "Patch applied to the main checkout by deliver, and still there or committed; the worktree has not changed since." };
@@ -128,7 +131,9 @@ export function classifyCleanup(top, run) {
     }
     if (!dirCheck.exists) {
       if (branchExists) {
-        const integration = isIntegratedInHead(top, branchRef);
+        // An adjustment starts from a commit of its own, with local changes of the user.
+        const unused = run.follows && runGit(top, ["rev-parse", branchRef]).trim() === run.base_sha && !lost(top, run.follows.base, run.follows.head).length;
+        const integration = unused ? { integrated: true, via: "base" } : isIntegratedInHead(top, branchRef);
         return integration.integrated
           ? { ...base, state: "missing_dir", safe_to_clean: true, branch_exists: true, branch_merged: true, merged_via: integration.via, reason: "Worktree already removed from disk and branch already integrated in HEAD." }
           : { ...base, state: "unmerged", safe_to_clean: false, branch_exists: true, branch_merged: false, dir_exists: false, reason: "Worktree missing, but the branch has commits outside the current HEAD." };
@@ -169,6 +174,8 @@ export function classifyCleanup(top, run) {
           ? { ...base, state: "stale_prepared", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree prepared more than 4h ago and never run." }
           : { ...base, state: "prepared", safe_to_clean: false, branch_exists: branchExists, reason: "Worktree prepared and not run yet." };
       }
+      const only = run.follows ? lost(top, run.follows.base, run.follows.head) : [];
+      if (only.length) return { ...base, state: "base_lost", safe_to_clean: false, branch_exists: branchExists, reason: `The adjustment started from local changes of ${named(only)} that are no longer in the main checkout nor in a commit: this worktree may have the only copy.` };
       return { ...base, state: "empty", safe_to_clean: true, branch_exists: branchExists, branch_merged: integration.integrated, reason: "Clean worktree with no changes." };
     }
     if (integration.integrated) {

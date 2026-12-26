@@ -88,6 +88,7 @@ If something changes in your main checkout inside the task's scope, Regente bloc
 | Ask for | What happens |
 | --- | --- |
 | A delegated task | One executor does it in a worktree, and it is verified and delivered as above. |
+| An adjustment | You ask for a change in what was delivered, committed or not. A new run starts from your checkout as it is, with your own edits, and delivers only the adjustment. |
 | Parallel tasks | Independent tasks run at the same time. You are warned if two touch the same paths. |
 | A review of a delegated change | Another model reads the diff and reports findings, which your agent checks in the code. |
 | A second opinion | One model or a panel of up to three answers a question without editing code. It can also look at screenshots. |

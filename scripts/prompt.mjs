@@ -78,6 +78,7 @@ export function promptFor(run) {
   return [
     role + brief.trim(),
     "",
+    ...(run.follows ? ["The worktree already has an earlier delivery of this work, with the changes the user made to it. Do only what is asked above and keep the rest as it is."] : []),
     "Allowed scope: " + JSON.stringify(run.allowed_paths),
     ...(run.context_dir ? [`Context (read-only copy of the checkout, outside the repository): ${run.context_dir}. Read what you need there; do not copy or edit these files.`] : []),
     "Acceptance criteria:",

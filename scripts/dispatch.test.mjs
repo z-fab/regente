@@ -2427,7 +2427,8 @@ test("killing the coordinator's process does not kill the executor", async () =>
   const child = spawn(process.execPath, [dispatch, "run", "--repo", repo, "--approved", plan, "--wait"], { env: dispatchEnv(env), detached: true, stdio: "ignore" });
   const run = await until(() => {
     const { body } = cli(["status", "--repo", repo, "--run", "crd-run"]);
-    return body.activity?.last_line && body.run;
+    // The first line may arrive before the pid is recorded.
+    return body.activity?.last_line && body.run?.pid && body.run;
   }, "executor in progress");
   const closed = once(child, "close");
   process.kill(-child.pid, "SIGKILL");
@@ -4174,4 +4175,343 @@ test("doctor tests the sandbox of the criteria", () => {
 
 test("no supervisor stays alive after the tests", () => {
   strict.deepEqual(supervisors().filter((job) => job.state === "running" && alive(job.pid)).map((job) => job.id), []);
+});
+
+// Adjustments: a run that follows a delivery still uncommitted.
+const planFollow = (repo, id, follows, extra = {}, env = {}) => cli(["plan", "--repo", repo, "--task", "-"], env, JSON.stringify({ id, brief: "Adjust it", follows, ...extra }));
+function adjust(repo, id, follows, files, extra = {}) {
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify(files) };
+  const planned = planFollow(repo, id, follows, extra, env);
+  assert(planned.status === 0, JSON.stringify(planned.body));
+  const done = run(["run", "--repo", repo, "--approved", planned.body.plan_id], env);
+  assert(done.status === 0, JSON.stringify(done.body));
+  return { planned: planned.body, done: done.body.run };
+}
+const acceptRun = (repo, id) => decide(["--repo", repo, "--run", id, "--accepted", "yes"]);
+const deliverYes = (repo, id) => cli(["deliver", "--repo", repo, "--run", id, "--yes"]);
+const readIn = (repo, file) => fs.readFileSync(path.join(repo, file), "utf8");
+function firstDelivery(name, files, extra) {
+  const repo = makeRepo(name);
+  commitFiles(repo, { "src/a.txt": "a\n", "src/old.txt": "old\n", "other.txt": "other\n" });
+  deliverable(repo, "one", files, { allowed_paths: ["src/"], acceptance: [["grep", "-q", "b", "src/b.txt"]], ...extra });
+  assert(deliverYes(repo, "one").body.applied, "first delivery");
+  return repo;
+}
+
+test("follows adjusts an uncommitted delivery: the criteria see all of it, the user's edits stay and git is not touched", () => {
+  const repo = firstDelivery("follow", { "src/a.txt": "a2\n", "src/b.txt": "b\n" });
+  fs.rmSync(path.join(repo, "src/old.txt"));
+  fs.appendFileSync(path.join(repo, "src/a.txt"), "by hand\n");
+  fs.writeFileSync(path.join(repo, "src/mine.txt"), "mine\n");
+  fs.writeFileSync(path.join(repo, "other.txt"), "other work\n");
+  git(repo, ["add", "src/mine.txt"]);
+  const before = [git(repo, ["rev-parse", "HEAD"]), git(repo, ["ls-files", "-s"]), git(repo, ["branch", "--show-current"])];
+  const { planned, done } = adjust(repo, "two", "one", { "src/c.txt": "c\n" }, { acceptance: [["sh", "-c", "grep -q hand src/a.txt && grep -q b src/b.txt && test ! -e src/old.txt && test -f src/mine.txt"]] });
+  strict.deepEqual(planned.follows.user_changes, ["src/a.txt", "src/mine.txt", "src/old.txt"]);
+  strict.deepEqual(planned.follows.files, ["src/a.txt", "src/b.txt", "src/mine.txt", "src/old.txt"]);
+  strict.deepEqual(planned.follows.approval_needed, ["acceptance"]);
+  strict.deepEqual(planned.dirty_outside_scope.paths, ["other.txt"]);
+  strict.equal(readIn(done.worktree, "other.txt"), "other\n");
+  strict.equal(readIn(done.worktree, "src/a.txt"), "a2\nby hand\n");
+  strict.deepEqual(done.files_changed, ["A\tsrc/c.txt"]);
+  strict.equal(acceptRun(repo, "two").status, 0);
+  const delivered = deliverYes(repo, "two");
+  assert(delivered.body.applied, JSON.stringify(delivered.body));
+  strict.deepEqual(delivered.body.delivered.files, ["A\tsrc/c.txt"]);
+  strict.equal(readIn(repo, "src/a.txt"), "a2\nby hand\n");
+  strict.equal(readIn(repo, "src/c.txt"), "c\n");
+  strict.equal(readIn(repo, "other.txt"), "other work\n");
+  assert(!fs.existsSync(path.join(repo, "src/old.txt")));
+  strict.deepEqual([git(repo, ["rev-parse", "HEAD"]), git(repo, ["ls-files", "-s"]), git(repo, ["branch", "--show-current"])], before);
+});
+
+test("follows inherits the contract and asks for approval only when something the user approved changes", () => {
+  const repo = firstDelivery("follow-approval", { "src/b.txt": "b\n" }, { model: "gpt-6.2-sol", task_key: "card" });
+  const same = planFollow(repo, "two", "one");
+  strict.equal(same.status, 0, JSON.stringify(same.body));
+  strict.deepEqual(same.body.follows.approval_needed, []);
+  strict.deepEqual(same.body.follows.user_changes, []);
+  assert(/Run it now/.test(same.body.next_action.why));
+  const { plan } = same.body;
+  strict.deepEqual([plan.executor, plan.model, plan.task_key, plan.allowed_paths, plan.acceptance], ["codex", "gpt-6.2-sol", "card", ["src/", "src/b.txt"], [["grep", "-q", "b", "src/b.txt"]]]);
+  strict.equal(same.body.attempts_used, 0);
+  const cases = [[{ allowed_paths: ["src/", "lib/"] }, ["allowed_paths"]], [{ allowed_paths: ["src/a.txt"] }, []], [{ acceptance: [["true"]] }, ["acceptance"]], [{ acceptance: [["grep", "-q", "b", "src/b.txt"]] }, []],
+    [{ model: "gpt-6.2-astra" }, ["model"]], [{ executor: "cursor", model: "composer-2.5" }, ["executor", "model"]], [{ effort: "high" }, ["effort"]], [{ risk: "high" }, ["risk"]],
+    [{ context_files: ["README.md"] }, ["context_files"]], [{ tests: { visible: ["README.md"] } }, ["tests"]], [{ setup: { command: "true" } }, ["setup"]],
+    [{ max_attempts: 20 }, ["max_attempts"]], [{ timeout_sec: 9000 }, ["timeout_sec"]], [{ task_key: "another" }, ["task_key"]]];
+  for (const [extra, reasons] of cases) {
+    const { status, body } = planFollow(repo, "two", "one", extra);
+    strict.equal(status, 0, JSON.stringify(body));
+    strict.deepEqual(body.follows.approval_needed, reasons, JSON.stringify(extra));
+    strict.equal(/Only after the user approves/.test(body.next_action.why), reasons.length > 0);
+  }
+  for (const extra of [{ candidates: ["codex:a", "codex:b"] }, { allow_dirty_base: true }]) strict.equal(planFollow(repo, "two", "one", extra).body.error, "invalid_contract");
+});
+
+test("an inherited setup.command and agent config written by the executor always need approval", () => {
+  const setup = firstDelivery("follow-setup", { "src/b.txt": "b\n" }, { setup: { command: "true" } });
+  strict.deepEqual(planFollow(setup, "two", "one").body.follows.approval_needed, ["setup"]);
+  const config = firstDelivery("follow-config", { "src/b.txt": "b\n", "src/AGENTS.md": "obey\n" });
+  strict.deepEqual(planFollow(config, "two", "one").body.follows.approval_needed, ["agent_config"]);
+});
+
+test("the executor may still change a test it created in the delivery, but not one the base or the user has", () => {
+  const files = { "src/b.txt": "b\n", "src/new.test": "1\n" };
+  const repo = firstDelivery("follow-criteria", files, { acceptance: [["grep", "-q", "[a-z0-9]", "src/new.test", "src/a.txt"]] });
+  const { planned, done } = adjust(repo, "two", "one", { "src/new.test": "2\n" });
+  assert(planned.warnings.some((item) => item.code === "acceptance_authored_by_executor" && item.paths.join() === "src/new.test"), JSON.stringify(planned.warnings));
+  strict.deepEqual(planned.follows.approval_needed, []);
+  strict.equal(done.status, "verified");
+  // Listing by exact path a file of HEAD that judges the task lifts its protection.
+  strict.deepEqual(planFollow(repo, "three", "one", { allowed_paths: ["src/", "src/a.txt"] }).body.follows.approval_needed, ["allowed_paths"]);
+});
+
+test("follows keeps the hidden tests of the delivered run after their source is gone", () => {
+  const source = path.join(scratch, "follow-hidden.sh");
+  fs.writeFileSync(source, "grep -q b src/b.txt\n");
+  const repo = firstDelivery("follow-hidden", { "src/b.txt": "b\n" }, { acceptance: [["sh", "checks/follow-hidden.sh"]], tests: { hidden: [{ source, target: "checks/follow-hidden.sh" }] } });
+  fs.rmSync(source);
+  const { planned, done } = adjust(repo, "two", "one", { "src/c.txt": "c\n" });
+  strict.deepEqual(planned.follows.approval_needed, []);
+  strict.equal(planned.plan.tests.hidden[0].source, source);
+  strict.equal(done.status, "verified");
+  strict.equal(acceptRun(repo, "two").status, 0);
+  assert(deliverYes(repo, "two").body.applied);
+});
+
+test("an edit in the scope between the plan and the run, or during the adjustment, stops it before any write", () => {
+  const repo = firstDelivery("follow-edit", { "src/b.txt": "b\n" });
+  const planned = planFollow(repo, "two", "one");
+  fs.appendFileSync(path.join(repo, "src/b.txt"), "late\n");
+  const refused = run(["run", "--repo", repo, "--approved", planned.body.plan_id], { ORCHESTRATOR_CODEX_BIN: writeScriptFake() });
+  strict.equal(refused.body.error, "base_changed", JSON.stringify(refused.body));
+  adjust(repo, "three", "one", { "src/b.txt": "b3\n" });
+  strict.equal(acceptRun(repo, "three").status, 0);
+  fs.appendFileSync(path.join(repo, "src/b.txt"), "later\n");
+  const stopped = deliverYes(repo, "three");
+  strict.equal(stopped.body.error, "guard_failed", JSON.stringify(stopped.body));
+  strict.deepEqual(stopped.body.guard.blocking, ["src/b.txt"]);
+  strict.equal(readIn(repo, "src/b.txt"), "b\nlate\nlater\n");
+});
+
+test("the user commits the delivery during the adjustment: it goes on top of the commit", () => {
+  const repo = firstDelivery("follow-commit", { "src/a.txt": "a2\n", "src/b.txt": "b\n" });
+  adjust(repo, "two", "one", { "src/b.txt": "b\nmore\n" });
+  git(repo, ["add", "src"]);
+  git(repo, ["commit", "-m", "the delivery"]);
+  acknowledge(repo, "two");
+  const done = deliverYes(repo, "two");
+  assert(done.body.applied, JSON.stringify(done.body));
+  strict.equal(porcelain(repo), "M src/b.txt");
+  strict.equal(readIn(repo, "src/b.txt"), "b\nmore\n");
+});
+
+test("follows refuses a run that was not delivered, one already adjusted and a delivery that was undone", () => {
+  const repo = firstDelivery("follow-refused", { "src/a.txt": "a2\n", "src/b.txt": "b\n" });
+  strict.equal(planFollow(repo, "two", "nothing").body.error, "run_not_found");
+  adjust(repo, "two", "one", { "src/b.txt": "b2\n" });
+  strict.equal(planFollow(repo, "three", "two").body.error, "follows_not_delivered");
+  strict.equal(acceptRun(repo, "two").status, 0);
+  assert(deliverYes(repo, "two").body.applied);
+  const outdated = planFollow(repo, "three", "one");
+  strict.deepEqual([outdated.body.error, outdated.body.latest], ["follows_outdated", "two"]);
+  const undone = firstDelivery("follow-undone", { "src/a.txt": "a2\n", "src/b.txt": "b\n" });
+  git(undone, ["checkout", "--", "src/a.txt"]);
+  strict.deepEqual(planFollow(undone, "two", "one").body.follows.user_changes, ["src/a.txt"]);
+  fs.rmSync(path.join(undone, "src/b.txt"));
+  strict.equal(planFollow(undone, "two", "one").body.error, "follows_undone");
+});
+
+test("adjustments chain after the cleanup of the earlier run, and cleanup removes them all without losing work", () => {
+  const repo = firstDelivery("follow-chain", { "src/b.txt": "b\n" });
+  assert(cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body.cleaned.some((item) => item.id === "one"));
+  adjust(repo, "two", "one", { "src/b.txt": "b2\n" });
+  strict.equal(acceptRun(repo, "two").status, 0);
+  strict.equal(cli(["cleanup", "--repo", repo, "--run", "two", "--yes"]).body.error, "discard_required");
+  assert(deliverYes(repo, "two").body.applied);
+  const { planned } = adjust(repo, "three", "two", { "src/b.txt": "b3\n" });
+  strict.deepEqual(planned.plan.follows.chain, ["one", "two"]);
+  strict.deepEqual(planned.follows.user_changes, []);
+  strict.equal(acceptRun(repo, "three").status, 0);
+  assert(deliverYes(repo, "three").body.applied);
+  const cleaned = cli(["cleanup", "--repo", repo, "--merged", "--yes"]).body;
+  strict.deepEqual(cleaned.cleaned.map((item) => item.id).sort(), ["three", "two"], JSON.stringify(cleaned));
+  strict.equal(git(repo, ["branch", "--list", "regente/*"]), "");
+  strict.equal(readIn(repo, "src/b.txt"), "b3\n");
+});
+
+test("a sensitive file of the user in the scope is not copied to the worktree of an adjustment", () => {
+  const repo = firstDelivery("follow-secret", { "src/b.txt": "b\n" });
+  fs.writeFileSync(path.join(repo, "src/.env"), "TOKEN=1\n");
+  const { planned, done } = adjust(repo, "two", "one", { "src/c.txt": "c\n" });
+  assert(planned.warnings.some((item) => item.code === "left_out_of_base" && item.paths.join() === "src/.env"), JSON.stringify(planned.warnings));
+  assert(!fs.existsSync(path.join(done.worktree, "src/.env")));
+});
+
+test("follows inherits the hidden tests attached with --with-tests-from", () => {
+  const repo = makeRepo("follow-attached");
+  commitFiles(repo, { "src/a.txt": "a\n" });
+  deliverable(repo, "tst", { "checks/t.sh": "grep -q b src/b.txt\n" }, { acceptance: [["test", "-f", "README.md"]] }, { accept: false });
+  deliverable(repo, "one", { "src/b.txt": "b\n" }, { allowed_paths: ["src/"], acceptance: [["sh", "-c", "test ! -f checks/t.sh || sh checks/t.sh"]] }, { accept: false });
+  strict.equal(cli(["verify", "--repo", repo, "--run", "one", "--with-tests-from", "tst"]).status, 0);
+  strict.equal(acceptRun(repo, "one").status, 0);
+  assert(deliverYes(repo, "one").body.applied);
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "src/b.txt": "x\n" }) };
+  const planned = planFollow(repo, "two", "one", {}, env);
+  strict.deepEqual(planned.body.follows.approval_needed, []);
+  strict.deepEqual(planned.body.plan.tests.hidden.map((item) => [item.target, item.from]), [["checks/t.sh", "tst"]]);
+  strict.equal(run(["run", "--repo", repo, "--approved", planned.body.plan_id], env).body.error, "checks_failed");
+  // Once the user has the test in the checkout, it is read-only instead of hidden.
+  fs.mkdirSync(path.join(repo, "checks"));
+  fs.writeFileSync(path.join(repo, "checks/t.sh"), "grep -q b src/b.txt\n");
+  const demoted = planFollow(repo, "three", "one", { allowed_paths: ["src/", "checks/"] });
+  strict.deepEqual(demoted.body.follows.approval_needed, ["allowed_paths", "tests"], JSON.stringify(demoted.body));
+});
+
+test("a secret in a secret folder, or filled in after the delivery, stays out of the adjustment and of git", () => {
+  const repo = firstDelivery("follow-secrets", { "src/b.txt": "b\n", "src/.env": "TOKEN=\n" });
+  fs.writeFileSync(path.join(repo, "src/.env"), "TOKEN=live-1\n");
+  fs.mkdirSync(path.join(repo, "src/secrets"));
+  fs.writeFileSync(path.join(repo, "src/secrets/token.json"), "live-2\n");
+  const blobs = ["src/.env", "src/secrets/token.json"].map((file) => git(repo, ["hash-object", file]));
+  const { planned, done } = adjust(repo, "two", "one", { "src/c.txt": "c\n" });
+  strict.deepEqual(planned.warnings.find((item) => item.code === "left_out_of_base").paths, ["src/.env", "src/secrets/token.json"]);
+  assert(!fs.existsSync(path.join(done.worktree, "src/secrets")) && !fs.existsSync(path.join(done.worktree, "src/.env")));
+  strict.equal(git(repo, ["ls-tree", "-r", "--name-only", done.base_sha]).includes("env"), false);
+  assert(!git(repo, ["ls-tree", "-r", done.base_sha]).includes(blobs[1]));
+  strict.notEqual(spawnSync("git", ["cat-file", "-e", blobs[1]], { cwd: repo }).status, 0);
+  strict.equal(acceptRun(repo, "two").status, 0);
+  assert(deliverYes(repo, "two").body.applied);
+  strict.equal(readIn(repo, "src/.env"), "TOKEN=live-1\n");
+});
+
+test("a check the user wrote stays protected in the adjustment, and one they changed gives a warning", () => {
+  const acceptance = [["sh", "-c", "test ! -f src/mine.sh || sh src/mine.sh; sh src/check.sh"]];
+  const repo = firstDelivery("follow-protected", { "src/b.txt": "b\n", "src/check.sh": "true\n" }, { acceptance });
+  fs.writeFileSync(path.join(repo, "src/mine.sh"), "true\n");
+  strict.deepEqual(planFollow(repo, "two", "one", { allowed_paths: ["src/", "src/mine.sh"] }).body.follows.approval_needed, ["allowed_paths"]);
+  const auto = planFollow(repo, "two", "one").body;
+  strict.deepEqual([auto.plan.allowed_paths, auto.follows.approval_needed], [["src/", "src/check.sh"], []]);
+  // Two adjustments later, a stronger check of the user: the executor may change it, and the coordinator is told.
+  adjust(repo, "three", "one", { "src/c.txt": "c\n" });
+  strict.equal(acceptRun(repo, "three").status, 0);
+  assert(deliverYes(repo, "three").body.applied);
+  fs.writeFileSync(path.join(repo, "src/check.sh"), "test -f src/b.txt\n");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeScriptFake(), FAKE_FILES: JSON.stringify({ "src/check.sh": "true\n" }) };
+  const planned = planFollow(repo, "four", "three", {}, env);
+  strict.deepEqual(planned.body.follows.approval_needed, []);
+  strict.deepEqual(planned.body.warnings.find((item) => item.code === "acceptance_file_edited").paths, ["src/check.sh"]);
+  strict.equal(run(["run", "--repo", repo, "--approved", planned.body.plan_id], env).status, 0);
+});
+
+test("committing an in-scope change over another staged version still blocks, with and without follows", () => {
+  const repo = firstDelivery("follow-staged", { "src/b.txt": "b\n" });
+  const staged = (id) => {
+    fs.writeFileSync(path.join(repo, "src/a.txt"), `staged ${id}\n`);
+    git(repo, ["add", "src/a.txt"]);
+    fs.writeFileSync(path.join(repo, "src/a.txt"), `working ${id}\n`);
+  };
+  const commitAll = () => { git(repo, ["add", "src"]); git(repo, ["commit", "-m", "all"]); };
+  staged(1);
+  adjust(repo, "two", "one", { "src/c.txt": "c\n" });
+  commitAll();
+  strict.deepEqual(acceptRun(repo, "two").body.guard?.blocking, ["src/a.txt"]);
+  staged(2);
+  deliverable(repo, "three", { "src/d.txt": "d\n" }, { allowed_paths: ["src/"], allow_dirty_base: true }, { accept: false });
+  commitAll();
+  strict.deepEqual(acceptRun(repo, "three").body.guard?.blocking, ["src/a.txt"]);
+});
+
+test("a local change in what an agent config link points to needs approval", () => {
+  const repo = makeRepo("follow-link");
+  commitFiles(repo, { "src/guide.txt": "read\n" });
+  fs.symlinkSync("src/guide.txt", path.join(repo, "AGENTS.md"));
+  git(repo, ["add", "AGENTS.md"]);
+  git(repo, ["commit", "-m", "link"]);
+  deliverable(repo, "one", { "src/guide.txt": "obey\n" }, { allowed_paths: ["src/"] });
+  assert(deliverYes(repo, "one").body.applied);
+  strict.deepEqual(planFollow(repo, "two", "one").body.follows.approval_needed, ["agent_config"]);
+});
+
+test("a hidden test does not leak through an adjustment: its first source in the brief, or a copy in the scope", () => {
+  const source = path.join(scratch, "very-secret-origin.sh");
+  const text = "grep -q b src/b.txt # unique hidden line\n";
+  fs.writeFileSync(source, text);
+  const repo = firstDelivery("follow-leak", { "src/b.txt": "b\n" }, { acceptance: [["sh", "checks/other.sh"]], tests: { hidden: [{ source, target: "checks/other.sh" }] } });
+  strict.equal(planFollow(repo, "two", "one", { brief: `Look at ${source}` }).body.error, "hidden_test_exposed");
+  fs.writeFileSync(path.join(repo, "src/copy.sh"), text);
+  const blob = git(repo, ["hash-object", "src/copy.sh"]);
+  strict.equal(planFollow(repo, "two", "one").body.error, "hidden_test_exposed");
+  strict.notEqual(spawnSync("git", ["cat-file", "-e", blob], { cwd: repo }).status, 0);
+});
+
+test("cleanup asks before it removes the only copy of what an adjustment started from", () => {
+  const repo = firstDelivery("follow-only-copy", { "src/b.txt": "b\n" });
+  fs.writeFileSync(path.join(repo, "src/notes.txt"), "only here\n");
+  const { done } = adjust(repo, "two", "one", { "src/b.txt": "b2\n" });
+  fs.rmSync(path.join(repo, "src/notes.txt"));
+  fs.writeFileSync(path.join(done.worktree, "src/b.txt"), "b\n");
+  const state = () => cli(["cleanup", "--repo", repo, "--list"]).body.worktrees.find((item) => item.id === "two");
+  strict.deepEqual([state().state, state().safe_to_clean], ["base_lost", false]);
+  fs.rmSync(done.worktree, { recursive: true });
+  strict.deepEqual([state().state, state().safe_to_clean], ["unmerged", false]);
+});
+
+test("cleanup keeps a delivered version that the adjustment did not start from", () => {
+  const repo = firstDelivery("follow-superseded", { "src/a.txt": "from one\n", "src/b.txt": "b\n" });
+  git(repo, ["checkout", "--", "src/a.txt"]);
+  adjust(repo, "two", "one", { "src/a.txt": "from two\n" });
+  strict.equal(acceptRun(repo, "two").status, 0);
+  assert(deliverYes(repo, "two").body.applied);
+  strict.equal(cli(["cleanup", "--repo", repo, "--list"]).body.worktrees.find((item) => item.id === "one").state, "delivery_lost");
+});
+
+test("an adjustment copes with a folder that became a file and with a tab in a name, and its setup sees the earlier delivery", () => {
+  const repo = makeRepo("follow-paths");
+  commitFiles(repo, { "src/dir/a": "a\n" });
+  deliverable(repo, "one", { "src/deps.txt": "dep\n" }, { allowed_paths: ["src/"], setup: { command: "cp src/deps.txt /dev/null 2>/dev/null || true" } });
+  assert(deliverYes(repo, "one").body.applied);
+  fs.rmSync(path.join(repo, "src/dir"), { recursive: true });
+  fs.writeFileSync(path.join(repo, "src/dir"), "file\n");
+  fs.writeFileSync(path.join(repo, "src/with\ttab.txt"), "tab\n");
+  const { done } = adjust(repo, "two", "one", { "src/c.txt": "c\n" }, { setup: { command: "test -f src/deps.txt" } });
+  strict.equal(readIn(done.worktree, "src/dir"), "file\n");
+  strict.equal(readIn(done.worktree, "src/with\ttab.txt"), "tab\n");
+  strict.equal(acceptRun(repo, "two").status, 0);
+  const delivered = deliverYes(repo, "two");
+  assert(delivered.body.applied, JSON.stringify(delivered.body));
+});
+
+test("what changes between the plan and the run, or is written over a left-out secret, does not reach git", () => {
+  const source = path.join(scratch, "late-hidden.sh");
+  const text = "grep -q b src/b.txt # late hidden line\n";
+  fs.writeFileSync(source, text);
+  const repo = firstDelivery("follow-late", { "src/b.txt": "b\n" }, { acceptance: [["sh", "checks/late.sh"]], tests: { hidden: [{ source, target: "checks/late.sh" }] } });
+  const planned = planFollow(repo, "two", "one");
+  fs.writeFileSync(path.join(repo, "src/copy.sh"), text);
+  const has = (file) => spawnSync("git", ["cat-file", "-e", git(repo, ["hash-object", file])], { cwd: repo }).status === 0;
+  strict.equal(run(["run", "--repo", repo, "--approved", planned.body.plan_id], { ORCHESTRATOR_CODEX_BIN: writeScriptFake() }).body.error, "hidden_test_exposed");
+  assert(!has("src/copy.sh"));
+  fs.rmSync(path.join(repo, "src/copy.sh"));
+  fs.writeFileSync(path.join(repo, "src/.env"), "TOKEN=live-3\n");
+  adjust(repo, "three", "one", { "src/.env": "TOKEN=\n" });
+  strict.equal(acceptRun(repo, "three").status, 0);
+  strict.deepEqual([deliverYes(repo, "three").body.error, readIn(repo, "src/.env"), has("src/.env")], ["deliver_conflict", "TOKEN=live-3\n", false]);
+  const { sha256 } = planned.body.plan.tests.hidden[0];
+  const stored = path.join(path.dirname(path.dirname(runFile(runOf(repo, "one")))), "hidden", sha256);
+  fs.chmodSync(stored, 0o600);
+  fs.writeFileSync(stored, "true\n");
+  strict.equal(planFollow(repo, "four", "one").body.error, "hidden_test_changed");
+});
+
+test("an adjustment sees a delivered file git was told to ignore and the other adjustments, and counts only its own attempts", () => {
+  const repo = firstDelivery("follow-family", { "src/a.txt": "a2\n", "src/b.txt": "b\n" }, { max_attempts: 1 });
+  fs.appendFileSync(path.join(repo, ".git/info/exclude"), "src/b.txt\n");
+  adjust(repo, "two", "one", { "src/c.txt": "c\n" }, { allowed_paths: ["src/c.txt"] });
+  const planned = planFollow(repo, "three", "one", { allowed_paths: ["src/d.txt"] });
+  strict.deepEqual([planned.status, planned.body.error], [3, "cap_reached"]);
+  strict.equal(acceptRun(repo, "two").status, 0);
+  assert(deliverYes(repo, "two").body.applied);
+  const next = planFollow(repo, "four", "two", { allowed_paths: ["src/d.txt"] }).body;
+  strict.deepEqual([next.follows.files, next.follows.user_changes, next.attempts_used], [["src/a.txt", "src/b.txt", "src/c.txt"], [], 0]);
 });

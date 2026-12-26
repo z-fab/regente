@@ -58,8 +58,8 @@ export function diskContent(top, files) {
     if (!there.length) return new Map();
     git(top, ["update-index", "--add", "-z", "--stdin"], { env, input: `${there.join("\0")}\0` });
     return new Map(git(top, ["ls-files", "-s", "-z"], { env }).split("\0").filter(Boolean).map((line) => {
-      const [meta, file] = line.split("\t");
-      return [file, meta.split(" ").slice(0, 2).join(" ")];
+      const tab = line.indexOf("\t");
+      return [line.slice(tab + 1), line.slice(0, tab).split(" ").slice(0, 2).join(" ")];
     }));
   });
   return Object.fromEntries(files.map((file) => [file, found.get(file) ?? null]));
@@ -84,11 +84,12 @@ export function differing(top, content) {
   return files.filter((file) => (content[file] ? changed.has(file) : onDisk(top, file)));
 }
 
-function treeContent(top, ref) {
+// Map { path => "<mode> <blob>" } of a commit or tree.
+export function treeContent(top, ref) {
   return new Map(git(top, ["ls-tree", "-r", "-z", ref]).split("\0").filter(Boolean).map((line) => {
-    const [meta, file] = line.split("\t");
-    const [mode, , blob] = meta.split(" ");
-    return [file, `${mode} ${blob}`];
+    const tab = line.indexOf("\t");
+    const [mode, , blob] = line.slice(0, tab).split(" ");
+    return [line.slice(tab + 1), `${mode} ${blob}`];
   }));
 }
 
@@ -104,14 +105,46 @@ export function lost(top, content, since) {
   return left.filter((file) => (head.get(file) ?? null) !== content[file] && !committed.has(`${content[file]}\t${file}`));
 }
 
+// A commit with `head` and what the main checkout has now in `files`, for a worktree to start from. No branch
+// points to it, the real index is not touched, and the same content always gives the same commit. A directory
+// (a submodule or a nested repository) is skipped.
+export function checkoutBase(top, head, files) {
+  const skipped = files.filter((file) => lstat(path.join(top, file))?.isDirectory());
+  const wanted = [...new Set(files)].filter((file) => !skipped.includes(file)).sort();
+  if (!wanted.length) return { base: head, content: {}, skipped };
+  const content = diskContent(top, wanted);
+  const tree = withIndex((env) => {
+    git(top, ["read-tree", head], { env });
+    for (const file of wanted) git(top, ["update-index", "--force-remove", "--", file], { env });
+    git(top, ["update-index", "-z", "--index-info"], { env, input: wanted.filter((file) => content[file]).map((file) => `${content[file]}\t${file}\0`).join("") });
+    return git(top, ["write-tree"], { env }).trim();
+  });
+  if (tree === git(top, ["rev-parse", `${head}^{tree}`]).trim()) return { base: head, content, skipped };
+  const date = git(top, ["show", "-s", "--format=%ct +0000", head]).trim();
+  const who = { NAME: "Regente", EMAIL: "regente@localhost", DATE: date };
+  const env = { ...process.env, ...Object.fromEntries(["AUTHOR", "COMMITTER"].flatMap((role) => Object.entries(who).map(([key, value]) => [`GIT_${role}_${key}`, value]))) };
+  return { base: git(top, ["commit-tree", tree, "-p", head, "-m", "State of the main checkout for an adjustment (Regente)"], { env }).trim(), content, skipped };
+}
+
+// What is left of a delivery: `lost` as above, and `gone` when every file is back to what HEAD has.
+export function deliveredLeft(top, run) {
+  const content = run.delivered.after;
+  const files = Object.keys(content);
+  const missing = lost(top, content, run.delivered.head || run.base_sha);
+  if (!missing.length || missing.length < files.length) return { lost: missing, gone: false };
+  const head = treeContent(top, "HEAD");
+  return { lost: missing, gone: !differing(top, Object.fromEntries(files.map((file) => [file, head.get(file) ?? null]))).length };
+}
+
 // The accepted patch on top of `head`, computed by git alone, without a worktree: nothing the setup or
 // the criteria write can enter it. The local changes the user has in its paths (allow_dirty_base) are part
 // of what it goes on top of: the criteria check the files as they will be. Returns the resulting tree, the
 // patch and, for every accepted path, its content (`content`) and what it has now (`before`): the same in
-// both when the main checkout already has the change.
-export function patchOn(repo, head, patch, paths) {
+// both when the main checkout already has the change. `around` lists other files whose local changes the patch
+// was made on (follows): they enter the tree, so the criteria see them, but are never written.
+export function patchOn(repo, head, patch, paths, around = []) {
   const committed = treeContent(repo, head);
-  const local = differing(repo, Object.fromEntries(paths.map((file) => [file, committed.get(file) ?? null])));
+  const local = differing(repo, Object.fromEntries([...new Set([...paths, ...around])].map((file) => [file, committed.get(file) ?? null])));
   const kept = Object.entries(diskContent(repo, local));
   return withIndex((env) => {
     git(repo, ["read-tree", head], { env });
@@ -125,6 +158,7 @@ export function patchOn(repo, head, patch, paths) {
     const [now, then] = [start, tree].map((ref) => treeContent(repo, ref));
     const contentOf = (map) => Object.fromEntries([...new Set([...paths, ...changed])].map((file) => [file, map.get(file) ?? null]));
     return {
+      start,
       tree,
       patch: git(repo, ["diff-index", "--cached", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", start], { env, encoding: "buffer" }),
       content: contentOf(then),

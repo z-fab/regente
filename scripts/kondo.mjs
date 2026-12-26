@@ -27,7 +27,7 @@ export async function suggestKondo(task, result, runsFor, finishing = false, del
       }
       // A review covers only this run. Do not mistake a worktree without a commit for a delivery that is
       // already in the main checkout.
-      if (runsFor(repo).some(r => r.id !== task.id && r.role !== "explore" &&
+      if (runsFor(repo).some(r => r.id !== task.id && !task.follows?.chain.includes(r.id) && r.role !== "explore" &&
           r.status !== "cleaned" && !(task.group && r.group === task.group) && (r.task_key === card || r.id === card))) {
         hint.message = "The card has other runs. Check the combined delivery and its evidence.";
         return;

@@ -18,6 +18,7 @@ import { blockingPool, detectAuth, detectLimit, markLimited, modelFailure } from
 import { complete, errorResult, fail, next, step } from "./output.mjs";
 import { readPlan } from "./plan.mjs";
 import { active, phase, runBounded, supervising } from "./process.mjs";
+import { sameBase } from "./follow.mjs";
 import { feedbackOf, promptFor, TAKE_FEEDBACK } from "./prompt.mjs";
 import {
   acquireLock, dispatcherStamp, ensureDir, hash, pidAlive, processStamp, readRun, readText, repoKey, runPath, runsFor,
@@ -43,13 +44,14 @@ function checkPrepare(top, task) {
   if (fs.existsSync(runPath(top, task.id))) fail("id_in_use", `This id already has a run. Use status --run ${task.id} or run --run ${task.id}.`, { next_action: step.status(task.id) });
   const quota = budget(top, task);
   if (!quota.remaining) fail("cap_reached", undefined, { exit: 3, ...quota });
-  const dirty = dirtySplit(top, task.allowed_paths).in_scope.length > 0;
+  const dirty = !task.follows && dirtySplit(top, task.allowed_paths).in_scope.length > 0;
   if (dirty && (!task.dirty || task.allow_dirty_base !== true)) {
     fail("dirty_checkout", "Dirty checkout. The worktree would not receive these changes. Confirm allow_dirty_base or clean the checkout.");
   }
   const base = resolveSha(top, task.base_sha);
-  if (base !== resolveSha(top, "HEAD")) fail("base_changed", "The base changed. Create the plan again for HEAD.");
-  for (const previous of runsFor(top).filter(r => r.task_key === task.task_key && r.status !== "cleaned" && r.executor !== task.executor && !(task.group && r.group === task.group))) {
+  if (task.follows && !sameBase(top, task)) fail("base_changed", "The main checkout changed since the plan. Create the plan again, so the adjustment starts from what is there now.");
+  if (!task.follows && base !== resolveSha(top, "HEAD")) fail("base_changed", "The base changed. Create the plan again for HEAD.");
+  for (const previous of runsFor(top).filter(r => r.task_key === task.task_key && r.status !== "cleaned" && !(task.follows && (task.follows.chain.includes(r.id) || r.verdict?.accepted === false)) && r.executor !== task.executor && !(task.group && r.group === task.group))) {
     if (runningState(previous) || computeDiffHash(previous).paths.length) {
       const done = previous.status === "delivered" || previous.verdict?.accepted === false;
       fail("previous_work_pending", `This task has earlier work in ${previous.id}. Finish or clean it up before switching executors.`, { run: previous.id,
@@ -127,6 +129,7 @@ function prepare(opts) {
       id: task.id,
       task_key: task.task_key || task.id,
       ...(task.group ? { group: task.group } : {}),
+      ...(task.follows ? { follows: task.follows } : {}),
       repo: top,
       status: "prepared",
       executor: task.executor,

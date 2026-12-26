@@ -86,7 +86,8 @@ const distinctive = (name) => name.length > 4 && /[./_-]/.test(name);
 
 // Checks the contract tests against the base and keeps the hidden ones in the state, by content hash.
 // `exposed` lists the checkout files and directories the contract already hands to the executor.
-export function storeTests(repo, base, task, { exposed = [], attached = false } = {}) {
+// `inherited` lists hidden tests an earlier run already stored: they keep their first source and its names.
+export function storeTests(repo, base, task, { exposed = [], attached = false, inherited = [] } = {}) {
   const { visible = [], hidden = [] } = task.tests;
   const tree = baseTree(repo, base);
   const files = [...tree.keys()];
@@ -119,6 +120,13 @@ export function storeTests(repo, base, task, { exposed = [], attached = false } 
     }
     if (files.some((file) => file.startsWith(`${target}/`))) fail("invalid_contract", `tests.hidden: target ${target} is a directory in the base.`, { field: "tests.hidden" });
     const sha = sha256(data);
+    const before = inherited.find((item) => item.target === target && item.sha256 === sha);
+    if (before) {
+      const first = path.resolve(repo, before.source);
+      const places = [first, ...(fs.existsSync(first) ? [fs.realpathSync(first)] : [])];
+      if (exposed.some((item) => places.some((file) => file === item || file.startsWith(item + path.sep)))) fail("hidden_test_exposed", `tests.hidden: the source of ${target} also goes to the executor through context_files or setup.`, { field: "tests.hidden" });
+      return { ...before, names: [...new Set([...before.names, ...secretNames(tree, task.allowed_paths, target, [])])] };
+    }
     const file = path.join(dir, sha);
     if (!fs.existsSync(file)) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

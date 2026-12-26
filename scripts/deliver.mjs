@@ -74,8 +74,11 @@ function deliverRun(repo, opts) {
     if (!saved) return changedMeanwhile(run);
     return { code: 8, body: { error, head, ...body, next_action: [...retrySteps(run, "The executor receives what failed on the current HEAD of the repository."), ...more], run: saved } };
   };
+  // What stayed out of the worktree of an adjustment is not read here either.
+  const apart = diff.paths.filter((file) => run.follows?.left_out.includes(file));
+  if (apart.length) return stop("deliver_conflict", { files: apart, message: "The diff writes files the main checkout already has and that were not copied to the worktree, such as a sensitive file. Nothing was applied.", next_action: retrySteps(run, "The executor has to leave these files alone: refuse the diff with that reason first.") });
   const raw = rawContent(repo, diff.paths);
-  const made = patchOn(repo, head, diff.patch, diff.paths);
+  const made = patchOn(repo, head, diff.patch, diff.paths, Object.keys(run.follows?.base || {}));
   if (made.conflict) {
     return failed("deliver_conflict", { detail: made.conflict, message: "The accepted patch does not apply cleanly to the current HEAD of the main checkout, with the local changes it has in the same files. Nothing was applied." });
   }
@@ -96,6 +99,8 @@ function deliverRun(repo, opts) {
     const gitDir = runGit(box, ["rev-parse", "--absolute-git-dir"]).trim();
     linkBox(run, box);
     if (afterPatch) checkoutTree(box, gitDir, made.tree);
+    // An adjustment was approved with the setup running on the deliveries it follows, and prepare already did it.
+    else if (run.follows) checkoutTree(box, gitDir, made.start);
     if (setup?.command) {
       assertSetupCommand(setup.command);
       // The checkout may have changed while the box was created: from here on, only the setup may touch the links.
@@ -123,7 +128,7 @@ function deliverRun(repo, opts) {
     if (!afterPatch) checkoutTree(box, gitDir, made.tree);
     const drift = boxDrift(box, gitDir, made);
     if (drift.length) return stop("deliver_setup_changed_files", { files: drift, next_action: step.deliver(run.id, "Runs setup.command before the patch, or repeats after the setup stops changing files.") });
-    const { checks, mutated } = runCriteria(run, box, { gitDir, ref: head, paths: files });
+    const { checks, mutated } = runCriteria(run, box, { gitDir, ref: run.follows ? made.tree : head, paths: files });
     if (checks.some(sandboxFailed)) {
       return stop("verification_unavailable", { message: `${MESSAGES.verification_unavailable} Nothing was applied.`, checks, next_action: step.deliver(run.id, "Repeats the delivery, with the missing permission.") });
     }

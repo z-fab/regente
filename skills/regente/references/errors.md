@@ -53,6 +53,9 @@ Every command prints one JSON object to stdout.
 
 | Code | What to do |
 | --- | --- |
+| `follows_not_delivered` | `follows` takes only a delivered run. For another one, use `run --run`. |
+| `follows_outdated` | Follow the run in `latest`. |
+| `follows_undone` | The delivery was undone in the main checkout. Confirm with the user and make a plan without `follows`. |
 | `plan_not_found`, `plan_changed`, `new_plan_required`, `base_changed` | Make a new plan and ask for the user's ok. An old `inplace` run also gives `new_plan_required`: only `status` and `cleanup` accept it. |
 | `approval_mismatch` | Generate the `amend` proposal again and ask for the user's ok. |
 | `id_in_use` | Use another `id` or resume the run. |
@@ -173,6 +176,8 @@ They come in `warnings` and do not change the result.
 - `acceptance_file_not_listed`: a criterion cites a base file that `allowed_paths` covers only by its folder. If the executor should change it, list the exact path.
 - `acceptance_file_missing`: a criterion cites a file that the base does not have, in a folder the executor can write to. If the executor creates it, the proof is weaker. With `risk: high`, prefer `tests.hidden` or `tests.visible`.
 - `acceptance_authored_by_executor`: the executor created the files in `paths`, which the criteria cite. Read them before you accept. With `risk: high`, prefer a new plan with `tests.hidden` or `tests.visible`.
+- `acceptance_file_edited`: the user changed `paths` after an earlier run created them, and the criteria cite them. If one is a test, check in the diff that the adjustment did not weaken what the user added.
+- `left_out_of_base`: sensitive files, submodules or nested repositories in `paths` were not copied to the worktree of an adjustment.
 - `acceptance_passes_on_base`: the criterion already passes without the change and does not prove that the task was done.
 - `scope_overlap`: another open run touches the same paths.
 - `submodules_missing`, `submodules_empty`: the worktree comes without the submodules. If the task needs them, initialize them in `setup.command`.

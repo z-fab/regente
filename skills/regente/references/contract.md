@@ -25,6 +25,7 @@ Optional:
 | `setup` | `command` (one shell command as text, such as `"npm ci"`), `link`, `symlink`, `timeout_sec` (default 900). |
 | `tests` | Tests written by the coordinator. See below. |
 | `candidates` | See [best-of-n.md](best-of-n.md). |
+| `follows` | The id of a delivered run to adjust. See [Adjustments](#adjustments). |
 
 An unknown field is an error.
 
@@ -33,6 +34,22 @@ An unknown field is an error.
 - `setup.command` runs outside the sandbox, in your environment, before the executor and again in `deliver`, there on the current HEAD without the patch. Always show it to the user.
 - A review is also required when a path has a sensitive name as a segment: auth, security, permissions, migrations, payments, billing, wallet, secrets, credentials or production. Without `risk: high`, any level of independence is enough.
 - To widen the scope, `amend --run <id> --allow-path <path>` returns a proposal and its hash. Repeat with `--approved <hash>` only after the user's ok. The previous verification, reviews and verdict stop counting.
+
+## Adjustments
+
+```json
+{"id": "fix-login-2", "follows": "fix-login", "brief": "Keep the query string in the return URL"}
+```
+
+`follows` continues a delivery that may still be uncommitted. Everything but `id` and `brief` comes from the delivered run; what you give replaces it. A new `executor` without `model` uses that CLI's default. The attempts start again from zero. It does not go with `candidates` or `allow_dirty_base`.
+
+- **Where it starts.** The worktree has HEAD plus what is now in the main checkout: the local changes inside `allowed_paths` and the files of the earlier deliveries. The user's own edits are included and listed in `follows.user_changes`: tell the user. Changes elsewhere stay out, in `dirty_outside_scope`. Sensitive files, submodules and nested repositories stay out, in `left_out_of_base`.
+- **No commit for the user.** That state is a commit only on the `regente/<id>` branch, which `cleanup` removes. The user's branch, HEAD and index do not change. Do not push `regente/*` branches: they may hold uncommitted work.
+- **When it needs the user's ok.** `follows.approval_needed` lists why. It is empty when nothing the user approved changes: scope, criteria, tests, executor, model, effort, risk, context, limits and `task_key`. `setup` is always there when the contract has a `setup.command`, and `agent_config` when the uncommitted work touches agent configuration: both would use, outside the sandbox, what an executor wrote and nobody approved yet.
+- **Tests.** Hidden tests come along, also those attached with `--with-tests-from`. One that is already in the checkout, at its place, becomes read-only instead of hidden.
+- **What is checked.** The diff, the review and the delivery have only the adjustment. The criteria run on the earlier delivery plus the adjustment.
+- **If the checkout changes.** An edit in the scope after the plan gives `base_changed`, and after the run starts the guard blocks. Committing the delivery meanwhile is fine: acknowledge the new HEAD and deliver.
+- **Next adjustment.** Follow the last delivered run (`follows_outdated` names it). It works after the earlier worktree was cleaned up.
 
 ## Acceptance criteria
 
@@ -124,4 +141,4 @@ If a check fails, nothing is applied: `deliver_conflict` (the patch does not app
 
 ## Cleanup
 
-`cleanup --merged --yes`, and `cleanup --run <id> --yes` without `--discard`, only remove a worktree with nothing to lose. A delivered one counts only while the delivered content is in the main checkout or in a commit; otherwise its state is `delivery_lost`. Content that is only in the worktree's index gives `staged_changes`, a submodule or nested repository with files gives `submodule_content` (Regente does not look for work inside it), and a commit on a detached HEAD gives `unmerged`. These need `--discard`, with the user's ok.
+`cleanup --merged --yes`, and `cleanup --run <id> --yes` without `--discard`, only remove a worktree with nothing to lose. A delivered one counts only while the delivered content is in the main checkout or in a commit; otherwise its state is `delivery_lost`. An adjustment without a diff counts only while the local changes it started from are still there; otherwise it is `base_lost`. Content that is only in the worktree's index gives `staged_changes`, a submodule or nested repository with files gives `submodule_content` (Regente does not look for work inside it), and a commit on a detached HEAD gives `unmerged`. These need `--discard`, with the user's ok.

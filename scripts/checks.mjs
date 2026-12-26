@@ -5,7 +5,7 @@ import { fail } from "./output.mjs";
 import { dropBox, openBoxes, runWorktreesDir, scratchRoot, sleepMs, stateRoot } from "./state.mjs";
 
 const text = value => typeof value === "string" && value.trim() && !value.includes("\0");
-const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates".split(" "));
+const fields = new Set("id task_key brief allowed_paths acceptance executor model effort risk max_attempts timeout_sec context_files allow_dirty_base setup tests candidates follows".split(" "));
 const REMOVED = { role: "role was removed: the executor and model come from the contract or the config", profile: "profile was removed: give executor and model",
   isolation: "every run uses a worktree", confirm_inplace: "inplace was removed", base_sha: "the plan always starts from HEAD", repo: "use --repo on the command line", brief_path: "put the request in brief",
   guard_ignore: "the guard has a single rule: a change outside allowed_paths does not block, and acceptance requires --ack",

@@ -107,6 +107,12 @@ export function guardStatus(run) {
   const top = repoTop(run.repo);
   const current = snapshot(top);
   const diff = snapshotDiff(run.main_snapshot, current);
+  // In an adjustment, the user may commit what it started from: the same mode and blob, now in HEAD and on disk,
+  // with nothing else staged before that the commit would have lost.
+  const started = run.follows?.base || {};
+  const committed = (file) => diff.head_changed && file in started && !(file in current.entries) && (headEntry(top, file) === started[file])
+    && [undefined, started[file] ?? `000000 ${"0".repeat(40)}`].includes(run.main_snapshot.staged?.[file]);
+  diff.paths = diff.paths.filter((file) => !committed(file));
   const blocking = diff.paths.filter((file) => inScope(file, run.allowed_paths));
   const changes = diff.paths.filter((file) => !blocking.includes(file))
     .map((file) => ({ label: file, id: `${file}\0${contentHash(top, file)}\0${indexBlob(top, file)}` }));
@@ -142,6 +148,13 @@ export function ackRequired(run, guard, given, notes) {
   if (!guard.ack_hash || given === guard.ack_hash) return null;
   return { code: 8, body: { error: "ack_required", main_changes: guard.main_changes, ack_hash: guard.ack_hash, ...(given !== undefined ? { ack_stale: true } : {}),
     next_action: next(`finish --run ${run.id} --accepted yes${typeof notes === "string" && notes ? ` --notes ${quote(notes)}` : ""} --ack ${guard.ack_hash}`, "Accepts the diff and acknowledges the changes in main_changes, after you have checked them.") } };
+}
+
+// "<mode> <blob>" of the path in HEAD, or null.
+function headEntry(top, file) {
+  const line = runGit(top, ["ls-tree", "-z", "HEAD", "--", `:(top,literal)${file}`]).split("\0")[0];
+  const [mode, , blob] = line.split("\t")[0].split(" ");
+  return line ? `${mode} ${blob}` : null;
 }
 
 // Blob of the path in the index (empty if it is not there).
