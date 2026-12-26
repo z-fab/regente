@@ -124,7 +124,7 @@ Every command prints one JSON object to stdout.
 | `review_findings` | Check the findings and accept with `--notes`. |
 | `review_incomplete` | Read `review.coverage` and repeat. |
 | `invalid_review` | The review does not follow the schema (`errors`). Repeat. |
-| `review_invalidated`, `diff_changed_before_review` | The diff or the run changed. Review again. |
+| `review_invalidated`, `diff_changed_before_review` | The diff or the run changed. Review again. Another review of the same diff does not cause this. |
 | `full_review_required` | Review without `--follow-up`. |
 | `visual_cap` | Show the images to the user. |
 | `claude_uses_agent_tool` | Use the Agent tool, or another executor. |

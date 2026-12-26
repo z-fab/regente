@@ -4,7 +4,7 @@ import { observe } from "./activity.mjs";
 import { askOrPanel } from "./ask.mjs";
 import { cleanup } from "./cleanup.mjs";
 import { deliver } from "./deliver.mjs";
-import { doctor, init } from "./doctor.mjs";
+import { doctor, init, VERSION } from "./doctor.mjs";
 import { finish } from "./finish.mjs";
 import { repoTop } from "./git.mjs";
 import { cancel } from "./group.mjs";
@@ -66,7 +66,7 @@ const HELP = {
   review: "review --repo <repo> --run <id> [--executor <e> [--model <m>]] [--effort e] [--follow-up] [--record <review.json> --diff-hash <h> [--model <m>]] [--focus \"...\"] [--attach a.png,b.png] [--only-attachments] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout]  Without --executor, uses the review default from the config. The author's executor is allowed with another model; the independence (cross_family, same_family_other_model, same_model_clean_context) is recorded. Inside Claude Code, Claude comes back as handoff.prompt_file; --record stores the subagent JSON, with the diff_hash of the handoff. The reviewer reads a disposable copy made by git, never the worktree.",
   ask: "ask [--repo <repo>] [--base <ref>] [--panel e:m,e:m[,e:m] | --executor <e> [--model <m>]] [--effort e] --question <file|-> [--out <file; directory for a panel>] [--check] [--timeout-sec 1800] [--job <id>] [--retry-on-timeout] [--attach ...] [--only-attachments]  Without --executor or --panel, uses the ask default from the config. --check validates without running. Inside Claude Code, Claude comes back as handoff.prompt_file. A change in the main checkout during the consultation is listed in main_changes.",
   finish: "finish --run <id> [--accepted yes|no] [--notes <text>] [--ack <ack_hash>] [--cleanup]  Records the acceptance or rejection; the rejection note goes to the executor in the next run --run. Accepting a best-of-n candidate refuses the others. Acceptance requires --ack when the main checkout changed outside the scope (main_changes). After deliver, --cleanup removes the worktree and the branch in the same step.",
-  deliver: "deliver --repo <repo> --run <id> [--yes [--setup-after-patch]]  Only for an accepted run. Checks the accepted patch on the current HEAD in a disposable worktree (it applies cleanly and passes the acceptance criteria, after the plan setup.command) and applies it to the main checkout, without commit or stage; the coordinator commits. Without --yes it only lists the files; with --yes it integrates and needs the user's approval. --setup-after-patch runs setup.command after the patch, which executes the executor's code outside the sandbox: only with the user's approval of the files that control it.",
+  deliver: "deliver --repo <repo> --run <id> [--yes [--setup-after-patch]]  Only for an accepted run. Checks the accepted patch on the current HEAD in a disposable worktree (it applies cleanly and passes the acceptance criteria, after the plan setup.command) and applies it to the main checkout, without commit or stage; the coordinator commits when the user approves. Without --yes it only lists the files; with --yes it applies them, which the approval of the plan covers. --setup-after-patch runs setup.command after the patch, which executes the executor's code outside the sandbox: only with the user's approval of the files that control it.",
   cleanup: "cleanup --repo <repo> (--list | --merged --yes | --run <id> --yes [--discard] [--delete-branch])  A run that was delivered (and is still in the main checkout or committed), refused or has no diff is removed without --discard; one accepted but not delivered, or with a diff, a staged change or a commit of its own, requires --discard.",
 };
 
@@ -79,6 +79,7 @@ async function main() {
       const cmd = argv[0] && !argv[0].startsWith("-") && argv[0] !== "help" ? argv[0] : argv[1];
       await emit(0, HELP[cmd] ? { usage: HELP[cmd] } : { commands: HELP });
     }
+    if (["--version", "-v", "version"].includes(argv[0])) await emit(0, { version: VERSION });
     const { cmd, opts } = parseArgs(argv);
     if (typeof opts.repo === "string" && fs.existsSync(opts.repo)) commandsFor(fs.realpathSync(opts.repo));
     if (cmd === "supervise") {
@@ -96,6 +97,12 @@ async function main() {
         await suggestKondo(readRun(repoTop(opts.repo || process.cwd()), opts.run), result, runsFor, true);
       }
     }
+    else if (cmd === "deliver") {
+      result = deliver(opts);
+      if (result.body.applied === true) {
+        await suggestKondo(readRun(repoTop(opts.repo || process.cwd()), opts.run), result, runsFor, true, true);
+      }
+    }
     else if (cmd === "plan") {
       result = plan(opts);
       await suggestKondo(result.body.plan, result, runsFor);
@@ -107,7 +114,6 @@ async function main() {
     else if (cmd === "review") result = await observe(stateRoot(), cmd, opts, dispatcherStamp, review);
     // --check only validates: it opens no job (the --job id stays free for the real consultation).
     else if (cmd === "ask") result = opts.check === true ? await askOrPanel(opts) : await observe(stateRoot(), cmd, opts, dispatcherStamp, askOrPanel);
-    else if (cmd === "deliver") result = deliver(opts);
     else if (cmd === "cleanup") result = cleanup(opts);
     else if (cmd === "status") result = status(opts);
     else {

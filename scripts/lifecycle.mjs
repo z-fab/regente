@@ -8,7 +8,7 @@ import { blockingPool } from "./limits.mjs";
 import { INDEPENDENCE, independence } from "./models.mjs";
 import { MESSAGES, next, quote, step } from "./output.mjs";
 import { failedChecks } from "./prompt.mjs";
-import { hash, pidAlive, runsFor, writeRun } from "./state.mjs";
+import { hash, latestReviews, pidAlive, runsFor, writeRun } from "./state.mjs";
 import { jobActive, readJob } from "./supervisor.mjs";
 import { assertWorktreeGit, boundTo, computeDiffHash } from "./workspace.mjs";
 
@@ -24,7 +24,7 @@ export function budget(repo, task) {
   return { attempts_used, max_attempts, remaining: Math.max(0, max_attempts - attempts_used) };
 }
 
-export const AFTER_DELIVERY = "The patch is in the main checkout, without commit or stage. Check git status and git diff and commit; then this command removes the worktree and the branch.";
+export const AFTER_DELIVERY = "The patch is in the main checkout, without commit or stage. Check git status and git diff and summarize the delivery for the user to review. After the commit, which needs their approval, this command removes the worktree and the branch.";
 
 export const weakProof = (risk) => `this proof is weaker, because whoever made the change also wrote what checks it.${risk === "high" ? " With risk high, prefer your own tests in tests.hidden or tests.visible, in a new plan." : ""}`;
 
@@ -162,14 +162,14 @@ export function pending(run, diff, stage) {
   if (stage === "verify") return null;
   if (!run.verification?.passed || !boundTo(run.verification, run, diff)) return stopRun("verification_required", step.verify(run.id), run);
   if (reviewRequired(run, diff.paths)) {
-    const latest = run.reviews?.findLast(item => item.kind !== "visual");
+    const reviews = latestReviews(run);
     // risk high requires at least another model; a sensitive path without risk high accepts any level.
     const minimum = run.risk === "high" ? "same_family_other_model" : "same_model_clean_context";
-    if (!latest?.valid || latest.coverage?.status !== "complete" || !boundTo(latest, run, diff) ||
-        INDEPENDENCE.indexOf(reviewLevel(run, latest)) < INDEPENDENCE.indexOf(minimum)) {
-      return independenceProblem(run, latest, diff) || stopRun("review_required", step.review(run.id), run);
+    if (!reviews.some((item) => item.valid && item.coverage?.status === "complete" && boundTo(item, run, diff) &&
+        INDEPENDENCE.indexOf(reviewLevel(run, item)) >= INDEPENDENCE.indexOf(minimum))) {
+      return independenceProblem(run, reviews.at(-1), diff) || stopRun("review_required", step.review(run.id), run);
     }
-    if (latest.findings && stage === "verdict" && !run.review_notes?.trim()) {
+    if (reviews.some((item) => item.findings) && stage === "verdict" && !run.review_notes?.trim()) {
       return stopRun("review_findings", next(`finish --run ${run.id} --accepted yes --notes '<decision on each finding>'`, "Accepts with the explanation of the last review findings."), run);
     }
   }
@@ -191,7 +191,9 @@ export function independenceProblem(run, review, diff) {
 // Warning when the review required by risk high is not from another family.
 export function independenceWarning(run) {
   if (run.risk !== "high") return null;
-  const latest = run.reviews?.findLast(item => item.kind !== "visual" && item.valid);
+  const together = latestReviews(run).filter((item) => item.valid);
+  const latest = together.find((item) => reviewLevel(run, item) === "cross_family") ?? together.at(-1) ??
+    run.reviews?.findLast((item) => item.kind !== "visual" && item.valid);
   if (!latest) return null;
   const level = reviewLevel(run, latest);
   return level === "cross_family" ? null

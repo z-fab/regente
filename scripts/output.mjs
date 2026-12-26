@@ -179,7 +179,7 @@ export const step = {
   accept: (id, why = "Read the whole diff and accept it if it meets the request.") => next(`finish --run ${id} --accepted yes`, why),
   refuse: (id, why = "If it does not, refuse it: the note goes to the executor in the next attempt.") => next(`finish --run ${id} --accepted no --notes '<reason>'`, why),
   decide: (id) => [step.accept(id), step.refuse(id)],
-  deliver: (id, why = "Summarize the delivery in the chat. Only with the user's approval to integrate: checks the patch on the current HEAD and applies it to the main checkout, without a commit.") => next(`deliver --run ${id} --yes`, why),
+  deliver: (id, why = "Run it now: the approval of the plan covers it, unless the user asked to see the result first. Checks the patch on the current HEAD and applies it to the main checkout, without a commit. Then summarize the delivery in the chat.") => next(`deliver --run ${id} --yes`, why),
   deliverAfterPatch: (id) => next(`deliver --run ${id} --yes --setup-after-patch`, "If the criteria need setup.command to see the patch (new dependencies, for example): runs it after the patch, so it executes the executor's code outside the sandbox. Show the user the files in the diff that control the installation (manifests, lockfiles, scripts) and run this only with their approval."),
   cleanup: (id, why = "Removes the run worktree and branch.") => next(`cleanup --run ${id} --yes --delete-branch`, why),
   discard: (id, why = "Discards the worktree with its diff. Show the diff to the user and run this only with their approval.") => next(`cleanup --run ${id} --yes --discard`, why),

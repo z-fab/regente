@@ -58,6 +58,8 @@ export function checkTask(task) {
   if (task.risk !== undefined && !["normal", "high"].includes(task.risk)) {
     fail("invalid_contract", `risk "${task.risk}" does not exist: use "normal" (the default) or "high" (security, real data, migration, concurrency, money).`, { field: "risk" });
   }
+  if (task.setup !== undefined && (!task.setup || typeof task.setup !== "object" || Array.isArray(task.setup))) fail("invalid_contract", 'setup requires an object, such as {"command": "npm ci"}.', { field: "setup" });
+  if (task.setup?.command !== undefined && !text(task.setup.command)) fail("invalid_contract", 'setup.command requires one shell command as text, such as "npm ci", not a list.', { field: "setup.command" });
   if (task.timeout_sec !== undefined && (!Number.isSafeInteger(task.timeout_sec) || task.timeout_sec <= 0)) fail("invalid_contract", "Invalid timeout_sec.", { field: "timeout_sec" });
   if (task.max_attempts !== undefined && (!Number.isSafeInteger(task.max_attempts) || task.max_attempts <= 0 || task.max_attempts > 20)) {
     fail("invalid_contract", "max_attempts must be an integer from 1 to 20.", { field: "max_attempts" });

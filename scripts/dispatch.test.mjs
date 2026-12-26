@@ -903,6 +903,57 @@ test("cross review: read-only, records cross_family, does not count an attempt, 
   assert(claude.status === 0 && claude.body.handoff?.via === "agent_tool" && claude.body.next_action.command.includes(`--record ${claude.body.handoff.record_file}`), JSON.stringify(claude.body));
 });
 
+test("two reviews of the same diff at the same time are both kept, and the findings of both are open", async () => {
+  const repo = makeRepo("parallel-reviews");
+  const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake() };
+  const opts = ["--repo", repo, "--run", "par"];
+  prepare(repo, task(repo, { id: "par", risk: "high" }), env);
+  assert(run(["run", ...opts], env).status === 0);
+  const answer = (extra) => JSON.stringify({ summary: "s", findings: [], diff_read: true, files_reviewed: ["from-executor.txt"], limitations: [], ...extra });
+  const finding = { file: "from-executor.txt", line: 1, severity: "high", summary: "error", failure_scenario: "empty input" };
+  const slow = (gate, extra) => {
+    const child = spawn(process.execPath, [dispatch, "review", ...opts, "--executor", "claude"], { env: dispatchEnv({ ...env, FAKE_GATE: gate, FAKE_REVIEW: answer(extra) }), stdio: ["ignore", "pipe", "inherit"] });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    return new Promise((resolve) => child.on("close", () => resolve(JSON.parse(out))));
+  };
+  const waiting = async (gate) => {
+    for (let i = 0; !fs.existsSync(`${gate}.waiting`); i += 1) {
+      assert(i < 600, "the slow review did not start");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const gate = path.join(scratch, "par-gate");
+  const late = slow(gate, { limitations: ["could not open a file"] });
+  await waiting(gate);
+  const quick = run(["review", ...opts, "--executor", "claude"], { ...env, FAKE_REVIEW: answer({ findings: [finding] }) });
+  assert(quick.status === 0, JSON.stringify(quick.body));
+  fs.writeFileSync(gate, "");
+  const last = await late;
+  strict.equal(last.error, "review_incomplete", JSON.stringify(last));
+  strict.deepEqual(last.review.parallel_with, [quick.body.review.label]);
+  strict.equal(run(["status", ...opts]).body.run.reviews.length, 2);
+  // The incomplete one ended last: the complete one still counts, and its finding still needs a decision.
+  strict.equal(run(["finish", ...opts, "--accepted", "yes"]).body.error, "review_findings");
+  // A decision made meanwhile is not undone by a review that arrives late.
+  const second = path.join(scratch, "par-gate-2");
+  const tardy = slow(second, {});
+  await waiting(second);
+  assert(run(["finish", ...opts, "--accepted", "yes", "--notes", "Checked."]).status === 0);
+  fs.writeFileSync(second, "");
+  strict.equal((await tardy).error, "review_invalidated");
+  strict.equal(run(["status", ...opts]).body.run.verdict.accepted, true);
+});
+
+test("setup.command has to be text, and the version is shown", () => {
+  const repo = makeRepo("setup-text");
+  const refused = run(["plan", "--repo", repo, "--task", task(repo, { id: "stx", setup: { command: ["npm", "ci"] } })]);
+  assert(refused.body.error === "invalid_contract" && refused.body.field === "setup.command", JSON.stringify(refused.body));
+  const { version } = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  strict.equal(run(["--version"]).body.version, version);
+  strict.equal(run(["doctor", "--repo", repo]).body.version, version);
+});
+
 test("follow-up requires a previous review, a decision per finding, coverage of the delta and a stable scope", () => {
   const repo = makeRepo("follow");
   const env = { ORCHESTRATOR_CODEX_BIN: writeFake("ok"), ORCHESTRATOR_CLAUDE_BIN: writeClaudeFake() };
@@ -1335,6 +1386,10 @@ if (process.env.FAKE_MODE === "claude-limit") {
   process.exit(1);
 }
 if (!args.includes("plan")) fs.writeFileSync(process.cwd() + "/from-claude.txt", "ok\\n");
+if (process.env.FAKE_GATE) {
+  fs.writeFileSync(process.env.FAKE_GATE + ".waiting", "");
+  while (!fs.existsSync(process.env.FAKE_GATE)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+}
 if (process.env.FAKE_READ_DIFF) {
   const file = prompt.split("Read the complete diff in ")[1].split(" and examine")[0];
   const text = fs.readFileSync(file, "utf8");

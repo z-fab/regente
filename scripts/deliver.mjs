@@ -61,7 +61,7 @@ function deliverRun(repo, opts) {
   const unknown = ackRequired(run, guard, acknowledged, run.verdict.notes);
   if (unknown) return unknown;
   if (opts.yes !== true) {
-    return { code: 0, body: { applied: false, files: diff.files_changed, diff_hash: diff.diff_hash, next_action: step.deliver(run.id, "Show the list in files to the user. Only with their approval to integrate.") } };
+    return { code: 0, body: { applied: false, files: diff.files_changed, diff_hash: diff.diff_hash, next_action: step.deliver(run.id, "Applies the files in the list to the main checkout, without a commit. The approval of the plan covers it.") } };
   }
   const { setup } = readPlan({ repo, approved: run.plan_id }).task;
   const afterPatch = opts["setup-after-patch"] === true;

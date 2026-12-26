@@ -5,7 +5,7 @@ import { criterionName } from "./acceptance.mjs";
 import { overlapsScope } from "./checks.mjs";
 import { insideClaudeCode } from "./executors.mjs";
 import { guardFailed, guardMessage, guardStatus } from "./guard.mjs";
-import { agentCall, blockedRun, independenceProblem, independenceWarning, isAgentConfig, saveRunSnapshot, stopRun } from "./lifecycle.mjs";
+import { agentCall, blockedRun, independenceProblem, independenceWarning, isAgentConfig, stopRun } from "./lifecycle.mjs";
 import { CLAUDE_MODELS } from "./limits.mjs";
 import { familyOf, independence } from "./models.mjs";
 import { fail, MESSAGES, next, quote, step } from "./output.mjs";
@@ -13,7 +13,7 @@ import { onExit } from "./process.mjs";
 import { REVIEW_SCHEMA } from "./prompt.mjs";
 import { activitySpec, copyAttachments, readOnlyHint, runReadOnly, visualOnly, warnRepoDefault } from "./readonly.mjs";
 import { parseReport, schemaErrorsFromFile } from "./report.mjs";
-import { dropBox, ensureDir, hash, openBoxes, readRun, repoKey, stateRoot } from "./state.mjs";
+import { dropBox, ensureDir, hash, openBoxes, readRun, repoKey, stateRoot, updateRun } from "./state.mjs";
 import { computeDiffHash, dropLinks, worktreeGit } from "./workspace.mjs";
 
 // Independent review of the diff.
@@ -86,6 +86,37 @@ function writeReviewCopy(run, tree, diff, copy) {
   return [...omitted, ...dropped].sort();
 }
 
+// The reviews another command stored since this one read the run, or null if anything else changed. Reviews
+// of the same diff can run at the same time: one does not invalidate the other.
+function reviewsSince(run, current) {
+  if ((current.rev ?? 0) === (run.rev ?? 0)) return [];
+  const rest = ({ rev, updated_at, reviews, verdict, ...others }) => JSON.stringify(others);
+  const before = run.reviews || [];
+  const now = current.reviews || [];
+  if (rest(run) !== rest(current) || JSON.stringify(now.slice(0, before.length)) !== JSON.stringify(before)) return null;
+  // Someone decided meanwhile: a review that arrives late does not undo it.
+  if (current.verdict && JSON.stringify(current.verdict) !== JSON.stringify(run.verdict)) return null;
+  return now.slice(before.length);
+}
+
+// Adds a review under the run lock. build gets the stored reviews and the ones that ran in parallel, and
+// returns the fields to change, or null to give up.
+function saveReview(repo, run, build) {
+  let stored = false;
+  try {
+    const saved = updateRun(repo, run.id, (current) => {
+      const parallel = reviewsSince(run, current);
+      const change = parallel && build(current.reviews || [], parallel);
+      stored = !!change;
+      return change ? { ...current, ...change } : null;
+    });
+    return stored ? saved : null;
+  } catch (error) {
+    if (error.code === "repo_locked") return null;
+    throw error;
+  }
+}
+
 // The content provided and the names can be checked. The reading is declared by the reviewer.
 function reviewCoverage(paths, diff, report, previous) {
   const strings = xs => Array.isArray(xs) && xs.every(x => typeof x === "string");
@@ -142,7 +173,13 @@ async function reviewRun(opts) {
     const report = parseReport(outcome.answer);
     const entry = { label, kind: "visual", executor: spec.executor, model: spec.model, effort: spec.effort, findings: report?.findings?.length ?? null, at: new Date().toISOString() };
     if (!report) return stopRun("invalid_review", undefined, run);
-    if (!saveRunSnapshot(repo, run, { ...run, reviews: [...reviews, entry] })) return stopRun("run_changed_since_snapshot", step.status(run.id));
+    let capped = false;
+    const saved = saveReview(repo, run, (stored) => {
+      capped = stored.filter(r => r.kind === "visual").length >= 2;
+      return capped ? null : { reviews: [...stored, entry] };
+    });
+    if (capped) return stopRun("visual_cap", undefined, run);
+    if (!saved) return stopRun("run_changed_since_snapshot", step.status(run.id));
     return { code: 0, body: { review: entry, report } };
   }
   if (opts.record !== undefined) return recordReview(opts, repo, run);
@@ -228,7 +265,7 @@ async function reviewRun(opts) {
       diff.text,
       supplemental ? `Truncated or binary diff. Read the complete diff in ${patch} and examine the affected content. Two markers interrupt the text. Concatenate the halves of the SHA256 receipt from the [REGENTE 1] and [REGENTE 2] lines into supplemental_sha256. Declare coverage only if you could analyze the content, binaries included. If you cannot verify it, use null and record the limitation.` : "Use supplemental_sha256 null.",
       "Changed paths: " + JSON.stringify(previous ? diff.changed : current.paths),
-      "Declare diff_read (boolean), files_reviewed (list of the exact paths actually reviewed) and limitations (list of unreachable parts, refusals or other restrictions, empty if none).",
+      "Declare diff_read (boolean), files_reviewed (list of the exact paths actually reviewed) and limitations (list of parts of the change you could not read, empty if none). This review is read-only: not running the code or the tests is expected and is not a limitation. Put what is worth trying in summary.",
       "",
       "Answer with a JSON object that follows the schema: summary and findings (severity high|medium|low, file, line or null, summary, failure_scenario). Without findings, leave findings empty.",
       agentTool ? `Answer only with the JSON object, with exactly the fields summary, findings, diff_read, files_reviewed, limitations, supplemental_sha256 and resolutions (schema in ${REVIEW_SCHEMA}).` : "",
@@ -267,24 +304,26 @@ const omittedWarning = (omitted) => (omitted?.length ? { warnings: [{ code: "rev
 
 // Stores the review and its entry, bound to the reviewed plan, base and diff.
 function storeReview(repo, run, { label, spec, before, tree, paths, report, coverage, previous, raw, omitted }) {
-  const { dir } = repoKey(repo);
-  const reviews = run.reviews || [];
-  if (report) {
-    report.findings.forEach((item, i) => { item.id = "R" + (reviews.length + 1) + "-" + (i + 1); });
-    if (previous && coverage.status === "complete") {
-      const open = report.resolutions.filter(r => ["partially_resolved", "unresolved"].includes(r.status));
-      report.findings.unshift(...previous.findings.filter(f => open.some(r => r.id === f.id)));
+  const file = path.join(repoKey(repo).dir, "reviews", label + ".json");
+  let entry;
+  const saved = saveReview(repo, run, (reviews, parallel) => {
+    if (report) {
+      report.findings.forEach((item, i) => { item.id = "R" + (reviews.length + 1) + "-" + (i + 1); });
+      if (previous && coverage.status === "complete") {
+        const open = report.resolutions.filter(r => ["partially_resolved", "unresolved"].includes(r.status));
+        report.findings.unshift(...previous.findings.filter(f => open.some(r => r.id === f.id)));
+      }
     }
-  }
-  const file = path.join(dir, "reviews", label + ".json");
-  ensureDir(path.dirname(file));
-  fs.writeFileSync(file, JSON.stringify({ executor: spec.executor, model: spec.model, effort: spec.effort, diff_hash: before, coverage, report, raw: report ? undefined : raw }, null, 2));
-  const entry = { label, mode: previous ? "follow-up" : "full", previous: previous?.label, ...(omitted?.length ? { omitted } : {}),
-    plan_id: run.plan_id, base_sha: run.base_sha, tree, paths, report_hash: hash(report),
-    coverage, valid: coverage.status === "complete", family: spec.family, ...(spec.presumed ? { presumed_family: true } : {}),
-    independence: spec.independence ?? independence(run, spec), executor: spec.executor, model: spec.model, effective_model: spec.effective_model ?? null, effort: spec.effort,
-    ...(spec.via ? { via: spec.via } : {}), diff_hash: before, file, findings: report?.findings?.length ?? null, at: new Date().toISOString() };
-  const saved = saveRunSnapshot(repo, run, { ...run, verdict: null, reviews: [...reviews, entry] });
+    ensureDir(path.dirname(file));
+    fs.writeFileSync(file, JSON.stringify({ executor: spec.executor, model: spec.model, effort: spec.effort, diff_hash: before, coverage, report, raw: report ? undefined : raw }, null, 2));
+    const together = parallel.filter((item) => item.kind !== "visual" && item.diff_hash === before).map((item) => item.label);
+    entry = { label, ...(together.length ? { parallel_with: together } : {}), mode: previous ? "follow-up" : "full", previous: previous?.label, ...(omitted?.length ? { omitted } : {}),
+      plan_id: run.plan_id, base_sha: run.base_sha, tree, paths, report_hash: hash(report),
+      coverage, valid: coverage.status === "complete", family: spec.family, ...(spec.presumed ? { presumed_family: true } : {}),
+      independence: spec.independence ?? independence(run, spec), executor: spec.executor, model: spec.model, effective_model: spec.effective_model ?? null, effort: spec.effort,
+      ...(spec.via ? { via: spec.via } : {}), diff_hash: before, file, findings: report?.findings?.length ?? null, at: new Date().toISOString() };
+    return { verdict: null, reviews: [...reviews, entry] };
+  });
   if (!saved) return stopRun("review_invalidated", step.review(run.id));
   if (!report) return stopRun("invalid_review", step.review(run.id, "Repeats the review."), saved);
   if (!entry.valid) return { code: 8, body: { error: "review_incomplete", review: entry, report,

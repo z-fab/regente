@@ -12,6 +12,8 @@ import { fail, next } from "./output.mjs";
 
 // Executor diagnostics and initial configuration.
 
+export const VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+
 // Login detectable without calling the CLI: Codex keeps the session in $CODEX_HOME/auth.json. For the others, null.
 function authOf(executor) {
   if (executor !== "codex") return null;
@@ -60,7 +62,7 @@ export function doctor(opts) {
   }
   const effective = loadConfig(top);
   const families = [...new Set(Object.values(executors).flatMap((entry) => (entry.models || []).filter((m) => !m.presumed).map((m) => m.family)))];
-  return { code: 0, body: { repo: top, origin: origin(), executors, families, criteria_sandbox: checkSandbox(), config: effective.config, config_files: effective.files,
+  return { code: 0, body: { version: VERSION, repo: top, origin: origin(), executors, families, criteria_sandbox: checkSandbox(), config: effective.config, config_files: effective.files,
     ...(effective.warnings.length ? { warnings: effective.warnings } : {}), max_attempts: MAX_ATTEMPTS,
     ...(!effective.files.global ? { next_action: next("init", "No global config: record harnesses, forbidden ones and defaults.") } : {}) } };
 }

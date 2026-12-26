@@ -3,7 +3,7 @@ import path from "node:path";
 
 // Read-only hints. Never run commands from the checkout, move cards or change the run result
 // when Kondo is not installed or the record is unreadable.
-export async function suggestKondo(task, result, runsFor, finishing = false) {
+export async function suggestKondo(task, result, runsFor, finishing = false, delivered = false) {
   if (!task || task.role === "explore") return;
   try {
     const repo = task.repo;
@@ -32,7 +32,12 @@ export async function suggestKondo(task, result, runsFor, finishing = false) {
         hint.message = "The card has other runs. Check the combined delivery and its evidence.";
         return;
       }
-      hint.message = "When the delivery is complete and checked, record it on the card with what was verified. Final approval stays with the user.";
+      if (delivered) {
+        hint.message = "The delivery is in the main checkout. If the card has no task left, write its evidence and move it to review now, without asking. Final approval stays with the user.";
+        hint.suggested_command = "kondo move " + card + ' review --ref checkout --note "<what was delivered>"';
+        return;
+      }
+      hint.message = "Run the delivery, then record it on the card in the same turn with what was verified. Final approval stays with the user.";
       return;
     }
   } catch {

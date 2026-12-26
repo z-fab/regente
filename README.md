@@ -9,7 +9,7 @@
 
 [![CI](https://github.com/z-fab/regente/actions/workflows/ci.yml/badge.svg)](https://github.com/z-fab/regente/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-7E66BE)](LICENSE) ![Node.js 22+](https://img.shields.io/badge/node-22%2B-7E66BE)
 
-**Your coding agent conducts. Other agents play. Nothing reaches your code until it is verified and you approve.**
+**Your coding agent conducts. Other agents play. You approve the plan. Only verified work reaches your checkout, uncommitted, for you to review.**
 
 Regente ("conductor" in Portuguese) is a plugin that lets the agent you already use delegate work to Claude Code, Codex, Cursor or Antigravity. Each task runs in its own git worktree, has to pass the checks you agreed on, and lands in your checkout as an uncommitted patch.
 
@@ -71,7 +71,8 @@ flowchart LR
   C -->|passed| D[Review]
   D -->|rejected| B
   D -->|accepted| E[Deliver]
-  E -->|you approve| F[Patch in your checkout]
+  E --> F[Uncommitted patch in your checkout]
+  F -->|you review| G[Commit]
 ```
 
 1. **Plan.** A contract sets the goal, the executor, the paths it may change and the commands that must pass. Nothing is chosen for you: the executor comes from the contract or your config. You approve this exact plan.
@@ -114,7 +115,7 @@ regente wait --repo . --run fix-pagination
 regente review --repo . --run fix-pagination --executor cursor --model <model>
 regente finish --repo . --run fix-pagination --accepted yes --notes "Read the diff; the new test covers the last page."
 
-# You approve the delivery. The patch lands in your checkout, not committed.
+# Your agent delivers it. The patch lands in your checkout, not committed, for you to review.
 regente deliver --repo . --run fix-pagination --yes
 ```
 

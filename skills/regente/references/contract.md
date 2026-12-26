@@ -22,7 +22,7 @@ Optional:
 | `timeout_sec` | Time limit of the executor. Default 3600. |
 | `context_files` | Files or folders of the main checkout, even uncommitted, given as a read-only copy outside the worktree. Up to 5 MB. |
 | `allow_dirty_base` | Accepts local changes inside `allowed_paths`. |
-| `setup` | `command`, `link`, `symlink`, `timeout_sec` (default 900). |
+| `setup` | `command` (one shell command as text, such as `"npm ci"`), `link`, `symlink`, `timeout_sec` (default 900). |
 | `tests` | Tests written by the coordinator. See below. |
 | `candidates` | See [best-of-n.md](best-of-n.md). |
 

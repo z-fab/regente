@@ -168,6 +168,14 @@ export function updateRun(repo, id, change) {
   }, runLock(id));
 }
 
+// The last code review and the ones that ran at the same time on the same diff: together they decide, whichever
+// ended last, and the findings of all of them are open.
+export function latestReviews(run) {
+  const latest = run.reviews?.findLast((item) => item.kind !== "visual");
+  if (!latest) return [];
+  return run.reviews.filter((item) => item === latest || latest.parallel_with?.includes(item.label));
+}
+
 export function runsFor(repo) {
   const dir = path.join(repoKey(repo).dir, "runs");
   if (!fs.existsSync(dir)) return [];

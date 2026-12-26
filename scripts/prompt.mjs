@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { criteriaLines, feedbackChecks, redact } from "./acceptance.mjs";
-import { hash } from "./state.mjs";
+import { hash, latestReviews } from "./state.mjs";
 
 // What the executor receives: role, contract and feedback from the previous attempt.
 
@@ -35,16 +35,17 @@ export function feedbackOf(run) {
 // Fields a new attempt consumes.
 export const TAKE_FEEDBACK = { refusal: undefined, deliver_failure: undefined, rejected: undefined };
 
-// Findings of the last code review (in an incremental one, those still open already come in the review).
+// Findings of the last code review and of those that ran in parallel with it (in an incremental one, those still
+// open already come in the review).
 function openFindings(run) {
-  const latest = run.reviews?.findLast((item) => item.kind !== "visual");
-  if (!latest?.findings) return [];
-  try {
-    const { report } = JSON.parse(fs.readFileSync(latest.file, "utf8"));
-    return hash(report) === latest.report_hash ? report.findings.slice(0, 20) : [];
-  } catch {
-    return [];
-  }
+  return latestReviews(run).filter((item) => item.findings).flatMap((item) => {
+    try {
+      const { report } = JSON.parse(fs.readFileSync(item.file, "utf8"));
+      return hash(report) === item.report_hash ? report.findings.slice(0, 20) : [];
+    } catch {
+      return [];
+    }
+  });
 }
 
 const DELIVER_FAILURES = {

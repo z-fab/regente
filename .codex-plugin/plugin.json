@@ -1,15 +1,15 @@
 {
   "name": "regente",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "license": "MIT",
-  "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it only after your approval.",
+  "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it uncommitted for your review.",
   "author": {
     "name": "Fabricio Zillig"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "regente",
-    "shortDescription": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it only after your approval.",
+    "shortDescription": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it uncommitted for your review.",
     "developerName": "Fabricio Zillig",
     "category": "Productivity",
     "brandColor": "#7E66BE",

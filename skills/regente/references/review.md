@@ -22,7 +22,9 @@ A model left to the CLI's default is unknown: against the same executor or vendo
 
 `risk: high` requires at least `same_family_other_model`, and warns with `review_independence` when it is not `cross_family`.
 
-**Coverage.** A review only counts if the reviewer says it read the diff and every changed file, with no limitations. Otherwise the result is `review_incomplete`. It is tied to the current diff: any change requires a new review.
+**Coverage.** A review only counts if the reviewer says it read the diff and every changed file, with no limitations. A limitation is something it could not read. Reviewers never run the code, so that is not one: what needs a real run goes in the summary. Otherwise the result is `review_incomplete`. It is tied to the current diff: any change requires a new review.
+
+**In parallel.** Reviews of the same diff by different models can run at the same time, and all of them are kept. One complete review with enough independence is enough to accept, and the findings of all of them are open. Do not run `verify`, `finish` or a new attempt until they end.
 
 **Findings.** Check each one in the code. When a review is required and has findings, accepting needs `--notes` with your decision on them. To have them fixed, `run --run <id>` sends the open ones to the executor.
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0 — 2026-12-26
+
+### Changed
+- The coordinator delivers an accepted run to the main checkout in the same turn, without asking again. The approval of the plan covers it, and the patch stays uncommitted for the user to review. Commit, push, deploy and `--setup-after-patch` still need the user's ok.
+- With kondo, `deliver --yes` returns the command that moves the card to review, and the skill tells the coordinator to do it in the same turn.
+
+### Added
+- `--version`, and the version in `doctor`.
+
+### Fixed
+- Reviews of the same diff can run at the same time. The one that ended last was refused with `review_invalidated`; now all are kept and their findings are open together.
+- `plan` refuses a `setup.command` that is not text. A list was accepted and failed only in the run.
+- Reviewers are told that not running the code is not a limitation. Declaring it made a complete review come back as `review_incomplete`.
+
 ## 1.0.0 — 2026-12-22
 
 ### Breaking

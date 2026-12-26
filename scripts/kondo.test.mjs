@@ -81,4 +81,10 @@ test("suggestKondo: building without the kondo plugin gives only the read remind
   const body = {};
   await suggestKondo({ id: "card", repo }, { body }, () => [], true);
   assert.equal(body.kondo?.suggested_command, "kondo brief card");
+  const done = {};
+  await suggestKondo({ id: "card", repo }, { body: done }, () => [], true, true);
+  assert.match(done.kondo?.suggested_command, /^kondo move card review --ref checkout /, "after deliver, the hint is the move to review");
+  const open = {};
+  await suggestKondo({ id: "card", repo }, { body: open }, () => [{ id: "part2", task_key: "card", status: "running" }], true, true);
+  assert.equal(open.kondo?.suggested_command, "kondo brief card", "with another run open, the card is not ready for review");
 });
