@@ -86,27 +86,25 @@ function writeReviewCopy(run, tree, diff, copy) {
   return [...omitted, ...dropped].sort();
 }
 
-// The reviews another command stored since this one read the run, or null if anything else changed. Reviews
-// of the same diff can run at the same time: one does not invalidate the other.
-function reviewsSince(run, current) {
-  if ((current.rev ?? 0) === (run.rev ?? 0)) return [];
+// True if, since this command read the run, others only added reviews to it. Reviews of the same diff can run at
+// the same time: one does not invalidate the other.
+function onlyReviewsAdded(run, current) {
+  if ((current.rev ?? 0) === (run.rev ?? 0)) return true;
   const rest = ({ rev, updated_at, reviews, verdict, ...others }) => JSON.stringify(others);
   const before = run.reviews || [];
   const now = current.reviews || [];
-  if (rest(run) !== rest(current) || JSON.stringify(now.slice(0, before.length)) !== JSON.stringify(before)) return null;
+  if (rest(run) !== rest(current) || JSON.stringify(now.slice(0, before.length)) !== JSON.stringify(before)) return false;
   // Someone decided meanwhile: a review that arrives late does not undo it.
-  if (current.verdict && JSON.stringify(current.verdict) !== JSON.stringify(run.verdict)) return null;
-  return now.slice(before.length);
+  return !current.verdict || JSON.stringify(current.verdict) === JSON.stringify(run.verdict);
 }
 
-// Adds a review under the run lock. build gets the stored reviews and the ones that ran in parallel, and
-// returns the fields to change, or null to give up.
+// Adds a review under the run lock. build gets the stored reviews and returns the fields to change, or null to
+// give up.
 function saveReview(repo, run, build) {
   let stored = false;
   try {
     const saved = updateRun(repo, run.id, (current) => {
-      const parallel = reviewsSince(run, current);
-      const change = parallel && build(current.reviews || [], parallel);
+      const change = onlyReviewsAdded(run, current) && build(current.reviews || []);
       stored = !!change;
       return change ? { ...current, ...change } : null;
     });
@@ -306,7 +304,7 @@ const omittedWarning = (omitted) => (omitted?.length ? { warnings: [{ code: "rev
 function storeReview(repo, run, { label, spec, before, tree, paths, report, coverage, previous, raw, omitted }) {
   const file = path.join(repoKey(repo).dir, "reviews", label + ".json");
   let entry;
-  const saved = saveReview(repo, run, (reviews, parallel) => {
+  const saved = saveReview(repo, run, (reviews) => {
     if (report) {
       report.findings.forEach((item, i) => { item.id = "R" + (reviews.length + 1) + "-" + (i + 1); });
       if (previous && coverage.status === "complete") {
@@ -316,8 +314,7 @@ function storeReview(repo, run, { label, spec, before, tree, paths, report, cove
     }
     ensureDir(path.dirname(file));
     fs.writeFileSync(file, JSON.stringify({ executor: spec.executor, model: spec.model, effort: spec.effort, diff_hash: before, coverage, report, raw: report ? undefined : raw }, null, 2));
-    const together = parallel.filter((item) => item.kind !== "visual" && item.diff_hash === before).map((item) => item.label);
-    entry = { label, ...(together.length ? { parallel_with: together } : {}), mode: previous ? "follow-up" : "full", previous: previous?.label, ...(omitted?.length ? { omitted } : {}),
+    entry = { label, mode: previous ? "follow-up" : "full", previous: previous?.label, ...(omitted?.length ? { omitted } : {}),
       plan_id: run.plan_id, base_sha: run.base_sha, tree, paths, report_hash: hash(report),
       coverage, valid: coverage.status === "complete", family: spec.family, ...(spec.presumed ? { presumed_family: true } : {}),
       independence: spec.independence ?? independence(run, spec), executor: spec.executor, model: spec.model, effective_model: spec.effective_model ?? null, effort: spec.effort,

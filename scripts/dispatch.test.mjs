@@ -931,9 +931,14 @@ test("two reviews of the same diff at the same time are both kept, and the findi
   fs.writeFileSync(gate, "");
   const last = await late;
   strict.equal(last.error, "review_incomplete", JSON.stringify(last));
-  strict.deepEqual(last.review.parallel_with, [quick.body.review.label]);
   strict.equal(run(["status", ...opts]).body.run.reviews.length, 2);
   // The incomplete one ended last: the complete one still counts, and its finding still needs a decision.
+  strict.equal(run(["finish", ...opts, "--accepted", "yes"]).body.error, "review_findings");
+  // A Claude handoff opened before another review ended does not hide the findings either.
+  const handoff = run(["review", ...opts, "--executor", "claude", "--model", "opus"], { ...env, CLAUDECODE: "1" }).body.handoff;
+  fs.writeFileSync(handoff.record_file, JSON.stringify({ ...JSON.parse(answer({})), supplemental_sha256: null, resolutions: [] }));
+  const recorded = run(["review", ...opts, "--record", handoff.record_file, "--model", "opus", "--diff-hash", handoff.diff_hash], { ...env, CLAUDECODE: "1" });
+  assert(recorded.status === 0, JSON.stringify(recorded.body));
   strict.equal(run(["finish", ...opts, "--accepted", "yes"]).body.error, "review_findings");
   // A decision made meanwhile is not undone by a review that arrives late.
   const second = path.join(scratch, "par-gate-2");

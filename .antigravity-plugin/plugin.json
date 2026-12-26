@@ -1,6 +1,6 @@
 {
   "name": "regente",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "license": "MIT",
   "description": "Delegates coding tasks to Claude, Codex, Cursor and Antigravity in isolated worktrees, verifies the result and delivers it uncommitted for your review."
 }

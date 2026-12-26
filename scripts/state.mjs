@@ -168,12 +168,14 @@ export function updateRun(repo, id, change) {
   }, runLock(id));
 }
 
-// The last code review and the ones that ran at the same time on the same diff: together they decide, whichever
-// ended last, and the findings of all of them are open.
+// Every code review of the diff the last one read. Together they decide, whichever ended last, and the findings
+// of all of them are open. Only a follow-up replaces a review: the one it checked.
 export function latestReviews(run) {
-  const latest = run.reviews?.findLast((item) => item.kind !== "visual");
-  if (!latest) return [];
-  return run.reviews.filter((item) => item === latest || latest.parallel_with?.includes(item.label));
+  const code = (run.reviews || []).filter((item) => item.kind !== "visual");
+  const latest = code.at(-1);
+  const replaced = new Set(code.filter((item) => item.valid && item.previous).map((item) => item.previous));
+  return code.filter((item) => item === latest || (!replaced.has(item.label) &&
+    ["plan_id", "base_sha", "diff_hash"].every((key) => item[key] === latest[key])));
 }
 
 export function runsFor(repo) {

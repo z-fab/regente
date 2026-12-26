@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1 — 2026-12-26
+
+### Fixed
+- The findings of every review of the current diff stay open until the acceptance explains them. A review recorded with `--record` (Claude inside Claude Code), or one repeated later, hid the findings of the others.
+
 ## 1.1.0 — 2026-12-26
 
 ### Changed

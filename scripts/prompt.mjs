@@ -35,8 +35,8 @@ export function feedbackOf(run) {
 // Fields a new attempt consumes.
 export const TAKE_FEEDBACK = { refusal: undefined, deliver_failure: undefined, rejected: undefined };
 
-// Findings of the last code review and of those that ran in parallel with it (in an incremental one, those still
-// open already come in the review).
+// Findings of the code reviews of the last reviewed diff (in an incremental one, those still open already come
+// in the review).
 function openFindings(run) {
   return latestReviews(run).filter((item) => item.findings).flatMap((item) => {
     try {
